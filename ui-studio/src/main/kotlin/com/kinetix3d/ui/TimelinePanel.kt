@@ -28,6 +28,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
@@ -194,7 +195,7 @@ private fun clipLabel(
 @Composable
 fun TimelinePanel(
     project: TimelineProjectUi,
-    playheadUs: Long,
+    playheadUsProvider: () -> Long = { 0L },
     inPointUs: Long = 0L,
     outPointUs: Long = 0L,
     onPlayheadChange: (Long) -> Unit,
@@ -223,6 +224,7 @@ fun TimelinePanel(
     markers: List<TimelineMarker> = emptyList(),
     modifier: Modifier = Modifier,
 ) {
+    val playheadUs by remember { derivedStateOf(playheadUsProvider) }
     var pxPerSecond by remember { mutableFloatStateOf(72f) }
     val screenWidthDp = LocalConfiguration.current.screenWidthDp
     val density = LocalDensity.current
@@ -278,8 +280,12 @@ fun TimelinePanel(
                     if (!clock.isPlaying) currentOnPlayingChange(false)
                 }
                 val playheadPx = (currentPlayhead.toFloat() / durationUs * timelineWidthPx)
-                if (playheadPx < scrollState.value ||
-                    playheadPx > scrollState.value + viewportWidthPx
+                val margin = viewportWidthPx * 0.2f
+                if (!scrollState.isScrollInProgress &&
+                    (
+                        playheadPx < scrollState.value + margin ||
+                            playheadPx > scrollState.value + viewportWidthPx - margin
+                    )
                 ) {
                     scrollTarget = (playheadPx - viewportWidthPx / 2).toInt().coerceAtLeast(0)
                 }

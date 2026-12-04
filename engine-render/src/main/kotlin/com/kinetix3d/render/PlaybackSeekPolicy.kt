@@ -1,0 +1,50 @@
+/*
+ * Kinetix3D Studio — engine-render
+ * Pure, JVM-testable policy for MediaCodec playback pacing and seek decisions.
+ */
+
+package com.kinetix3d.render
+
+/**
+ * Decides when the decode thread must seek and when it should pace or drop
+ * frames. Keeping this pure lets the JVM tests cover the 4K60 stutter bug
+ * without an Android device.
+ */
+object PlaybackSeekPolicy {
+    const val SEEK_THRESHOLD_US: Long = 1_000_000L
+    const val BACKWARD_SEEK_TOLERANCE_US: Long = 150_000L
+    const val DROP_THRESHOLD_US: Long = 100_000L
+    const val PLAYBACK_LEAD_US: Long = 33_000L
+
+    /**
+     * True when the extractor/decoder must be flushed and re-seeked.
+     * During playback a small decode lead is normal and must not trigger a
+     * seek on every rendered frame; paused scrubbing always seeks exactly.
+     */
+    fun needsSeek(
+        targetUs: Long,
+        decodedPtsUs: Long,
+        lastTargetUs: Long,
+        playing: Boolean,
+    ): Boolean {
+        if (decodedPtsUs < 0L) return false
+        if (!playing) return targetUs != lastTargetUs
+        if (decodedPtsUs - targetUs > BACKWARD_SEEK_TOLERANCE_US) return true
+        return targetUs - decodedPtsUs > SEEK_THRESHOLD_US
+    }
+
+    /** True when the decoder is too far ahead of the playback clock. */
+    fun shouldWaitForClock(
+        decodedPtsUs: Long,
+        lastTargetUs: Long,
+    ): Boolean =
+        decodedPtsUs >= 0L &&
+            lastTargetUs >= 0L &&
+            decodedPtsUs >= lastTargetUs + PLAYBACK_LEAD_US
+
+    /** True when a decoded frame is stale and should be dropped, not rendered. */
+    fun shouldDropFrame(
+        ptsUs: Long,
+        lastTargetUs: Long,
+    ): Boolean = lastTargetUs >= 0L && ptsUs < lastTargetUs - DROP_THRESHOLD_US
+}

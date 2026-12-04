@@ -102,7 +102,9 @@ class MediaCodecSource(
         this.playing = playing
         if (playing) {
             val target = lastTargetUs
-            if (target >= 0L && (decodedPtsUs < 0L || target - decodedPtsUs > SEEK_THRESHOLD_US)) {
+            if (target >= 0L &&
+                (decodedPtsUs < 0L || target - decodedPtsUs > PlaybackSeekPolicy.SEEK_THRESHOLD_US)
+            ) {
                 seekTargetUs = target
             }
             wake()
@@ -112,11 +114,7 @@ class MediaCodecSource(
     override fun update(ptsUs: Long) {
         val st = surfaceTexture ?: return
         val target = ptsUs.coerceAtLeast(0L)
-        val needsSeek =
-            target < decodedPtsUs ||
-                target - decodedPtsUs > SEEK_THRESHOLD_US ||
-                (!playing && target != lastTargetUs)
-        if (needsSeek) {
+        if (PlaybackSeekPolicy.needsSeek(target, decodedPtsUs, lastTargetUs, playing)) {
             seekTargetUs = target
             wake()
         }
@@ -208,7 +206,12 @@ class MediaCodecSource(
                     waitForWake(IDLE_WAIT_MS)
                     continue
                 }
-                val progressed = decodeNext(decoder, mediaExtractor, info, state)
+                if (PlaybackSeekPolicy.shouldWaitForClock(decodedPtsUs, lastTargetUs)) {
+                    // Decoder is ahead of the playback clock; do not race further.
+                    waitForWake(IDLE_WAIT_MS)
+                    continue
+                }
+                val progressed = decodeNext(decoder, mediaExtractor, info, state, lastTargetUs)
                 if (!progressed) waitForWake(IDLE_WAIT_MS)
                 if (state.outputDone) {
                     playing = false
@@ -230,11 +233,13 @@ class MediaCodecSource(
         extractor: MediaExtractor,
         info: MediaCodec.BufferInfo,
         state: DecodeState,
+        lastTargetUs: Long,
     ): Boolean {
         var progressed = feedInput(decoder, extractor, state)
         val outputIndex = decoder.dequeueOutputBuffer(info, DEQUEUE_TIMEOUT_US)
         if (outputIndex >= 0) {
-            decoder.releaseOutputBuffer(outputIndex, true)
+            val render = !PlaybackSeekPolicy.shouldDropFrame(info.presentationTimeUs, lastTargetUs)
+            decoder.releaseOutputBuffer(outputIndex, render)
             state.currentPtsUs = info.presentationTimeUs
             decodedPtsUs = info.presentationTimeUs
             if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) state.outputDone = true
@@ -343,7 +348,6 @@ class MediaCodecSource(
     companion object {
         private const val TAG = "KinetixMediaCodecSource"
         private const val NO_SEEK = Long.MIN_VALUE
-        private const val SEEK_THRESHOLD_US = 1_000_000L
         private const val DEQUEUE_TIMEOUT_US = 10_000L
         private const val IDLE_WAIT_MS = 10L
         private const val READY_POLL_MS = 5L

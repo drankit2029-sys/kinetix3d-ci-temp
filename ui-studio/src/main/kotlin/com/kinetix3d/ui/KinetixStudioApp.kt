@@ -52,6 +52,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
@@ -344,9 +345,12 @@ fun KinetixStudioApp(
                     }
                 }.flatten()
         }
-    val activeClip =
-        remember(scheduledClips, playheadUs) {
-            DecoderPoolManager(maxDecoders = 4).activeClip(playheadUs, scheduledClips)
+    val playheadUsProvider: () -> Long = { playheadUs }
+    val activeClip by
+        remember(scheduledClips) {
+            derivedStateOf {
+                DecoderPoolManager(maxDecoders = 4).activeClip(playheadUs, scheduledClips)
+            }
         }
     val activeSourcePath =
         activeClip?.sourcePath?.takeIf { it.isNotBlank() } ?: activeMediaPath
@@ -359,14 +363,22 @@ fun KinetixStudioApp(
                 ?.label
         } ?: "none"
     val overlayTrack = timelineProject.tracks.firstOrNull { it.name == "V2" && it.type == "VIDEO" }
-    val overlayClip =
-        overlayTrack?.clips?.firstOrNull {
-            playheadUs >= it.startUs && playheadUs < it.startUs + it.durationUs
+    val overlayClip by
+        remember(overlayTrack) {
+            derivedStateOf {
+                overlayTrack?.clips?.firstOrNull {
+                    playheadUs >= it.startUs && playheadUs < it.startUs + it.durationUs
+                }
+            }
         }
     val overlaySourcePath =
         overlayClip?.assetId?.let { assetPaths[it] } ?: activeMediaPath
-    val overlayPtsUs =
-        overlayClip?.let { it.sourceInUs + (playheadUs - it.startUs) } ?: 0L
+    val overlayPtsUs by
+        remember(overlayClip) {
+            derivedStateOf {
+                overlayClip?.let { it.sourceInUs + (playheadUs - it.startUs) } ?: 0L
+            }
+        }
     val focusRequester = remember { FocusRequester() }
     val undoStack = remember { mutableStateListOf<ProjectState>() }
     val redoStack = remember { mutableStateListOf<ProjectState>() }
@@ -1007,7 +1019,7 @@ fun KinetixStudioApp(
                             view.setProjectState(demoState, demoGraph)
                             view.setPreviewScale(previewScale)
                             view.setPlaying(isPlaying)
-                            view.setPlayheadUs(playheadUs)
+                            view.setPlayheadUs(playheadUsProvider())
                             view.setSourcePath(activeSourcePath)
                             view.setOverlaySourcePath(
                                 if (selectedEffects == listOf("composite") && overlayClip != null) {
@@ -1159,8 +1171,8 @@ fun KinetixStudioApp(
                                     overlayPath =
                                         if (selectedEffects == listOf("composite")) overlaySourcePath else null,
                                     overlayPtsOffsetUs =
-                                        if (selectedEffects == listOf("composite") && overlayClip != null) {
-                                            overlayClip.sourceInUs - overlayClip.startUs
+                                        if (selectedEffects == listOf("composite")) {
+                                            overlayClip?.let { it.sourceInUs - it.startUs } ?: 0L
                                         } else {
                                             0L
                                         },
@@ -1221,7 +1233,7 @@ fun KinetixStudioApp(
                 }
                 TimelinePanel(
                     project = timelineProject,
-                    playheadUs = playheadUs,
+                    playheadUsProvider = playheadUsProvider,
                     inPointUs = inPointUs,
                     outPointUs = outPointUs,
                     onPlayheadChange = { playheadUs = it },
