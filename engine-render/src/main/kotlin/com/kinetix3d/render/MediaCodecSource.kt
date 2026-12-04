@@ -196,6 +196,7 @@ class MediaCodecSource(
                 val target = seekTargetUs
                 if (target != NO_SEEK) {
                     seekTargetUs = NO_SEEK
+                    Log.d(TAG, "seek target=$target decoded=$decodedPtsUs playing=$playing")
                     mediaExtractor.seekTo(target, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
                     decoder.flush()
                     state.reset()
