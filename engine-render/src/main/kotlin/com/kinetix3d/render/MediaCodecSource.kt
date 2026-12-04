@@ -32,6 +32,7 @@ class MediaCodecSource(
     private var surfaceTexture: SurfaceTexture? = null
     private var surface: Surface? = null
     private var lease: DecoderPool.Lease? = null
+
     @Volatile
     private var decodeThread: Thread? = null
 
@@ -289,25 +290,35 @@ class MediaCodecSource(
         lastTargetUs: Long,
     ): Boolean {
         var progressed = feedInput(decoder, extractor, state)
-        val outputIndex = decoder.dequeueOutputBuffer(info, DEQUEUE_TIMEOUT_US)
-        when {
-            outputIndex >= 0 -> {
-                val hasData = info.size > 0
-                val end = info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
-                val render = hasData && !PlaybackSeekPolicy.shouldDropFrame(info.presentationTimeUs, lastTargetUs)
-                decoder.releaseOutputBuffer(outputIndex, render)
-                if (hasData) {
-                    state.currentPtsUs = info.presentationTimeUs
-                    decodedPtsUs = info.presentationTimeUs
-                }
-                if (end) {
-                    state.outputDone = true
-                    eofReached = true
-                }
-                progressed = true
+        var outputIndex = decoder.dequeueOutputBuffer(info, DEQUEUE_TIMEOUT_US)
+        var drainCount = 0
+        while (outputIndex >= 0) {
+            val hasData = info.size > 0
+            val end = info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
+            val staleFrame =
+                hasData && PlaybackSeekPolicy.shouldDropFrame(info.presentationTimeUs, lastTargetUs)
+            val render = hasData && !staleFrame
+            decoder.releaseOutputBuffer(outputIndex, render)
+            if (hasData) {
+                state.currentPtsUs = info.presentationTimeUs
+                decodedPtsUs = info.presentationTimeUs
             }
-            outputIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED ||
-                outputIndex == MediaCodec.INFO_OUTPUT_BUFFERS_CHANGED -> {
+            if (end) {
+                state.outputDone = true
+                eofReached = true
+            }
+            progressed = true
+            if (!staleFrame || end || drainCount >= MAX_DROP_DRAIN) {
+                return progressed
+            }
+            drainCount++
+            feedInput(decoder, extractor, state)
+            outputIndex = decoder.dequeueOutputBuffer(info, 0L)
+        }
+        when (outputIndex) {
+            MediaCodec.INFO_OUTPUT_FORMAT_CHANGED,
+            MediaCodec.INFO_OUTPUT_BUFFERS_CHANGED,
+            -> {
                 progressed = true
             }
         }
@@ -353,6 +364,7 @@ class MediaCodecSource(
                         }
                     }
                 }
+
                 outputIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED ||
                     outputIndex == MediaCodec.INFO_OUTPUT_BUFFERS_CHANGED -> {
                     // keep looping
@@ -440,6 +452,7 @@ class MediaCodecSource(
         private const val RELEASE_JOIN_MS = 1_500L
         private const val RELEASE_DRAIN_ATTEMPTS = 4
         private const val DEQUEUE_TIMEOUT_US = 10_000L
+        private const val MAX_DROP_DRAIN = 8
         private const val OPPORTUNISTIC_RENDER_WINDOW_NANOS = 150_000_000L
         private const val MAX_CONSECUTIVE_SEEK_FAILURES = 3
     }

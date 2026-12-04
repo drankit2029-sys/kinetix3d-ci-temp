@@ -14,6 +14,7 @@ import kotlin.math.abs
  */
 object PlaybackSeekPolicy {
     const val SEEK_THRESHOLD_US: Long = 1_000_000L
+    const val CONTINUOUS_LAG_SEEK_THRESHOLD_US: Long = 3_000_000L
     const val BACKWARD_SEEK_TOLERANCE_US: Long = 150_000L
     const val DROP_THRESHOLD_US: Long = 100_000L
     const val PLAYBACK_LEAD_US: Long = 33_000L
@@ -33,7 +34,14 @@ object PlaybackSeekPolicy {
         if (!playing) return targetUs != lastTargetUs || decodedPtsUs < 0L
         if (decodedPtsUs < 0L) return false
         if (decodedPtsUs - targetUs > BACKWARD_SEEK_TOLERANCE_US) return true
-        return targetUs - decodedPtsUs > SEEK_THRESHOLD_US
+        val forwardLag = targetUs - decodedPtsUs
+        val discontinuousForwardJump =
+            lastTargetUs >= 0L && targetUs - lastTargetUs > SEEK_THRESHOLD_US
+        return if (discontinuousForwardJump) {
+            forwardLag > SEEK_THRESHOLD_US
+        } else {
+            forwardLag > CONTINUOUS_LAG_SEEK_THRESHOLD_US
+        }
     }
 
     fun shouldSuppressSeek(

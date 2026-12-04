@@ -49,9 +49,11 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
@@ -306,7 +308,9 @@ fun TimelinePanel(
                     scrollTarget = (playheadPx - vpWidthPx / 2).toInt().coerceAtLeast(0)
                 }
             }
-            if (scrollTarget >= 0) horizontalScrollState.scrollTo(scrollTarget)
+            if (scrollTarget >= 0 && scrollTarget != horizontalScrollState.value) {
+                horizontalScrollState.scrollTo(scrollTarget)
+            }
         }
     }
 
@@ -479,14 +483,20 @@ fun TimelinePanel(
                         modifier = Modifier.padding(start = 8.dp),
                     )
                 }
-                Column(
+                Box(
                     modifier =
                         Modifier
                             .fillMaxWidth()
                             .weight(1f)
-                            .verticalScroll(trackVerticalScrollState),
+                            .clipToBounds(),
                 ) {
-                    project.tracks.forEachIndexed { index, track ->
+                    Column(
+                        modifier =
+                            Modifier
+                                .fillMaxWidth()
+                                .graphicsLayer { translationY = -trackVerticalScrollState.value.toFloat() },
+                    ) {
+                        project.tracks.forEachIndexed { index, track ->
                         Column(
                             modifier =
                                 Modifier
@@ -509,6 +519,7 @@ fun TimelinePanel(
                             )
                         }
                     }
+                }
                 }
             }
             Box(
@@ -534,7 +545,7 @@ fun TimelinePanel(
                     onTrimClip = onTrimClip,
                     onTrimStart = onTrimStart,
                     onTrimEnd = onTrimEnd,
-                    scrollPxProvider = { horizontalScrollState.value.toFloat() },
+                    scrollPxProvider = { 0f },
                     viewportWidthPxProvider = { viewportWidthPx },
                     onMoveClipStart = onMoveClipStart,
                     onMoveClip = onMoveClip,
@@ -551,7 +562,7 @@ fun TimelinePanel(
                     playheadUsProvider = playheadUsProvider,
                     durationUs = durationUs,
                     timelineWidthPx = timelineWidthPx,
-                    scrollPxProvider = { horizontalScrollState.value.toFloat() },
+                    scrollPxProvider = { 0f },
                     modifier = Modifier.matchParentSize(),
                 )
             }
@@ -938,10 +949,12 @@ private const val SNAP_DP = 10f
 
 @Composable
 private fun TimecodeBadge(playheadUsProvider: () -> Long) {
+    val quantizedUs = (playheadUsProvider() / 50_000L) * 50_000L
     Text(
-        text = formatTime(playheadUsProvider()),
+        text = formatTime(quantizedUs),
         color = TimelineAccent,
         fontSize = 12.sp,
+        style = TextStyle(fontFeatureSettings = "tnum"),
     )
 }
 
