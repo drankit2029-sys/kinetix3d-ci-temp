@@ -23,6 +23,7 @@ import java.util.concurrent.atomic.AtomicReference
 
 class RenderThread(
     filesDir: File,
+    @Volatile
     private var sharedDecoderPool: DecoderPool? = null,
 ) : AutoCloseable {
     private val thread = HandlerThread(THREAD_NAME).apply { start() }

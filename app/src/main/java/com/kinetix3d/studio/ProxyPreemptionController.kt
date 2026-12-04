@@ -52,7 +52,7 @@ class ProxyPreemptionController(
     fun canStartProxy(): Boolean {
         if (exportActive.get()) return false
         return when (thermalApiProvider().currentThermalStatus()) {
-            ThermalStatus.NONE, ThermalStatus.LIGHT -> {
+            ThermalStatus.NONE, ThermalStatus.LIGHT, ThermalStatus.UNKNOWN -> {
                 throttled.set(false)
                 true
             }
@@ -67,7 +67,7 @@ class ProxyPreemptionController(
 
     fun onForegroundResumed() {
         when (thermalApiProvider().currentThermalStatus()) {
-            ThermalStatus.NONE, ThermalStatus.LIGHT -> throttled.set(false)
+            ThermalStatus.NONE, ThermalStatus.LIGHT, ThermalStatus.UNKNOWN -> throttled.set(false)
             else -> throttled.set(true)
         }
     }

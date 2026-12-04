@@ -434,7 +434,7 @@ class MediaCodecSource(
         private const val TAG = "KinetixMediaCodecSource"
         private const val NO_SEEK = Long.MIN_VALUE
         private const val IDLE_WAIT_MS = 10L
-        private const val SEEK_TIMEOUT_NANOS = 500_000_000L
+        private const val SEEK_TIMEOUT_NANOS = 1_500_000_000L
         private const val READY_TIMEOUT_NANOS = 1_000_000_000L
         private const val READY_POLL_MS = 5L
         private const val RELEASE_JOIN_MS = 1_500L

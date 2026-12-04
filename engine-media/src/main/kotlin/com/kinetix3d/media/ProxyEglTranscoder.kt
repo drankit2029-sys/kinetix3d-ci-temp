@@ -208,21 +208,15 @@ class ProxyEglTranscoder(
             decoderSurface = Surface(surfaceTexture)
             val program = GlOesProgram(encW, encH)
 
-            val decFormat = MediaFormat()
-            // copy keys
-            for (k in listOf(MediaFormat.KEY_MIME, MediaFormat.KEY_WIDTH, MediaFormat.KEY_HEIGHT, MediaFormat.KEY_DURATION, MediaFormat.KEY_MAX_INPUT_SIZE)) {
-                copyFormatKey(inputFormat, decFormat, k)
-            }
-            // ensure mime
-            if (!decFormat.containsKey(MediaFormat.KEY_MIME)) decFormat.setString(MediaFormat.KEY_MIME, inputFormat.getString(MediaFormat.KEY_MIME))
-            decFormat.setInteger(MediaFormat.KEY_ROTATION, 0)
+            // P0-1: mutate inputFormat directly so csd-0/csd-1, crop, and color keys are preserved.
+            inputFormat.setInteger(MediaFormat.KEY_ROTATION, 0)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                decFormat.setInteger(MediaFormat.KEY_COLOR_TRANSFER_REQUEST, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+                inputFormat.setInteger(MediaFormat.KEY_COLOR_TRANSFER_REQUEST, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
             }
             val mime = inputFormat.getString(MediaFormat.KEY_MIME) ?: "video/avc"
             val dec = MediaCodec.createDecoderByType(mime)
             decoder = dec
-            dec.configure(decFormat, decoderSurface, null, 0)
+            dec.configure(inputFormat, decoderSurface, null, 0)
             dec.start()
 
             val mux = MediaMuxer(tmp.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
@@ -235,6 +229,27 @@ class ProxyEglTranscoder(
             var muxTrack = -1
             var lastMuxedPtsUs = Long.MIN_VALUE
             val resampler = CfrResampler()
+            var hdrMode = 0
+            var hdrModeResolved = false
+
+            fun resolveHdrMode(format: MediaFormat) {
+                val transfer = if (format.containsKey(MediaFormat.KEY_COLOR_TRANSFER)) {
+                    format.getInteger(MediaFormat.KEY_COLOR_TRANSFER)
+                } else {
+                    MediaFormat.COLOR_TRANSFER_SDR_VIDEO
+                }
+                hdrMode = when (transfer) {
+                    MediaFormat.COLOR_TRANSFER_HLG -> 1
+                    MediaFormat.COLOR_TRANSFER_ST2084 -> 2
+                    else -> 0
+                }
+                hdrModeResolved = true
+            }
+
+            // P1-4: on API < 31 we can't request SDR transfer, so fall back to input format before first draw.
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+                resolveHdrMode(inputFormat)
+            }
 
             while (!outputDone) {
                 if (cancelled.get()) throw java.util.concurrent.CancellationException("Proxy transcode cancelled")
@@ -258,29 +273,39 @@ class ProxyEglTranscoder(
                     val hasData = bufferInfo.size > 0
                     val end = bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
                     val ptsUs = bufferInfo.presentationTimeUs
-                    dec.releaseOutputBuffer(outIndex, hasData)
-                    if (hasData) {
+                    // P1-4: evaluate resampler before release so dropped frames skip SurfaceTexture upload + awaitFrame().
+                    val decision = if (hasData) resampler.evaluate(ptsUs, cfrFps) else null
+                    val shouldRender = decision is CfrResampler.Decision.Emit
+                    dec.releaseOutputBuffer(outIndex, shouldRender)
+                    if (shouldRender) {
+                        if (!hdrModeResolved) {
+                            // Fallback: try decoder output format, then input format.
+                            val outFmt = runCatching { dec.outputFormat }.getOrNull()
+                            if (outFmt != null && outFmt.containsKey(MediaFormat.KEY_COLOR_TRANSFER)) {
+                                resolveHdrMode(outFmt)
+                            } else {
+                                resolveHdrMode(inputFormat)
+                            }
+                        }
                         awaitFrame()
                         surfaceTexture!!.updateTexImage()
                         val stMatrix = FloatArray(16)
                         surfaceTexture!!.getTransformMatrix(stMatrix)
-                        val decision = resampler.evaluate(ptsUs, cfrFps)
-                        if (decision is CfrResampler.Decision.Emit) {
-                            for (emitPts in decision.ptsUsList) {
-                                program.draw(texId, stMatrix, 0)
-                                if (hasPresentationTimeExt) {
-                                    EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, emitPts * 1000L)
-                                }
-                                EGL14.eglSwapBuffers(eglDisplay, eglSurface)
-                                drainEncoder(encoder!!, mux, muxTrackHolder = intArrayOf(muxTrack), muxStartedHolder = booleanArrayOf(muxStarted), lastMuxedPtsUsRef = longArrayOf(lastMuxedPtsUs), encodedFramesRef = intArrayOf(encodedFrames), cfrFps = cfrFps, hasPresentationTimeExt = hasPresentationTimeExt).let { r ->
-                                    muxTrack = r[0].toInt(); muxStarted = r[1] == 1L; lastMuxedPtsUs = r[2]; encodedFrames = r[3].toInt()
-                                }
+                        val emit = decision as CfrResampler.Decision.Emit
+                        for (emitPts in emit.ptsUsList) {
+                            program.draw(texId, stMatrix, hdrMode)
+                            if (hasPresentationTimeExt) {
+                                EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, emitPts * 1000L)
+                            }
+                            EGL14.eglSwapBuffers(eglDisplay, eglSurface)
+                            drainEncoder(encoder!!, mux, muxTrackHolder = intArrayOf(muxTrack), muxStartedHolder = booleanArrayOf(muxStarted), lastMuxedPtsUsRef = longArrayOf(lastMuxedPtsUs), encodedFramesRef = intArrayOf(encodedFrames), cfrFps = cfrFps, hasPresentationTimeExt = hasPresentationTimeExt).let { r ->
+                                muxTrack = r[0].toInt(); muxStarted = r[1] == 1L; lastMuxedPtsUs = r[2]; encodedFrames = r[3].toInt()
                             }
                         }
                     }
                     if (end) outputDone = true
                 } else if (outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                    // no-op
+                    resolveHdrMode(dec.outputFormat)
                 }
 
                 // drain encoder opportunistically
@@ -318,13 +343,16 @@ class ProxyEglTranscoder(
             runCatching { decoder?.release() }
             runCatching { encoder?.stop() }
             runCatching { encoder?.release() }
+            // P1-5: delete GL resources while context is still current.
+            if (texId != 0 && eglDisplay != EGL14.EGL_NO_DISPLAY && eglContext != EGL14.EGL_NO_CONTEXT) {
+                runCatching { GLES20.glDeleteTextures(1, intArrayOf(texId), 0) }
+            }
             if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
                 runCatching { EGL14.eglMakeCurrent(eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT) }
                 if (eglSurface != EGL14.EGL_NO_SURFACE) runCatching { EGL14.eglDestroySurface(eglDisplay, eglSurface) }
                 if (eglContext != EGL14.EGL_NO_CONTEXT) runCatching { EGL14.eglDestroyContext(eglDisplay, eglContext) }
                 // do NOT eglTerminate(display)
             }
-            if (texId != 0) runCatching { GLES20.glDeleteTextures(1, intArrayOf(texId), 0) }
             runCatching { decoderSurface?.release() }
             runCatching { surfaceTexture?.release() }
             runCatching { encoderInputSurface?.release() }
@@ -373,7 +401,8 @@ class ProxyEglTranscoder(
                 }
                 index >= 0 -> {
                     val buf = encoder.getOutputBuffer(index)
-                    if (buf != null && info.size > 0 && muxStartedHolder[0]) {
+                    val isCodecConfig = info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0
+                    if (!isCodecConfig && buf != null && info.size > 0 && muxStartedHolder[0]) {
                         buf.position(info.offset)
                         buf.limit(info.offset + info.size)
                         val candidate = if (hasPresentationTimeExt && info.presentationTimeUs >= 0L) info.presentationTimeUs else ProxyDecisionPolicy.cfrTimestamp(encodedFramesRef[0], cfrFps)

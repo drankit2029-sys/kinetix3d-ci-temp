@@ -66,6 +66,7 @@ class AllIntraProxyWorker(
     private suspend fun build() = withContext(dispatcher) {
         val tmp = File(outputPath + ".tmp")
         var lease: DecoderPool.Lease? = null
+        var transcoderStarted = false
         val transcoder = ProxyEglTranscoder(
             sourcePath = sourcePath,
             targetWidth = targetWidth,
@@ -91,6 +92,7 @@ class AllIntraProxyWorker(
             }
             if (cancelled.get() || !isActive) throw CancellationException("Proxy cancelled")
             withContext(Dispatchers.Main.immediate) { onProgress(0f) }
+            transcoderStarted = true
             transcoder.transcode()
             withContext(Dispatchers.Main.immediate) { onProgress(1f) }
             withContext(Dispatchers.Main.immediate) { onComplete(outputPath) }
@@ -104,8 +106,10 @@ class AllIntraProxyWorker(
         } finally {
             withContext(NonCancellable) {
                 activeTranscoder?.cancel()
-                runCatching {
-                    transcoder.teardownDone.await(1_500L, TimeUnit.MILLISECONDS)
+                if (transcoderStarted) {
+                    runCatching {
+                        transcoder.teardownDone.await(1_500L, TimeUnit.MILLISECONDS)
+                    }
                 }
                 lease?.let { decoderPool?.release(it) }
                 lease = null
