@@ -16,6 +16,28 @@ import android.util.Log
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
+object AudioPrerollTrimmer {
+    fun samplesToSkip(
+        bufferPtsUs: Long,
+        startPtsUs: Long,
+        sampleRate: Int,
+        channels: Int,
+        totalShorts: Int,
+    ): Int {
+        if (bufferPtsUs >= startPtsUs || totalShorts <= 0 || sampleRate <= 0 || channels <= 0) return 0
+        val totalFrames = totalShorts / channels
+        val deltaUs = startPtsUs - bufferPtsUs
+        // Avoid overflow for extreme deltas.
+        val skipFramesLong = if (deltaUs >= Long.MAX_VALUE / sampleRate) {
+            totalFrames.toLong()
+        } else {
+            ((deltaUs * sampleRate.toLong()) / 1_000_000L)
+        }
+        val skipFrames = skipFramesLong.coerceIn(0L, totalFrames.toLong()).toInt()
+        return skipFrames * channels
+    }
+}
+
 class AudioPlayback(
     private val sourcePath: String,
 ) : AutoCloseable {
@@ -172,40 +194,58 @@ class AudioPlayback(
                 val outputIndex = decoder.dequeueOutputBuffer(info, DEQUEUE_TIMEOUT_US)
                 if (outputIndex >= 0) {
                     val buffer = decoder.getOutputBuffer(outputIndex)
-                    if (buffer != null && info.size > 0) {
-                        val shorts = ShortArray(info.size / 2)
-                        buffer.asShortBuffer().get(shorts)
-                        val floats = FloatArray(shorts.size) { shorts[it] / 32768f }
-                        runCatching {
-                            KinetixAudioNative.applyEq(
-                                samples = floats,
-                                lowDb = eqLowDb,
-                                midDb = eqMidDb,
-                                highDb = eqHighDb,
-                                sampleRate = sampleRate.toFloat(),
-                                channels = channels.coerceIn(1, 2),
-                                state = eqState,
+                    val byteCount = (info.size / 2) * 2
+                    if (buffer != null && byteCount > 0) {
+                        val slice =
+                            buffer.duplicate().apply {
+                                position(info.offset)
+                                limit(info.offset + byteCount)
+                            }.slice().order(ByteOrder.nativeOrder())
+                        val shorts = ShortArray(byteCount / 2)
+                        slice.asShortBuffer().get(shorts)
+                        val skipShorts =
+                            AudioPrerollTrimmer.samplesToSkip(
+                                info.presentationTimeUs,
+                                startPtsUs,
+                                sampleRate,
+                                channels,
+                                shorts.size,
                             )
+                        if (skipShorts < shorts.size) {
+                            val trimmed = if (skipShorts > 0) shorts.copyOfRange(skipShorts, shorts.size) else shorts
+                            val floats = FloatArray(trimmed.size) { trimmed[it] / 32768f }
+                            runCatching {
+                                KinetixAudioNative.applyEq(
+                                    samples = floats,
+                                    lowDb = eqLowDb,
+                                    midDb = eqMidDb,
+                                    highDb = eqHighDb,
+                                    sampleRate = sampleRate.toFloat(),
+                                    channels = channels.coerceIn(1, 2),
+                                    state = eqState,
+                                )
+                            }
+                            runCatching {
+                                KinetixAudioNative.applyCompressor(
+                                    samples = floats,
+                                    threshold = 0.7f,
+                                    ratio = 4f,
+                                    attackSeconds = 0.01f,
+                                    releaseSeconds = 0.1f,
+                                    sampleRate = sampleRate.toFloat(),
+                                    state = compressorState,
+                                )
+                            }
+                            runCatching { KinetixAudioNative.applyGainAndLimit(floats, 1f, 0.98f) }
+                            val pcm = ByteBuffer.allocate(floats.size * 2).order(ByteOrder.LITTLE_ENDIAN)
+                            floats.forEach { sample ->
+                                pcm.putShort((sample.coerceIn(-1f, 1f) * 32767f).toInt().toShort())
+                            }
+                            track.write(pcm.array(), 0, pcm.capacity(), AudioTrack.WRITE_BLOCKING)
                         }
-                        runCatching {
-                            KinetixAudioNative.applyCompressor(
-                                samples = floats,
-                                threshold = 0.7f,
-                                ratio = 4f,
-                                attackSeconds = 0.01f,
-                                releaseSeconds = 0.1f,
-                                sampleRate = sampleRate.toFloat(),
-                                state = compressorState,
-                            )
-                        }
-                        runCatching { KinetixAudioNative.applyGainAndLimit(floats, 1f, 0.98f) }
-                        val pcm = ByteBuffer.allocate(floats.size * 2).order(ByteOrder.LITTLE_ENDIAN)
-                        floats.forEach { sample ->
-                            pcm.putShort((sample.coerceIn(-1f, 1f) * 32767f).toInt().toShort())
-                        }
-                        track.write(pcm.array(), 0, pcm.capacity(), AudioTrack.WRITE_BLOCKING)
                     }
                     decoder.releaseOutputBuffer(outputIndex, false)
+                    if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) break
                 }
             }
             track.stop()

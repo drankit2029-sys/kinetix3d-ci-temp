@@ -10,6 +10,7 @@ package com.kinetix3d.studio
 
 import android.app.Application
 import android.util.Log
+import com.kinetix3d.media.DecoderPool
 import com.kinetix3d.model.DeviceCapabilityProfile
 import com.kinetix3d.model.DirtyRenderLock
 import com.kinetix3d.platform.HardwareCapabilityProfiler
@@ -31,6 +32,17 @@ class KinetixApplication : Application() {
 
     @Volatile
     private var platformApiOrNull: PlatformApi? = null
+
+    val decoderPool: DecoderPool =
+        DecoderPool(
+            capacity = DeviceCapabilityProfile.tier2Default(approximate = true).maxHwDecoders.coerceAtLeast(1),
+            reserved = 0,
+        )
+
+    val proxyPreemptionController: ProxyPreemptionController =
+        ProxyPreemptionController { platformApi.thermalAndMemory }
+
+    private var trimRegistration: AutoCloseable? = null
 
     /**
      * The single OS façade consumed by engine modules. Constructed during
@@ -61,7 +73,10 @@ class KinetixApplication : Application() {
         val cachedProfile = profiler.loadCachedProfile()
         val initialProfile = cachedProfile ?: DeviceCapabilityProfile.tier2Default(approximate = true)
         mutableDeviceProfile.value = initialProfile
-        platformApiOrNull = PlatformApiProvider.create(this, initialProfile)
+        decoderPool.updateCapacity(initialProfile.maxHwDecoders.coerceAtLeast(1))
+        val initialApi = PlatformApiProvider.create(this, initialProfile)
+        platformApiOrNull = initialApi
+        attachThermalListener(initialApi)
 
         appScope.launch {
             inspectRenderGuard()
@@ -69,9 +84,19 @@ class KinetixApplication : Application() {
                 val probedProfile = profiler.runFirstBootBenchmark()
                 if (probedProfile != mutableDeviceProfile.value) {
                     mutableDeviceProfile.value = probedProfile
-                    platformApiOrNull = PlatformApiProvider.create(this@KinetixApplication, probedProfile)
+                    decoderPool.updateCapacity(probedProfile.maxHwDecoders.coerceAtLeast(1))
+                    val newApi = PlatformApiProvider.create(this@KinetixApplication, probedProfile)
+                    platformApiOrNull = newApi
+                    attachThermalListener(newApi)
                 }
             }
+        }
+    }
+
+    private fun attachThermalListener(api: PlatformApi) {
+        trimRegistration?.close()
+        trimRegistration = api.thermalAndMemory.registerTrimCallback { reason ->
+            proxyPreemptionController.onTrimReason(reason)
         }
     }
 
@@ -99,6 +124,8 @@ class KinetixApplication : Application() {
     }
 
     override fun onTerminate() {
+        trimRegistration?.close()
+        decoderPool.close()
         appScope.cancel()
         super.onTerminate()
     }

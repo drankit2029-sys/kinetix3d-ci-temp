@@ -5,6 +5,7 @@ import com.kinetix3d.model.HardwareTier
 import com.kinetix3d.model.VideoMime
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
@@ -22,6 +23,9 @@ class ProxyDecisionPolicyTest {
         assertTrue(ProxyDecisionPolicy.shouldProxy(false, 3840, 2160, 60.0, VideoMime.H264, profile))
         assertTrue(ProxyDecisionPolicy.shouldProxy(false, 1920, 1080, 60.0, VideoMime.H264, profile))
         assertFalse(ProxyDecisionPolicy.shouldProxy(false, 960, 540, 30.0, VideoMime.H264, profile))
+        // 1080p over-proxying guard (spec)
+        assertFalse(ProxyDecisionPolicy.shouldProxy(false, 1920, 1080, 30.0, VideoMime.H264, profile))
+        assertFalse(ProxyDecisionPolicy.shouldProxy(false, 1080, 1920, 30.0, VideoMime.H264, profile))
     }
 
     @Test
@@ -56,7 +60,22 @@ class ProxyDecisionPolicyTest {
     fun `cfr timestamps are strictly uniformly spaced`() {
         assertEquals(0L, ProxyDecisionPolicy.cfrTimestamp(0, 30))
         assertEquals(33_333L, ProxyDecisionPolicy.cfrTimestamp(1, 30))
-        assertEquals(66_666L, ProxyDecisionPolicy.cfrTimestamp(2, 30))
+        assertEquals(66_667L, ProxyDecisionPolicy.cfrTimestamp(2, 30))
         assertEquals(0L, ProxyDecisionPolicy.cfrTimestamp(0, 0))
+        // 3000-frame zero-drift
+        assertEquals(100_000_000L, ProxyDecisionPolicy.cfrTimestamp(3000, 30))
+    }
+
+    @Test
+    fun `proxy path detection and export guard`() {
+        assertTrue(ProxyDecisionPolicy.isProxyPath("/data/proxies/foo_720p_30fps.mp4"))
+        assertTrue(ProxyDecisionPolicy.isProxyPath("/sdcard/foo_544p_30fps.mp4"))
+        assertTrue(ProxyDecisionPolicy.isProxyPath("/sdcard/foo_960p_30fps.mp4"))
+        assertTrue(ProxyDecisionPolicy.isProxyPath("/sdcard/foo_1280p_60fps.mp4"))
+        assertFalse(ProxyDecisionPolicy.isProxyPath("/sdcard/DCIM/original.mp4"))
+        ProxyDecisionPolicy.assertNotProxyPath("/sdcard/DCIM/original.mp4", "source")
+        assertFailsWith<IllegalArgumentException> {
+            ProxyDecisionPolicy.assertNotProxyPath("/data/proxies/foo_720p_30fps.mp4", "source")
+        }
     }
 }

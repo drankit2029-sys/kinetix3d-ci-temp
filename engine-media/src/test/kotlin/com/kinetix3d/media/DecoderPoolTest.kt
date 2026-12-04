@@ -75,4 +75,23 @@ class DecoderPoolTest {
         assertEquals(1, pool.capacity)
         assertNotNull(pool.acquire("a"))
     }
+
+    @Test
+    fun updateCapacityGrowShrinkAndClamp() {
+        val pool = DecoderPool(capacity = 1, reserved = 0)
+        val a = assertNotNull(pool.acquire("a"))
+        assertNull(pool.acquire("b"))
+        pool.updateCapacity(2)
+        val b = assertNotNull(pool.acquire("b"))
+        // shrink below activeCount: no new leases
+        pool.updateCapacity(1)
+        assertEquals(0, pool.availableCount)
+        assertNull(pool.acquire("c"))
+        pool.setReserved(5)
+        assertEquals(1, pool.stats().reserved)
+        pool.release(a)
+        pool.release(b)
+        pool.updateCapacity(0)
+        assertEquals(1, pool.capacity)
+    }
 }

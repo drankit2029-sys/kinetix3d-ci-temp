@@ -13,6 +13,7 @@ import android.media.MediaFormat
 import android.media.MediaMuxer
 import android.util.Log
 import android.view.Surface
+import com.kinetix3d.media.DecoderPool
 import com.kinetix3d.model.CompSettings
 import com.kinetix3d.model.DeviceCapabilityProfile
 import com.kinetix3d.model.NodeGraph
@@ -44,16 +45,18 @@ class HardwareExportSession(
     private val overlayPtsOffsetUs: Long = 0L,
     private val mimeType: String = MediaFormat.MIMETYPE_VIDEO_AVC,
     private val bitRate: Int = DEFAULT_BIT_RATE,
+    private val decoderPool: DecoderPool? = null,
 ) {
     fun export(
         onProgress: (Float) -> Unit = {},
         isCancelled: () -> Boolean = { false },
     ): ExportResult {
+        ExportSourceGuard.validate(sourcePath, overlayPath)
         val width = comp.width
         val height = comp.height
         val fps = comp.fps
-        val rangeUs = (durationUs - startUs).coerceAtLeast(1L)
-        val frameCount = ((rangeUs / 1_000_000.0) * fps).toInt().coerceAtLeast(1)
+        val rangeUs = ExportRangePolicy.effectiveRangeUs(durationUs)
+        val frameCount = ExportRangePolicy.frameCount(rangeUs, fps)
         val format =
             MediaFormat.createVideoFormat(mimeType, width, height).apply {
                 setInteger(
@@ -76,10 +79,10 @@ class HardwareExportSession(
             try {
                 encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
             } catch (throwable: Throwable) {
-                val width = format.getInteger(MediaFormat.KEY_WIDTH)
-                val height = format.getInteger(MediaFormat.KEY_HEIGHT)
+                val w = format.getInteger(MediaFormat.KEY_WIDTH)
+                val h = format.getInteger(MediaFormat.KEY_HEIGHT)
                 throw IllegalStateException(
-                    "Encoder does not support $width×$height; choose a lower export resolution",
+                    "Encoder does not support $w×$h; choose a lower export resolution",
                     throwable,
                 )
             }
@@ -96,9 +99,9 @@ class HardwareExportSession(
             check(egl.makeCurrent()) { "EGL makeCurrent failed" }
             val fboPool = ReferenceCountedFboPool(FboBudget.forProfile(profile).exportBudgetBytes)
             pool = fboPool
-            val videoSource = SynchronousVideoSource(sourcePath)
+            val videoSource = SynchronousVideoSource(sourcePath, decoderPool)
             source = videoSource
-            val overlay = overlayPath?.let { SynchronousVideoSource(it) }
+            val overlay = overlayPath?.let { SynchronousVideoSource(it, decoderPool) }
             overlaySource = overlay
             val dag = DagRenderExecutor(fboPool, videoSource, overlay)
             executor = dag
@@ -115,28 +118,29 @@ class HardwareExportSession(
             val info = MediaCodec.BufferInfo()
             for (frameIndex in 0 until frameCount) {
                 if (isCancelled()) throw CancellationException("Export cancelled")
-                val ptsUs = startUs + (frameIndex * 1_000_000.0 / fps).toLong()
-                videoSource.update(ptsUs)
+                val relativePtsUs = ExportRangePolicy.relativePtsUs(frameIndex, fps)
+                val sourcePtsUs = startUs.coerceAtLeast(0L) + relativePtsUs
+                videoSource.update(sourcePtsUs)
                 check(
                     dag.render(
                         plan = plan,
                         graph = graph,
                         windowWidth = width,
                         windowHeight = height,
-                        ptsUs = ptsUs,
+                        ptsUs = sourcePtsUs,
                         playing = false,
-                        overlayPtsUs = ptsUs + overlayPtsOffsetUs,
+                        overlayPtsUs = sourcePtsUs + overlayPtsOffsetUs,
                     ),
                 ) {
                     "DAG render failed at frame $frameIndex"
                 }
-                egl.setPresentationTime(ptsUs * 1_000L)
+                egl.setPresentationTime(relativePtsUs * 1_000L)
                 check(egl.swapBuffers()) { "eglSwapBuffers failed at frame $frameIndex" }
-                drainEncoder(encoder, mediaMuxer, info, muxerState, endOfStream = false)
+                drainEncoder(encoder, mediaMuxer, info, muxerState, endOfStream = false, isCancelled = isCancelled)
                 onProgress((frameIndex + 1).toFloat() / frameCount)
             }
             encoder.signalEndOfInputStream()
-            drainEncoder(encoder, mediaMuxer, info, muxerState, endOfStream = true)
+            drainEncoder(encoder, mediaMuxer, info, muxerState, endOfStream = true, isCancelled = isCancelled)
             return ExportResult(outputFile, frameCount, rangeUs, mimeType)
         } finally {
             runCatching { executor?.close() }
@@ -158,9 +162,15 @@ class HardwareExportSession(
         info: MediaCodec.BufferInfo,
         state: MuxerState,
         endOfStream: Boolean,
+        isCancelled: () -> Boolean,
     ) {
         val timeoutUs = if (endOfStream) EOS_TIMEOUT_US else 0L
+        val deadline = if (endOfStream) System.nanoTime() + EOS_DRAIN_TIMEOUT_MS * 1_000_000L else Long.MAX_VALUE
         while (true) {
+            if (isCancelled()) throw CancellationException("Export cancelled")
+            if (endOfStream && System.nanoTime() > deadline) {
+                throw IllegalStateException("Export encoder EOS drain timed out")
+            }
             val outputIndex = encoder.dequeueOutputBuffer(info, timeoutUs)
             when {
                 outputIndex == MediaCodec.INFO_TRY_AGAIN_LATER -> {
@@ -184,6 +194,14 @@ class HardwareExportSession(
                         if (info.size > 0 && state.started) {
                             buffer.position(info.offset)
                             buffer.limit(info.offset + info.size)
+                            val candidate = info.presentationTimeUs
+                            val monoPtsUs = if (state.lastMuxedPtsUs == Long.MIN_VALUE) {
+                                candidate.coerceAtLeast(0L)
+                            } else {
+                                maxOf(candidate, state.lastMuxedPtsUs + 1L)
+                            }
+                            info.presentationTimeUs = monoPtsUs
+                            state.lastMuxedPtsUs = monoPtsUs
                             muxer.writeSampleData(state.trackIndex, buffer, info)
                         }
                     }
@@ -197,11 +215,13 @@ class HardwareExportSession(
     private class MuxerState {
         var trackIndex = -1
         var started = false
+        var lastMuxedPtsUs: Long = Long.MIN_VALUE
     }
 
     companion object {
         private const val TAG = "KinetixExport"
         private const val DEFAULT_BIT_RATE = 12_000_000
         private const val EOS_TIMEOUT_US = 10_000L
+        private const val EOS_DRAIN_TIMEOUT_MS = 10_000L
     }
 }

@@ -11,6 +11,7 @@ import android.graphics.PixelFormat
 import android.util.AttributeSet
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import com.kinetix3d.media.DecoderPool
 import com.kinetix3d.model.CompSettings
 import com.kinetix3d.model.CompositionGraph
 import com.kinetix3d.model.DeviceCapabilityProfile
@@ -19,7 +20,7 @@ import com.kinetix3d.model.ProjectState
 import com.kinetix3d.model.TransientOverrideMap
 import kotlinx.collections.immutable.persistentMapOf
 import java.io.File
-import kotlin.math.abs
+import java.util.concurrent.atomic.AtomicBoolean
 
 class KinetixRenderView
     @JvmOverloads
@@ -34,10 +35,12 @@ class KinetixRenderView
         private var projectGraph: NodeGraph? = null
         private var playheadUs = 0L
         private var lastPostedPlayheadUs = -1L
+        private var lastPostedOverlayPtsUs = -1L
         private var ticketPosted = false
         private var isPlaying = false
         private var previewScale = 0.25f
         private var overlayPtsUs = 0L
+        private val released = AtomicBoolean(false)
 
         /** Preview telemetry callback, delivered on the UI thread. */
         var onStats: ((RenderStats) -> Unit)? = null
@@ -49,6 +52,10 @@ class KinetixRenderView
             holder.setFormat(PixelFormat.RGBA_8888)
         }
 
+        fun setDecoderPool(pool: DecoderPool) {
+            renderThread.setSharedDecoderPool(pool)
+        }
+
         fun setSourcePath(path: String?) {
             renderThread.setSourcePath(path)
         }
@@ -58,7 +65,7 @@ class KinetixRenderView
         }
 
         fun setOverlayPtsUs(ptsUs: Long) {
-            overlayPtsUs = ptsUs
+            setPlaybackState(playheadUs, ptsUs, isPlaying)
         }
 
         fun setDeviceProfile(profile: DeviceCapabilityProfile) {
@@ -79,17 +86,23 @@ class KinetixRenderView
         }
 
         fun setPlayheadUs(ptsUs: Long) {
-            playheadUs = ptsUs
-            val throttle = if (isPlaying) PLAYING_THROTTLE_US else PLAYHEAD_THROTTLE_US
-            if (abs(ptsUs - lastPostedPlayheadUs) < throttle) return
-            lastPostedPlayheadUs = ptsUs
-            if (ticketPosted) postDemoTicket()
+            setPlaybackState(ptsUs, overlayPtsUs, isPlaying)
         }
 
         fun setPlaying(playing: Boolean) {
-            if (isPlaying == playing) return
-            isPlaying = playing
-            if (ticketPosted) postDemoTicket()
+            setPlaybackState(playheadUs, overlayPtsUs, playing)
+        }
+
+        fun setPlaybackState(playheadUs: Long, overlayPtsUs: Long, playing: Boolean) {
+            val isColdStart = lastPostedPlayheadUs < 0L
+            if (isColdStart || playheadUs != lastPostedPlayheadUs || overlayPtsUs != lastPostedOverlayPtsUs || playing != isPlaying) {
+                this.playheadUs = playheadUs
+                this.overlayPtsUs = overlayPtsUs
+                this.isPlaying = playing
+                lastPostedPlayheadUs = playheadUs
+                lastPostedOverlayPtsUs = overlayPtsUs
+                if (ticketPosted) postDemoTicket()
+            }
         }
 
         fun setPreviewScale(scale: Float) {
@@ -97,6 +110,21 @@ class KinetixRenderView
             if (previewScale == clamped) return
             previewScale = clamped
             if (ticketPosted) postDemoTicket()
+        }
+
+        fun pauseForExport(timeoutMs: Long = 1_500L) {
+            renderThread.pauseForExport(timeoutMs)
+        }
+
+        fun resumeAfterExport() {
+            renderThread.resumeAfterExport()
+        }
+
+        fun release() {
+            if (!released.compareAndSet(false, true)) return
+            holder.removeCallback(this)
+            onStats = null
+            renderThread.close()
         }
 
         override fun surfaceCreated(holder: SurfaceHolder) {
@@ -118,7 +146,6 @@ class KinetixRenderView
         }
 
         override fun onDetachedFromWindow() {
-            renderThread.close()
             super.onDetachedFromWindow()
         }
 
@@ -153,9 +180,6 @@ class KinetixRenderView
         }
 
         companion object {
-            private const val PLAYHEAD_THROTTLE_US = 33_000L
-            private const val PLAYING_THROTTLE_US = 16_000L
-
             /** Demo media lookup shared by the preview and the export session. */
             fun findTestMedia(context: Context): String? {
                 val directory = context.getExternalFilesDir(null) ?: return null

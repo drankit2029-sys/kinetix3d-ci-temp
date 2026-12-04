@@ -40,6 +40,7 @@ dependencies {
     implementation(project(":core-model"))
     implementation(project(":core-platform-api"))
     implementation(project(":engine-render"))
+    implementation(project(":engine-media"))
 
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.runtime.ktx)

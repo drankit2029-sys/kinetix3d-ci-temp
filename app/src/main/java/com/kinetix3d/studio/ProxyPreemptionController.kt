@@ -1,0 +1,94 @@
+package com.kinetix3d.studio
+
+import com.kinetix3d.media.AllIntraProxyWorker
+import com.kinetix3d.platform.api.ThermalAndMemoryApiManager
+import com.kinetix3d.platform.api.ThermalStatus
+import com.kinetix3d.platform.api.TrimReason
+import com.kinetix3d.render.KinetixRenderView
+import kotlinx.coroutines.withTimeoutOrNull
+import java.lang.ref.WeakReference
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CopyOnWriteArraySet
+import java.util.concurrent.atomic.AtomicBoolean
+
+class ProxyPreemptionController(
+    private val thermalApiProvider: () -> ThermalAndMemoryApiManager,
+) {
+    private val renderViews = CopyOnWriteArrayList<WeakReference<KinetixRenderView>>()
+    private val workers = CopyOnWriteArraySet<AllIntraProxyWorker>()
+    private val throttled = AtomicBoolean(false)
+    private val exportActive = AtomicBoolean(false)
+
+    fun registerRenderView(view: KinetixRenderView) {
+        renderViews.add(WeakReference(view))
+    }
+
+    fun unregisterRenderView(view: KinetixRenderView) {
+        renderViews.removeAll { ref -> ref.get() == null || ref.get() === view }
+    }
+
+    fun registerProxyWorker(worker: AllIntraProxyWorker) {
+        workers.add(worker)
+    }
+
+    fun unregisterProxyWorker(worker: AllIntraProxyWorker) {
+        workers.remove(worker)
+    }
+
+    fun onTrimReason(reason: TrimReason) {
+        when (reason) {
+            TrimReason.THERMAL, TrimReason.LOW_MEMORY -> {
+                throttled.set(true)
+                workers.forEach { it.cancel() }
+            }
+            TrimReason.UI_HIDDEN,
+            TrimReason.BACKGROUND,
+            TrimReason.FOREGROUND,
+            TrimReason.UNKNOWN,
+            -> Unit
+        }
+    }
+
+    fun canStartProxy(): Boolean {
+        if (exportActive.get()) return false
+        return when (thermalApiProvider().currentThermalStatus()) {
+            ThermalStatus.NONE, ThermalStatus.LIGHT -> {
+                throttled.set(false)
+                true
+            }
+            else -> {
+                throttled.set(true)
+                false
+            }
+        }
+    }
+
+    fun isThermalOrMemoryThrottled(): Boolean = throttled.get()
+
+    fun onForegroundResumed() {
+        when (thermalApiProvider().currentThermalStatus()) {
+            ThermalStatus.NONE, ThermalStatus.LIGHT -> throttled.set(false)
+            else -> throttled.set(true)
+        }
+    }
+
+    suspend fun beginExportPreemption(timeoutMs: Long = 1_500L) {
+        exportActive.set(true)
+        workers.forEach { it.cancel() }
+        withTimeoutOrNull(timeoutMs) {
+            workers.forEach { it.await() }
+        }
+        for (ref in renderViews) {
+            val view = ref.get() ?: continue
+            view.pauseForExport(timeoutMs)
+        }
+    }
+
+    fun endExportPreemption() {
+        exportActive.set(false)
+        for (ref in renderViews) {
+            val view = ref.get() ?: continue
+            view.resumeAfterExport()
+        }
+    }
+}

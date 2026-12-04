@@ -17,6 +17,7 @@ import android.util.Log
 import android.view.Surface
 import com.kinetix3d.media.DecoderPool
 import java.io.File
+import java.util.concurrent.atomic.AtomicLong
 
 class MediaCodecSource(
     private val path: String,
@@ -31,6 +32,7 @@ class MediaCodecSource(
     private var surfaceTexture: SurfaceTexture? = null
     private var surface: Surface? = null
     private var lease: DecoderPool.Lease? = null
+    @Volatile
     private var decodeThread: Thread? = null
 
     @Volatile
@@ -39,8 +41,8 @@ class MediaCodecSource(
     @Volatile
     private var playing = false
 
-    @Volatile
-    private var seekTargetUs = NO_SEEK
+    private val seekTargetUs = AtomicLong(NO_SEEK)
+    private val pendingSeekTargetUs = AtomicLong(NO_SEEK)
 
     @Volatile
     private var decodedPtsUs = -1L
@@ -50,6 +52,19 @@ class MediaCodecSource(
 
     @Volatile
     private var ready = false
+
+    @Volatile
+    private var eofReached = false
+
+    @Volatile
+    private var lastFailedSeekTargetUs = NO_SEEK
+
+    @Volatile
+    private var consecutiveSeekFailures = 0
+
+    private val releaseLock = Any()
+    private var decodeLoopExited = false
+    private var releaseRequested = false
 
     private val wakeLock = Object()
     private val transform = FloatArray(16)
@@ -103,9 +118,12 @@ class MediaCodecSource(
         if (playing) {
             val target = lastTargetUs
             if (target >= 0L &&
-                (decodedPtsUs < 0L || target - decodedPtsUs > PlaybackSeekPolicy.SEEK_THRESHOLD_US)
+                PlaybackSeekPolicy.needsSeek(target, decodedPtsUs, lastTargetUs, true) &&
+                !PlaybackSeekPolicy.shouldSuppressSeek(target, pendingSeekTargetUs.get(), true) &&
+                (target != lastFailedSeekTargetUs || consecutiveSeekFailures < MAX_CONSECUTIVE_SEEK_FAILURES)
             ) {
-                seekTargetUs = target
+                pendingSeekTargetUs.set(target)
+                seekTargetUs.set(target)
             }
             wake()
         }
@@ -114,8 +132,16 @@ class MediaCodecSource(
     override fun update(ptsUs: Long) {
         val st = surfaceTexture ?: return
         val target = ptsUs.coerceAtLeast(0L)
-        if (PlaybackSeekPolicy.needsSeek(target, decodedPtsUs, lastTargetUs, playing)) {
-            seekTargetUs = target
+        val needsSeek = PlaybackSeekPolicy.needsSeek(target, decodedPtsUs, lastTargetUs, playing)
+        val suppressed = PlaybackSeekPolicy.shouldSuppressSeek(target, pendingSeekTargetUs.get(), playing)
+        val retryBlocked = target == lastFailedSeekTargetUs && consecutiveSeekFailures >= MAX_CONSECUTIVE_SEEK_FAILURES
+        if (needsSeek && !suppressed && !retryBlocked) {
+            pendingSeekTargetUs.set(target)
+            seekTargetUs.set(target)
+            wake()
+        } else if (playing && decodedPtsUs >= 0L && !eofReached &&
+            target + PlaybackSeekPolicy.PLAYBACK_LEAD_US >= decodedPtsUs
+        ) {
             wake()
         }
         lastTargetUs = target
@@ -144,15 +170,22 @@ class MediaCodecSource(
                 Log.w(TAG, "decode thread still alive; deferring surface release")
             }
         }
-        if (thread == null || !thread.isAlive) {
-            runCatching { surface?.release() }
-            surface = null
-            runCatching { surfaceTexture?.release() }
-            surfaceTexture = null
+        synchronized(releaseLock) {
+            releaseRequested = true
+            if (decodeLoopExited || thread == null) {
+                releaseLeaseAndSurfaceLocked(deleteGlTexture = true)
+            }
         }
+    }
+
+    private fun releaseLeaseAndSurfaceLocked(deleteGlTexture: Boolean) {
+        runCatching { surface?.release() }
+        surface = null
+        runCatching { surfaceTexture?.release() }
+        surfaceTexture = null
         lease?.let { decoderPool?.release(it) }
         lease = null
-        if (textureId != 0) {
+        if (deleteGlTexture && textureId != 0) {
             GLES20.glDeleteTextures(1, intArrayOf(textureId), 0)
             textureId = 0
         }
@@ -193,15 +226,32 @@ class MediaCodecSource(
             val state = DecodeState()
             val info = MediaCodec.BufferInfo()
             while (running) {
-                val target = seekTargetUs
+                val target = seekTargetUs.getAndSet(NO_SEEK)
                 if (target != NO_SEEK) {
-                    seekTargetUs = NO_SEEK
                     Log.d(TAG, "seek target=$target decoded=$decodedPtsUs playing=$playing")
+                    eofReached = false
                     mediaExtractor.seekTo(target, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
                     decoder.flush()
                     state.reset()
-                    decodedPtsUs = decodeToTarget(decoder, mediaExtractor, target, info, state)
+                    val result = decodeToTarget(decoder, mediaExtractor, target, info, state)
+                    if (result >= 0L) {
+                        decodedPtsUs = result
+                        consecutiveSeekFailures = 0
+                        lastFailedSeekTargetUs = NO_SEEK
+                    } else {
+                        if (target == lastFailedSeekTargetUs) {
+                            consecutiveSeekFailures++
+                        } else {
+                            lastFailedSeekTargetUs = target
+                            consecutiveSeekFailures = 1
+                        }
+                    }
+                    pendingSeekTargetUs.compareAndSet(target, NO_SEEK)
                     if (!playing) continue
+                }
+                if (eofReached && seekTargetUs.get() == NO_SEEK) {
+                    waitForWake(IDLE_WAIT_MS)
+                    continue
                 }
                 if (!playing) {
                     waitForWake(IDLE_WAIT_MS)
@@ -214,10 +264,6 @@ class MediaCodecSource(
                 }
                 val progressed = decodeNext(decoder, mediaExtractor, info, state, lastTargetUs)
                 if (!progressed) waitForWake(IDLE_WAIT_MS)
-                if (state.outputDone) {
-                    playing = false
-                    waitForWake(IDLE_WAIT_MS)
-                }
             }
         } catch (throwable: Throwable) {
             Log.w(TAG, "decode loop failed for $path", throwable)
@@ -226,6 +272,12 @@ class MediaCodecSource(
             runCatching { codec?.stop() }
             runCatching { codec?.release() }
             runCatching { extractor?.release() }
+            synchronized(releaseLock) {
+                decodeLoopExited = true
+                if (releaseRequested) {
+                    releaseLeaseAndSurfaceLocked(deleteGlTexture = false)
+                }
+            }
         }
     }
 
@@ -238,13 +290,26 @@ class MediaCodecSource(
     ): Boolean {
         var progressed = feedInput(decoder, extractor, state)
         val outputIndex = decoder.dequeueOutputBuffer(info, DEQUEUE_TIMEOUT_US)
-        if (outputIndex >= 0) {
-            val render = !PlaybackSeekPolicy.shouldDropFrame(info.presentationTimeUs, lastTargetUs)
-            decoder.releaseOutputBuffer(outputIndex, render)
-            state.currentPtsUs = info.presentationTimeUs
-            decodedPtsUs = info.presentationTimeUs
-            if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) state.outputDone = true
-            progressed = true
+        when {
+            outputIndex >= 0 -> {
+                val hasData = info.size > 0
+                val end = info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
+                val render = hasData && !PlaybackSeekPolicy.shouldDropFrame(info.presentationTimeUs, lastTargetUs)
+                decoder.releaseOutputBuffer(outputIndex, render)
+                if (hasData) {
+                    state.currentPtsUs = info.presentationTimeUs
+                    decodedPtsUs = info.presentationTimeUs
+                }
+                if (end) {
+                    state.outputDone = true
+                    eofReached = true
+                }
+                progressed = true
+            }
+            outputIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED ||
+                outputIndex == MediaCodec.INFO_OUTPUT_BUFFERS_CHANGED -> {
+                progressed = true
+            }
         }
         return progressed
     }
@@ -259,21 +324,39 @@ class MediaCodecSource(
         val deadline = System.nanoTime() + SEEK_TIMEOUT_NANOS
         var lastPts = -1L
         while (running && System.nanoTime() < deadline) {
+            if (seekTargetUs.get() != NO_SEEK) return lastPts
             feedInput(decoder, extractor, state)
             val outputIndex = decoder.dequeueOutputBuffer(info, DEQUEUE_TIMEOUT_US)
-            if (outputIndex >= 0) {
-                val pts = info.presentationTimeUs
-                val end = info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
-                if (pts >= targetUs || end) {
-                    decoder.releaseOutputBuffer(outputIndex, true)
-                    state.currentPtsUs = pts
-                    state.outputDone = end
-                    // A target past EOF must not re-seek on every rendered frame:
-                    // report the clock as caught up and let the loop stop playback.
-                    return if (end && pts < targetUs) targetUs else pts
+            when {
+                outputIndex >= 0 -> {
+                    val pts = info.presentationTimeUs
+                    val end = info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
+                    val hasData = info.size > 0
+                    val remainingNanos = deadline - System.nanoTime()
+                    if (hasData) {
+                        if (pts >= targetUs || end || remainingNanos < OPPORTUNISTIC_RENDER_WINDOW_NANOS) {
+                            decoder.releaseOutputBuffer(outputIndex, true)
+                            state.currentPtsUs = pts
+                            state.outputDone = end
+                            if (end) eofReached = true
+                            return if (end && pts < targetUs) targetUs else pts
+                        } else {
+                            decoder.releaseOutputBuffer(outputIndex, false)
+                            lastPts = pts
+                        }
+                    } else {
+                        decoder.releaseOutputBuffer(outputIndex, false)
+                        if (end) {
+                            state.outputDone = true
+                            eofReached = true
+                            return if (lastPts >= 0L) targetUs else -1L
+                        }
+                    }
                 }
-                decoder.releaseOutputBuffer(outputIndex, false)
-                lastPts = pts
+                outputIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED ||
+                    outputIndex == MediaCodec.INFO_OUTPUT_BUFFERS_CHANGED -> {
+                    // keep looping
+                }
             }
         }
         return lastPts
@@ -333,14 +416,13 @@ class MediaCodecSource(
             GLES20.GL_TEXTURE_WRAP_T,
             GLES20.GL_CLAMP_TO_EDGE,
         )
-        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, 0)
     }
 
-    private class DecodeState {
-        var inputDone = false
-        var outputDone = false
-        var currentPtsUs = -1L
-
+    private data class DecodeState(
+        var inputDone: Boolean = false,
+        var outputDone: Boolean = false,
+        var currentPtsUs: Long = -1L,
+    ) {
         fun reset() {
             inputDone = false
             outputDone = false
@@ -351,12 +433,14 @@ class MediaCodecSource(
     companion object {
         private const val TAG = "KinetixMediaCodecSource"
         private const val NO_SEEK = Long.MIN_VALUE
-        private const val DEQUEUE_TIMEOUT_US = 10_000L
         private const val IDLE_WAIT_MS = 10L
+        private const val SEEK_TIMEOUT_NANOS = 500_000_000L
+        private const val READY_TIMEOUT_NANOS = 1_000_000_000L
         private const val READY_POLL_MS = 5L
-        private const val READY_TIMEOUT_NANOS = 2_000_000_000L
-        private const val SEEK_TIMEOUT_NANOS = 2_000_000_000L
-        private const val RELEASE_JOIN_MS = 1_000L
+        private const val RELEASE_JOIN_MS = 1_500L
         private const val RELEASE_DRAIN_ATTEMPTS = 4
+        private const val DEQUEUE_TIMEOUT_US = 10_000L
+        private const val OPPORTUNISTIC_RENDER_WINDOW_NANOS = 150_000_000L
+        private const val MAX_CONSECUTIVE_SEEK_FAILURES = 3
     }
 }

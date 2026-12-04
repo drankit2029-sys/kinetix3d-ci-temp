@@ -27,7 +27,7 @@ object ProxyDecisionPolicy {
         profile: DeviceCapabilityProfile,
     ): Boolean {
         if (vfr) return true
-        if (width > 1080 || height > 1080) return true
+        if (minOf(width, height) > 1080 || maxOf(width, height) > 1920) return true
         val ceiling = profile.decodeMatrix[mime] ?: return false
         val maxSide = maxOf(ceiling.width, ceiling.height)
         return maxOf(width, height) > maxSide || fps > ceiling.fps
@@ -76,7 +76,17 @@ object ProxyDecisionPolicy {
         cfrFps: Int,
     ): Long {
         val rate = cfrFps.coerceAtLeast(1)
-        val stepUs = 1_000_000L / rate
-        return frameIndex.toLong() * stepUs
+        return Math.round(frameIndex.toDouble() * 1_000_000.0 / rate)
+    }
+
+    fun isProxyPath(path: String): Boolean {
+        val normalized = path.replace('\\', '/')
+        if (normalized.contains("/proxies/")) return true
+        val name = normalized.substringAfterLast('/')
+        return Regex(".*_(540|544|720|960|1280)p_\\d+fps\\.mp4$", RegexOption.IGNORE_CASE).matches(name)
+    }
+
+    fun assertNotProxyPath(path: String, role: String = "source") {
+        require(!isProxyPath(path)) { "Export $role cannot use proxy file: $path" }
     }
 }

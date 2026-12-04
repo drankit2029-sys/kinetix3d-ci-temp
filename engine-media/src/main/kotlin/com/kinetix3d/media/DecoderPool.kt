@@ -22,12 +22,15 @@ class DecoderPool(
         val available: Int,
     )
 
-    val capacity: Int = capacity.coerceAtLeast(1)
+    private var maxCapacity: Int = capacity.coerceAtLeast(1)
+
+    val capacity: Int
+        get() = synchronized(lock) { maxCapacity }
 
     private val lock = Any()
     private val active = LinkedHashMap<Long, Lease>()
     private var nextId = 1L
-    private var reservedSlots = reserved.coerceIn(0, this.capacity)
+    private var reservedSlots = reserved.coerceIn(0, this.maxCapacity)
     private var closed = false
 
     val activeCount: Int
@@ -51,14 +54,21 @@ class DecoderPool(
 
     fun setReserved(count: Int) {
         synchronized(lock) {
-            reservedSlots = count.coerceIn(0, capacity)
+            reservedSlots = count.coerceIn(0, maxCapacity)
+        }
+    }
+
+    fun updateCapacity(newCapacity: Int) {
+        synchronized(lock) {
+            maxCapacity = newCapacity.coerceAtLeast(1)
+            reservedSlots = reservedSlots.coerceIn(0, maxCapacity)
         }
     }
 
     fun stats(): Stats =
         synchronized(lock) {
             Stats(
-                capacity = capacity,
+                capacity = maxCapacity,
                 reserved = reservedSlots,
                 active = active.size,
                 available = availableLocked(),
@@ -72,5 +82,5 @@ class DecoderPool(
         }
     }
 
-    private fun availableLocked(): Int = (capacity - reservedSlots - active.size).coerceAtLeast(0)
+    private fun availableLocked(): Int = (maxCapacity - reservedSlots - active.size).coerceAtLeast(0)
 }

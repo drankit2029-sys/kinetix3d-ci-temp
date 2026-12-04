@@ -30,12 +30,17 @@ import com.kinetix3d.ui.ExportState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.util.concurrent.CancellationException
 
@@ -55,10 +60,13 @@ class ExportForegroundService : Service() {
     ): Int {
         if (intent?.action == ACTION_CANCEL) {
             cancelRequested = true
-            job?.cancel()
             mutableState.value = ExportState.Cancelled
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
+            if (job?.isActive == true) {
+                job?.cancel()
+            } else {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+            }
             return START_NOT_STICKY
         }
         val request = intent?.toExportRequest()
@@ -73,11 +81,15 @@ class ExportForegroundService : Service() {
         job?.cancel()
         job =
             scope.launch {
+                var published = false
+                var output: File? = null
+                val kinetix = application as? KinetixApplication
                 try {
                     val profile =
                         HardwareCapabilityProfiler(this@ExportForegroundService).loadCachedProfile()
                             ?: DeviceCapabilityProfile.tier2Default()
-                    val output = File(cacheDir, "kinetix-export-${System.currentTimeMillis()}.mp4")
+                    kinetix?.proxyPreemptionController?.beginExportPreemption()
+                    output = File(cacheDir, "kinetix-export-${System.currentTimeMillis()}.mp4")
                     val result =
                         HardwareExportSession(
                             sourcePath = request.sourcePath,
@@ -95,6 +107,7 @@ class ExportForegroundService : Service() {
                             overlayPath = request.overlayPath,
                             overlayPtsOffsetUs = request.overlayPtsOffsetUs,
                             bitRate = request.bitRate,
+                            decoderPool = kinetix?.decoderPool,
                         ).export(
                             onProgress = { progress ->
                                 mutableState.value = ExportState.Running(progress)
@@ -109,7 +122,7 @@ class ExportForegroundService : Service() {
                             result.file.name,
                             result.mimeType,
                         )
-                    output.delete()
+                    published = true
                     mutableState.value = ExportState.Success(uri.toString(), result.frames)
                     notifyCompletion(uri.toString(), result.frames)
                 } catch (throwable: Throwable) {
@@ -120,14 +133,24 @@ class ExportForegroundService : Service() {
                         updateNotification(0f, "Export failed")
                     }
                 } finally {
-                    stopForeground(STOP_FOREGROUND_REMOVE)
-                    stopSelf()
+                    withContext(NonCancellable) {
+                        runCatching { output?.delete() }
+                        runCatching { kinetix?.proxyPreemptionController?.endExportPreemption() }
+                        if (job === coroutineContext[Job]) {
+                            stopForeground(STOP_FOREGROUND_REMOVE)
+                            stopSelf()
+                        }
+                    }
                 }
             }
         return START_NOT_STICKY
     }
 
     override fun onDestroy() {
+        cancelRequested = true
+        runBlocking {
+            withTimeoutOrNull(1_500L) { job?.cancelAndJoin() }
+        }
         scope.cancel()
         super.onDestroy()
     }

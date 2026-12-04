@@ -5,6 +5,8 @@
 
 package com.kinetix3d.render
 
+import kotlin.math.abs
+
 /**
  * Decides when the decode thread must seek and when it should pace or drop
  * frames. Keeping this pure lets the JVM tests cover the 4K60 stutter bug
@@ -27,10 +29,24 @@ object PlaybackSeekPolicy {
         lastTargetUs: Long,
         playing: Boolean,
     ): Boolean {
+        if (targetUs < 0L) return false
+        if (!playing) return targetUs != lastTargetUs || decodedPtsUs < 0L
         if (decodedPtsUs < 0L) return false
-        if (!playing) return targetUs != lastTargetUs
         if (decodedPtsUs - targetUs > BACKWARD_SEEK_TOLERANCE_US) return true
         return targetUs - decodedPtsUs > SEEK_THRESHOLD_US
+    }
+
+    fun shouldSuppressSeek(
+        targetUs: Long,
+        inFlightSeekTargetUs: Long,
+        playing: Boolean,
+    ): Boolean {
+        if (inFlightSeekTargetUs == Long.MIN_VALUE) return false
+        return if (playing) {
+            abs(targetUs - inFlightSeekTargetUs) <= SEEK_THRESHOLD_US
+        } else {
+            targetUs == inFlightSeekTargetUs
+        }
     }
 
     /** True when the decoder is too far ahead of the playback clock. */

@@ -16,11 +16,14 @@ import com.kinetix3d.model.DirtyRenderLock
 import com.kinetix3d.render.plan.DagRenderPlanner
 import com.kinetix3d.render.plan.RenderPlan
 import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 class RenderThread(
     filesDir: File,
+    private var sharedDecoderPool: DecoderPool? = null,
 ) : AutoCloseable {
     private val thread = HandlerThread(THREAD_NAME).apply { start() }
     private val handler = Handler(thread.looper)
@@ -38,13 +41,16 @@ class RenderThread(
     @Volatile
     private var overlaySourcePath: String? = null
 
+    @Volatile
+    private var pausedForExport = false
+
     private var lastTicket: RenderTicket? = null
 
     private var eglCore: EglCore? = null
     private var renderer: TestPatternRenderer? = null
     private var executor: DagRenderExecutor? = null
     private var pool: ReferenceCountedFboPool? = null
-    private var decoderPool: DecoderPool? = null
+    private var fallbackDecoderPool: DecoderPool? = null
     private var surface: Surface? = null
     private var width = 1
     private var height = 1
@@ -68,6 +74,44 @@ class RenderThread(
         requestRender()
     }
 
+    fun setSharedDecoderPool(pool: DecoderPool) {
+        sharedDecoderPool = pool
+    }
+
+    fun pauseForExport(timeoutMs: Long = 1_500L) {
+        pausedForExport = true
+        if (Thread.currentThread() === thread) {
+            runCatching { eglCore?.makeCurrent() }
+            executor?.close()
+            executor = null
+            return
+        }
+        val latch = CountDownLatch(1)
+        val posted = handler.post {
+            try {
+                runCatching { eglCore?.makeCurrent() }
+                executor?.close()
+                executor = null
+            } finally {
+                latch.countDown()
+            }
+        }
+        if (posted) {
+            runCatching { latch.await(timeoutMs, TimeUnit.MILLISECONDS) }
+        }
+    }
+
+    fun resumeAfterExport() {
+        pausedForExport = false
+        handler.post {
+            if (eglCore != null && executor == null) {
+                createSource()
+                lastTicket?.let { pendingTicket.set(it) }
+                renderFrame()
+            }
+        }
+    }
+
     fun setSourcePath(path: String?) {
         handler.post {
             if (sourcePath == path) return@post
@@ -75,8 +119,6 @@ class RenderThread(
             runCatching { eglCore?.makeCurrent() }
             executor?.close()
             executor = null
-            decoderPool?.close()
-            decoderPool = null
             createSource()
             lastTicket?.let { pendingTicket.set(it) }
             renderFrame()
@@ -90,8 +132,6 @@ class RenderThread(
             runCatching { eglCore?.makeCurrent() }
             executor?.close()
             executor = null
-            decoderPool?.close()
-            decoderPool = null
             createSource()
             lastTicket?.let { pendingTicket.set(it) }
             renderFrame()
@@ -124,7 +164,21 @@ class RenderThread(
     }
 
     fun onSurfaceDestroyed() {
-        handler.post { releaseGl() }
+        if (Thread.currentThread() === thread) {
+            releaseGl()
+            return
+        }
+        val latch = CountDownLatch(1)
+        if (handler.post {
+                try {
+                    releaseGl()
+                } finally {
+                    latch.countDown()
+                }
+            }
+        ) {
+            runCatching { latch.await(SURFACE_DESTROY_TIMEOUT_MS, TimeUnit.MILLISECONDS) }
+        }
     }
 
     fun requestRender() {
@@ -176,18 +230,27 @@ class RenderThread(
         renderFrame()
     }
 
+    private fun ensureDecoderPool(): DecoderPool {
+        sharedDecoderPool?.let { return it }
+        val existing = fallbackDecoderPool
+        if (existing != null) return existing
+        val decoders = (profile?.maxHwDecoders ?: DEFAULT_HW_DECODERS).coerceAtLeast(1)
+        val created = DecoderPool(capacity = decoders, reserved = if (decoders > 1) 1 else 0)
+        fallbackDecoderPool = created
+        Log.d(TAG, "fallback decoder pool capacity=${created.capacity} reserved=${created.stats().reserved}")
+        return created
+    }
+
     private fun createSource() {
         val core = eglCore ?: return
         val fboPool = pool ?: return
+        if (pausedForExport) return
         if (!core.isEs3) {
             Log.w(TAG, "ES2 context; DAG executor disabled")
             return
         }
         val path = sourcePath
-        val decoders = (profile?.maxHwDecoders ?: DEFAULT_HW_DECODERS).coerceAtLeast(1)
-        val decoderLeases = DecoderPool(capacity = decoders, reserved = if (decoders > 1) 1 else 0)
-        decoderPool = decoderLeases
-        Log.d(TAG, "decoder pool capacity=${decoderLeases.capacity} reserved=${decoderLeases.stats().reserved}")
+        val decoderLeases = ensureDecoderPool()
         val source =
             when {
                 path == null -> {
@@ -319,8 +382,6 @@ class RenderThread(
         runCatching { eglCore?.makeCurrent() }
         executor?.close()
         executor = null
-        decoderPool?.close()
-        decoderPool = null
         renderer?.release()
         renderer = null
         pool?.close()
@@ -332,6 +393,8 @@ class RenderThread(
     override fun close() {
         handler.post {
             releaseGl()
+            fallbackDecoderPool?.close()
+            fallbackDecoderPool = null
             renderLock.close()
             thread.quitSafely()
         }
@@ -342,5 +405,6 @@ class RenderThread(
         private const val THREAD_NAME = "KinetixRenderThread"
         private const val DEFAULT_HW_DECODERS = 4
         private const val STATS_INTERVAL_NANOS = 250_000_000L
+        private const val SURFACE_DESTROY_TIMEOUT_MS = 1_500L
     }
 }
