@@ -88,9 +88,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Popup
+import com.kinetix3d.media.AllIntraProxyWorker
 import com.kinetix3d.media.AudioPlayback
 import com.kinetix3d.media.DecoderPoolManager
 import com.kinetix3d.media.KinetixAudioNative
+import com.kinetix3d.media.ProxyDecisionPolicy
 import com.kinetix3d.media.ScheduledClip
 import com.kinetix3d.media.WaveformGenerator
 import com.kinetix3d.model.AssetKind
@@ -207,6 +209,9 @@ fun KinetixStudioApp(
     var compositeBlendMode by remember { mutableIntStateOf(0) }
     var showFxRack by remember { mutableStateOf(true) }
     var previewFullscreen by remember { mutableStateOf(false) }
+    var proxyPath by remember { mutableStateOf<String?>(null) }
+    var proxyBuilding by remember { mutableStateOf(false) }
+    var proxyWorker by remember { mutableStateOf<AllIntraProxyWorker?>(null) }
     BackHandler(enabled = previewFullscreen) { previewFullscreen = false }
     var isPlaying by remember { mutableStateOf(false) }
     var persistenceStatus by remember { mutableStateOf("in-memory demo") }
@@ -352,8 +357,10 @@ fun KinetixStudioApp(
                 DecoderPoolManager(maxDecoders = 4).activeClip(playheadUs, scheduledClips)
             }
         }
-    val activeSourcePath =
+    val originalSourcePath =
         activeClip?.sourcePath?.takeIf { it.isNotBlank() } ?: activeMediaPath
+    val activeSourcePath =
+        proxyPath?.takeIf { File(it).isFile } ?: originalSourcePath
     val activeClipLabel =
         activeClip?.let { scheduled ->
             timelineProject.tracks
@@ -492,6 +499,66 @@ fun KinetixStudioApp(
                                 }
                             }
                             importStatus = "imported"
+                            if (asset.kind == AssetKind.VIDEO && proxyPath == null) {
+                                val profile = deviceProfile ?: DeviceCapabilityProfile.tier2Default()
+                                val mime =
+                                    when {
+                                        asset.mimeType.contains("hevc") -> com.kinetix3d.model.VideoMime.HEVC
+                                        asset.mimeType.contains("av01") -> com.kinetix3d.model.VideoMime.AV1
+                                        else -> com.kinetix3d.model.VideoMime.H264
+                                    }
+                                if (ProxyDecisionPolicy.shouldProxy(
+                                        vfr = false,
+                                        width = asset.width,
+                                        height = asset.height,
+                                        fps = settings.fps,
+                                        mime = mime,
+                                        profile = profile,
+                                    )
+                                ) {
+                                    val (w, h) =
+                                        ProxyDecisionPolicy.targetSize(
+                                            asset.width,
+                                            asset.height,
+                                            profile.tier,
+                                            profile.largeMemoryClassMb,
+                                        )
+                                    val key =
+                                        ProxyDecisionPolicy.cacheKey(
+                                            asset.fastFingerprint ?: asset.assetId,
+                                            h,
+                                            settings.fps.toInt(),
+                                        )
+                                    val cacheDir = File(context.getExternalFilesDir(null), "proxies")
+                                    cacheDir.mkdirs()
+                                    val out = File(cacheDir, "$key.mp4")
+                                    if (out.isFile) {
+                                        proxyPath = out.absolutePath
+                                    } else {
+                                        proxyBuilding = true
+                                        val worker =
+                                            AllIntraProxyWorker(
+                                                sourcePath = asset.uri,
+                                                targetWidth = w,
+                                                targetHeight = h,
+                                                cfrFps = settings.fps.toInt().coerceAtLeast(1),
+                                                bitRate = ProxyDecisionPolicy.targetBitRate(settings.fps),
+                                                outputPath = out.absolutePath,
+                                                onComplete = { path ->
+                                                    proxyPath = path
+                                                    proxyBuilding = false
+                                                    importStatus = "proxy ready"
+                                                },
+                                                onFailure = { err ->
+                                                    proxyBuilding = false
+                                                    importStatus = "proxy failed: ${err.message}"
+                                                },
+                                            )
+                                        proxyWorker = worker
+                                        worker.start()
+                                    }
+                                }
+                            }
                         }.onFailure { error ->
                             importStatus = "import failed: ${error.message}"
                         }
@@ -794,6 +861,8 @@ fun KinetixStudioApp(
         audioPlayback = playback
         onDispose {
             playback?.close()
+            proxyWorker?.cancel()
+            proxyWorker = null
             audioPlayback = null
         }
     }
@@ -1053,7 +1122,14 @@ fun KinetixStudioApp(
                     Text(
                         text =
                             "${settings.width}×${settings.height} · ${settings.fps.toInt()} fps · " +
-                                "${(settings.height * previewScale).toInt()}p PREVIEW · $effectLabel",
+                                "${(settings.height * previewScale).toInt()}p PREVIEW · $effectLabel" +
+                                if (proxyBuilding) {
+                                    " · proxy building"
+                                } else if (proxyPath != null) {
+                                    " · PROXY"
+                                } else {
+                                    ""
+                                },
                         color = StudioMuted,
                         fontSize = 12.sp,
                         maxLines = 1,
@@ -1153,7 +1229,9 @@ fun KinetixStudioApp(
                 ) {
                     Button(
                         onClick = {
-                            val path = activeSourcePath ?: return@Button
+                            val path =
+                                ProxyDecisionPolicy.exportSource(originalSourcePath.orEmpty(), proxyPath)
+                            if (path.isBlank()) return@Button
                             if (path.endsWith(".png", true) || path.endsWith(".jpg", true) ||
                                 path.endsWith(".jpeg", true)
                             ) {
