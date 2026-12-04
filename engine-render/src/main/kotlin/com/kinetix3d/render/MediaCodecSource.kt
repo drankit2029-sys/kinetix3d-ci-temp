@@ -268,7 +268,9 @@ class MediaCodecSource(
                     decoder.releaseOutputBuffer(outputIndex, true)
                     state.currentPtsUs = pts
                     state.outputDone = end
-                    return pts
+                    // A target past EOF must not re-seek on every rendered frame:
+                    // report the clock as caught up and let the loop stop playback.
+                    return if (end && pts < targetUs) targetUs else pts
                 }
                 decoder.releaseOutputBuffer(outputIndex, false)
                 lastPts = pts

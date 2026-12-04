@@ -15,6 +15,7 @@ import android.graphics.Bitmap
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.provider.OpenableColumns
+import android.util.Log
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -209,9 +210,10 @@ fun KinetixStudioApp(
     var compositeBlendMode by remember { mutableIntStateOf(0) }
     var showFxRack by remember { mutableStateOf(true) }
     var previewFullscreen by remember { mutableStateOf(false) }
-    var proxyPath by remember { mutableStateOf<String?>(null) }
+    var proxyBySource by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
     var proxyBuilding by remember { mutableStateOf(false) }
     var proxyWorker by remember { mutableStateOf<AllIntraProxyWorker?>(null) }
+    var importedSourceFps by remember { mutableIntStateOf(30) }
     BackHandler(enabled = previewFullscreen) { previewFullscreen = false }
     var isPlaying by remember { mutableStateOf(false) }
     var persistenceStatus by remember { mutableStateOf("in-memory demo") }
@@ -359,8 +361,11 @@ fun KinetixStudioApp(
         }
     val originalSourcePath =
         activeClip?.sourcePath?.takeIf { it.isNotBlank() } ?: activeMediaPath
+    // Each clip resolves its own proxy; a proxy for one asset must never be
+    // applied to a different clip on the timeline.
     val activeSourcePath =
-        proxyPath?.takeIf { File(it).isFile } ?: originalSourcePath
+        originalSourcePath?.let { proxyBySource[it] }?.takeIf { File(it).isFile }
+            ?: originalSourcePath
     val activeClipLabel =
         activeClip?.let { scheduled ->
             timelineProject.tracks
@@ -420,6 +425,9 @@ fun KinetixStudioApp(
     val importLauncher =
         rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
             if (uri != null) {
+                proxyWorker?.cancel()
+                proxyWorker = null
+                proxyBuilding = false
                 scope.launch {
                     val imported =
                         runCatching {
@@ -466,7 +474,15 @@ fun KinetixStudioApp(
                                     retriever
                                         .extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
                                         ?.toIntOrNull() ?: 0
+                                val sourceFps =
+                                    runCatching {
+                                        retriever
+                                            // METADATA_KEY_VIDEO_FRAME_RATE (key 21, API 30+).
+                                            .extractMetadata(21)
+                                            ?.toIntOrNull()
+                                    }.getOrNull()?.takeIf { it in 1..120 } ?: 30
                                 retriever.release()
+                                importedSourceFps = sourceFps
                                 MediaAssetDescriptor(
                                     assetId = "asset-${System.currentTimeMillis()}",
                                     uri = target.absolutePath,
@@ -499,7 +515,14 @@ fun KinetixStudioApp(
                                 }
                             }
                             importStatus = "imported"
-                            if (asset.kind == AssetKind.VIDEO && proxyPath == null) {
+                            val proxyFps = importedSourceFps.coerceIn(1, 120)
+                            Log.d(
+                                "KinetixProxy",
+                                "import kind=${asset.kind} ${asset.width}x${asset.height} " +
+                                    "mime=${asset.mimeType} sourceFps=$proxyFps " +
+                                    "tier=${(deviceProfile ?: DeviceCapabilityProfile.tier2Default()).tier}",
+                            )
+                            if (asset.kind == AssetKind.VIDEO && !proxyBySource.containsKey(asset.uri)) {
                                 val profile = deviceProfile ?: DeviceCapabilityProfile.tier2Default()
                                 val mime =
                                     when {
@@ -511,7 +534,7 @@ fun KinetixStudioApp(
                                         vfr = false,
                                         width = asset.width,
                                         height = asset.height,
-                                        fps = settings.fps,
+                                        fps = proxyFps.toDouble(),
                                         mime = mime,
                                         profile = profile,
                                     )
@@ -527,31 +550,35 @@ fun KinetixStudioApp(
                                         ProxyDecisionPolicy.cacheKey(
                                             asset.fastFingerprint ?: asset.assetId,
                                             h,
-                                            settings.fps.toInt(),
+                                            proxyFps,
                                         )
                                     val cacheDir = File(context.getExternalFilesDir(null), "proxies")
                                     cacheDir.mkdirs()
                                     val out = File(cacheDir, "$key.mp4")
                                     if (out.isFile) {
-                                        proxyPath = out.absolutePath
+                                        proxyBySource = proxyBySource + (asset.uri to out.absolutePath)
+                                        Log.d("KinetixProxy", "reuse cached proxy ${out.name}")
                                     } else {
+                                        Log.d("KinetixProxy", "starting proxy ${w}x$h -> ${out.name}")
                                         proxyBuilding = true
                                         val worker =
                                             AllIntraProxyWorker(
                                                 sourcePath = asset.uri,
                                                 targetWidth = w,
                                                 targetHeight = h,
-                                                cfrFps = settings.fps.toInt().coerceAtLeast(1),
-                                                bitRate = ProxyDecisionPolicy.targetBitRate(settings.fps),
+                                                cfrFps = proxyFps,
+                                                bitRate = ProxyDecisionPolicy.targetBitRate(proxyFps.toDouble()),
                                                 outputPath = out.absolutePath,
                                                 onComplete = { path ->
-                                                    proxyPath = path
+                                                    proxyBySource = proxyBySource + (asset.uri to path)
                                                     proxyBuilding = false
                                                     importStatus = "proxy ready"
+                                                    Log.d("KinetixProxy", "proxy ready $path")
                                                 },
                                                 onFailure = { err ->
                                                     proxyBuilding = false
                                                     importStatus = "proxy failed: ${err.message}"
+                                                    Log.w("KinetixProxy", "proxy failed", err)
                                                 },
                                             )
                                         proxyWorker = worker
@@ -855,15 +882,22 @@ fun KinetixStudioApp(
         if (!path.isNullOrBlank()) renderView?.setSourcePath(path)
     }
 
-    DisposableEffect(activeSourcePath) {
-        val playback = activeSourcePath?.let { AudioPlayback(it) }
+    // Audio always comes from the original clip; the proxy is video-only.
+    DisposableEffect(originalSourcePath) {
+        val playback = originalSourcePath?.let { AudioPlayback(it) }
         playback?.setEq(eqLowDb, eqMidDb, eqHighDb)
         audioPlayback = playback
         onDispose {
             playback?.close()
+            audioPlayback = null
+        }
+    }
+
+    // Proxy workers outlive source swaps; only cancel on teardown or explicit replacement.
+    DisposableEffect(Unit) {
+        onDispose {
             proxyWorker?.cancel()
             proxyWorker = null
-            audioPlayback = null
         }
     }
 
@@ -1125,7 +1159,7 @@ fun KinetixStudioApp(
                                 "${(settings.height * previewScale).toInt()}p PREVIEW · $effectLabel" +
                                 if (proxyBuilding) {
                                     " · proxy building"
-                                } else if (proxyPath != null) {
+                                } else if (activeSourcePath != originalSourcePath) {
                                     " · PROXY"
                                 } else {
                                     ""
@@ -1230,7 +1264,10 @@ fun KinetixStudioApp(
                     Button(
                         onClick = {
                             val path =
-                                ProxyDecisionPolicy.exportSource(originalSourcePath.orEmpty(), proxyPath)
+                                ProxyDecisionPolicy.exportSource(
+                                    originalSourcePath.orEmpty(),
+                                    activeSourcePath,
+                                )
                             if (path.isBlank()) return@Button
                             if (path.endsWith(".png", true) || path.endsWith(".jpg", true) ||
                                 path.endsWith(".jpeg", true)
