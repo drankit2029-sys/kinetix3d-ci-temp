@@ -5,6 +5,7 @@
 
 package com.kinetix3d.ui
 
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
@@ -12,8 +13,11 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -63,9 +67,13 @@ fun StudioSectionTitle(
 fun FxRackPanel(
     selectedEffects: List<String>,
     minTouchTarget: Dp,
-    onToggleFx: (String) -> Unit,
+    onSelectEffects: (List<String>) -> Unit,
     onClearFx: () -> Unit,
     modifier: Modifier = Modifier,
+    compositeBlendMode: Int = 0,
+    onSelectBlendMode: (Int) -> Unit = {},
+    kernelEffects: List<String> = KERNEL_EFFECTS,
+    compositeBlendModes: List<String> = COMPOSITE_BLEND_MODES,
 ) {
     Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Row(
@@ -74,8 +82,63 @@ fun FxRackPanel(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             StudioSectionTitle("FX Rack", modifier = Modifier.weight(1f))
-            TextButton(onClick = onClearFx, modifier = Modifier.height(minTouchTarget)) {
+            TextButton(onClick = onClearFx, modifier = Modifier.heightIn(min = minTouchTarget)) {
                 Text("Hide FX")
+            }
+        }
+        Row(
+            modifier =
+                Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            FilterChip(
+                selected = selectedEffects.isEmpty(),
+                onClick = { onSelectEffects(emptyList()) },
+                label = { Text("Clean") },
+                modifier = Modifier.heightIn(min = minTouchTarget),
+            )
+            FilterChip(
+                selected = selectedEffects == listOf("color"),
+                onClick = { onSelectEffects(listOf("color")) },
+                label = { Text("Color") },
+                modifier = Modifier.heightIn(min = minTouchTarget),
+            )
+            FilterChip(
+                selected = selectedEffects == listOf("composite"),
+                onClick = { onSelectEffects(listOf("composite")) },
+                label = { Text("Composite") },
+                modifier = Modifier.heightIn(min = minTouchTarget),
+            )
+            kernelEffects.forEach { effect ->
+                FilterChip(
+                    selected = effect in selectedEffects,
+                    onClick = {
+                        val base = selectedEffects.filter { it != "color" && it != "composite" }
+                        onSelectEffects(if (effect in base) base - effect else base + effect)
+                    },
+                    label = { Text(effect.replaceFirstChar { it.uppercase() }) },
+                    modifier = Modifier.heightIn(min = minTouchTarget),
+                )
+            }
+        }
+        if (selectedEffects == listOf("composite")) {
+            Row(
+                modifier =
+                    Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                compositeBlendModes.forEachIndexed { index, name ->
+                    FilterChip(
+                        selected = compositeBlendMode == index,
+                        onClick = { onSelectBlendMode(index) },
+                        label = { Text(name) },
+                        modifier = Modifier.heightIn(min = minTouchTarget),
+                    )
+                }
             }
         }
     }

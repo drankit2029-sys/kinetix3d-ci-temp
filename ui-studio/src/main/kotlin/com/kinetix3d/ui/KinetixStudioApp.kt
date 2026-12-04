@@ -35,6 +35,7 @@ import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -77,6 +78,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
@@ -87,6 +89,10 @@ import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
@@ -94,6 +100,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -124,6 +132,7 @@ import com.kinetix3d.render.demoCompositeGraph
 import com.kinetix3d.render.demoEffectsGraph
 import com.kinetix3d.render.demoKernelGraph
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -153,7 +162,20 @@ private data class PlaybackPushState(
 
 private const val UNDO_LIMIT = 50
 private val MEDIA_BINS = listOf("default", "b-roll", "music", "titles")
-private val COMPOSITE_BLEND_MODES = listOf("Normal", "Screen", "Multiply", "Add")
+internal val COMPOSITE_BLEND_MODES = listOf("Normal", "Screen", "Multiply", "Add")
+
+internal val KERNEL_EFFECTS =
+    listOf("warp", "glitch", "vectorify", "keyer", "oscillate", "optics", "style", "corner")
+
+data class DebugAutomationConfig(
+    val importPath: String? = null,
+    val autoPlay: Boolean = false,
+    val fullscreen: Boolean = false,
+    val exportInUs: Long = -1L,
+    val exportOutUs: Long = -1L,
+    val cancelAfterMs: Long = -1L,
+    val nonce: Long = System.nanoTime(),
+)
 
 private fun formatSeconds(us: Long): String = String.format(Locale.US, "%.1fs", us / 1_000_000.0)
 
@@ -298,6 +320,7 @@ fun KinetixStudioApp(
     onRegisterProxyWorker: (AllIntraProxyWorker) -> Unit = {},
     onUnregisterProxyWorker: (AllIntraProxyWorker) -> Unit = {},
     canStartProxy: () -> Boolean = { true },
+    debugAutomation: DebugAutomationConfig? = null,
 ) {
     val playheadUsState = remember { mutableLongStateOf(0L) }
     var demoState by remember { mutableStateOf(demoProjectState()) }
@@ -306,6 +329,8 @@ fun KinetixStudioApp(
     var compositeBlendMode by remember { mutableIntStateOf(0) }
     var showFxRack by remember { mutableStateOf(true) }
     var previewFullscreen by remember { mutableStateOf(false) }
+    val previewBoundsState = remember { mutableStateOf(IntRect.Zero) }
+    val rootCoordsHolder = remember { arrayOfNulls<androidx.compose.ui.layout.LayoutCoordinates>(1) }
     var proxyBySource by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
     var proxyBuilding by remember { mutableStateOf(false) }
     var proxyWorker by remember { mutableStateOf<AllIntraProxyWorker?>(null) }
@@ -521,6 +546,181 @@ fun KinetixStudioApp(
             }
         }
     }
+
+    suspend fun importMediaFile(file: File): MediaAssetDescriptor? =
+        runCatching {
+            withContext(Dispatchers.IO) {
+                val mime =
+                    when (file.extension.lowercase()) {
+                        "png" -> "image/png"
+                        "jpg", "jpeg" -> "image/jpeg"
+                        "mov" -> "video/quicktime"
+                        else -> "video/mp4"
+                    }
+                val kind = if (mime.startsWith("image/")) AssetKind.IMAGE else AssetKind.VIDEO
+                if (kind == AssetKind.IMAGE) {
+                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    BitmapFactory.decodeFile(file.absolutePath, bounds)
+                    val fingerprint = MediaImportProbe.computeFastFingerprint(file)
+                    importedSourceFps = 30
+                    importedSourceVfr = false
+                    MediaAssetDescriptor(
+                        assetId = "asset-${System.currentTimeMillis()}",
+                        uri = file.absolutePath,
+                        mimeType = mime,
+                        sizeBytes = file.length(),
+                        kind = AssetKind.IMAGE,
+                        fastFingerprint = fingerprint,
+                        durationUs = 0L,
+                        width = bounds.outWidth.coerceAtLeast(0),
+                        height = bounds.outHeight.coerceAtLeast(0),
+                        rotationDegrees = 0,
+                        name = file.name,
+                    )
+                } else {
+                    val probe = runCatching { MediaImportProbe.probe(file.absolutePath) }.getOrNull()
+                    val retriever =
+                        runCatching {
+                            MediaMetadataRetriever().apply { setDataSource(file.absolutePath) }
+                        }.getOrNull()
+                    val durationMs =
+                        probe?.durationUs?.let { it / 1000L }
+                            ?: retriever
+                                ?.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                                ?.toLongOrNull()
+                            ?: 0L
+                    val width =
+                        probe?.width?.takeIf { it > 0 }
+                            ?: retriever
+                                ?.extractMetadata(
+                                    MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH,
+                                )?.toIntOrNull()
+                            ?: 0
+                    val height =
+                        probe?.height?.takeIf { it > 0 }
+                            ?: retriever
+                                ?.extractMetadata(
+                                    MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT,
+                                )?.toIntOrNull()
+                            ?: 0
+                    val rotationDegrees = probe?.rotationDegrees ?: 0
+                    val sourceFps =
+                        probe
+                            ?.fps
+                            ?.takeIf { it > 0.0 }
+                            ?.toInt()
+                            ?.coerceIn(1, 120)
+                            ?: runCatching { retriever?.extractMetadata(21)?.toIntOrNull() }.getOrNull()?.takeIf {
+                                it in
+                                    1..120
+                            }
+                            ?: 30
+                    retriever?.runCatching { release() }
+                    importedSourceFps = sourceFps
+                    importedSourceVfr = probe?.isVfr ?: false
+                    MediaAssetDescriptor(
+                        assetId = "asset-${System.currentTimeMillis()}",
+                        uri = file.absolutePath,
+                        mimeType = mime,
+                        sizeBytes = file.length(),
+                        kind = AssetKind.VIDEO,
+                        fastFingerprint = probe?.fastFingerprint ?: MediaImportProbe.computeFastFingerprint(file),
+                        durationUs = if (probe != null) probe.durationUs else durationMs * 1000L,
+                        width = width,
+                        height = height,
+                        rotationDegrees = rotationDegrees,
+                        colorStandard = probe?.colorStandard ?: com.kinetix3d.model.ColorStandard.UNKNOWN,
+                        colorTransfer = probe?.colorTransfer ?: com.kinetix3d.model.ColorTransfer.UNKNOWN,
+                        colorRange = probe?.colorRange ?: com.kinetix3d.model.ColorRange.UNKNOWN,
+                        name = file.name,
+                    )
+                }
+            }
+        }.onSuccess { asset ->
+            activeMediaPath = asset.uri
+            prefs.edit().putString("source_path", asset.uri).apply()
+            val updated = demoState.copy(mediaPool = demoState.mediaPool.putting(asset.assetId, asset))
+            applyEdit(updated)
+            val store = projectStore
+            if (store != null) {
+                scope.launch {
+                    runCatching { store.recordSnapshot(updated) }
+                        .onSuccess { persistenceStatus = "asset added" }
+                        .onFailure { persistenceStatus = "save failed" }
+                }
+            }
+            importStatus = "imported"
+            val proxyFps = importedSourceFps.coerceIn(1, 120)
+            if (asset.kind == AssetKind.VIDEO && !proxyBySource.containsKey(asset.uri)) {
+                val profile = deviceProfile ?: DeviceCapabilityProfile.tier2Default()
+                val vMime =
+                    when {
+                        asset.mimeType.contains("hevc") -> com.kinetix3d.model.VideoMime.HEVC
+                        asset.mimeType.contains("av01") -> com.kinetix3d.model.VideoMime.AV1
+                        else -> com.kinetix3d.model.VideoMime.H264
+                    }
+                if (ProxyDecisionPolicy.shouldProxy(
+                        vfr = importedSourceVfr,
+                        width = asset.width,
+                        height = asset.height,
+                        fps = proxyFps.toDouble(),
+                        mime = vMime,
+                        profile = profile,
+                    )
+                ) {
+                    val (w, h) =
+                        ProxyDecisionPolicy.targetSize(
+                            asset.width,
+                            asset.height,
+                            profile.tier,
+                            profile.largeMemoryClassMb,
+                        )
+                    val key = ProxyDecisionPolicy.cacheKey(asset.fastFingerprint ?: asset.assetId, h, proxyFps)
+                    val cacheDir = File(context.getExternalFilesDir(null), "proxies")
+                    cacheDir.mkdirs()
+                    val out = File(cacheDir, "$key.mp4")
+                    if (out.isFile) {
+                        proxyBySource = proxyBySource + (asset.uri to out.absolutePath)
+                    } else {
+                        proxyBuilding = true
+                        val worker =
+                            AllIntraProxyWorker(
+                                sourcePath = asset.uri,
+                                targetWidth = w,
+                                targetHeight = h,
+                                cfrFps = proxyFps,
+                                bitRate = ProxyDecisionPolicy.targetBitRate(proxyFps.toDouble()),
+                                outputPath = out.absolutePath,
+                                decoderPool = decoderPool,
+                                canRun = canStartProxy,
+                                onComplete = { path ->
+                                    proxyBySource = proxyBySource + (asset.uri to path)
+                                    val updatedState =
+                                        demoState.copy(
+                                            mediaPool =
+                                                demoState.mediaPool.putting(
+                                                    asset.assetId,
+                                                    (demoState.mediaPool[asset.assetId] ?: asset).copy(proxyUri = path),
+                                                ),
+                                        )
+                                    demoState = updatedState
+                                    proxyBuilding = false
+                                    proxyWorker?.let { onUnregisterProxyWorker(it) }
+                                    proxyWorker = null
+                                    importStatus = "proxy ready"
+                                },
+                            )
+                        proxyWorker?.let { onUnregisterProxyWorker(it) }
+                        onRegisterProxyWorker(worker)
+                        proxyWorker = worker
+                        worker.start()
+                    }
+                }
+            }
+        }.onFailure {
+            importStatus = "import failed: ${it.message}"
+        }.getOrNull()
+
     val importLauncher =
         rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
             if (uri != null) {
@@ -1240,12 +1440,58 @@ fun KinetixStudioApp(
         }
     }
 
+    LaunchedEffect(debugAutomation) {
+        val cfg = debugAutomation ?: return@LaunchedEffect
+        val importedAsset = cfg.importPath?.let { path -> importMediaFile(File(path)) }
+        if (cfg.fullscreen) {
+            previewFullscreen = true
+        }
+        if (cfg.autoPlay) {
+            isPlaying = true
+        }
+        if (cfg.exportInUs >= 0L && cfg.exportOutUs > cfg.exportInUs) {
+            inPointUs = cfg.exportInUs
+            outPointUs = cfg.exportOutUs
+            val sourceUri = importedAsset?.uri ?: activeMediaPath
+            if (sourceUri != null) {
+                onExport(
+                    ExportRequest(
+                        sourcePath = sourceUri,
+                        startUs = cfg.exportInUs,
+                        durationUs = cfg.exportOutUs - cfg.exportInUs,
+                        width = exportWidth,
+                        height = exportHeight,
+                        fps = settings.fps,
+                        effects = selectedEffects,
+                        overlayPath = if (selectedEffects == listOf("composite")) overlaySourcePath else null,
+                        overlayPtsOffsetUs =
+                            if (selectedEffects == listOf("composite")) {
+                                overlayClip?.let { it.sourceInUs - it.startUs } ?: 0L
+                            } else {
+                                0L
+                            },
+                        bitRate = exportBitRate,
+                    ),
+                )
+                if (cfg.cancelAfterMs > 0L) {
+                    delay(cfg.cancelAfterMs)
+                    onCancelExport()
+                }
+            }
+        }
+    }
+
     MaterialTheme {
         Scaffold(
             modifier = Modifier.fillMaxSize(),
             containerColor = StudioBackground,
         ) { innerPadding ->
-            Box(modifier = Modifier.fillMaxSize()) {
+            Box(
+                modifier =
+                    Modifier
+                        .fillMaxSize()
+                        .onGloballyPositioned { rootCoordsHolder[0] = it },
+            ) {
                 BoxWithConstraints(
                     modifier =
                         Modifier
@@ -1266,7 +1512,14 @@ fun KinetixStudioApp(
                                 .focusable()
                                 .onPreviewKeyEvent { event ->
                                     if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
-                                    val hasModalDialog = tagAssetId != null
+                                    val hasModalDialog =
+                                        tagAssetId != null ||
+                                            showSettings ||
+                                            showProjects ||
+                                            showMedia ||
+                                            showMarkers ||
+                                            showShortcuts ||
+                                            showEq
                                     if (isTextInputFocused || hasModalDialog) return@onPreviewKeyEvent false
                                     if (event.isCtrlPressed && event.key == Key.Z) {
                                         if (event.isShiftPressed) redo() else undo()
@@ -1387,43 +1640,31 @@ fun KinetixStudioApp(
                         }
                         Box(
                             modifier =
-                                if (previewFullscreen) {
-                                    Modifier
-                                        .fillMaxWidth()
-                                        .height(screenHeightDp.dp)
-                                        .background(Color.Black)
-                                } else {
-                                    Modifier
-                                        .fillMaxWidth()
-                                        .aspectRatio(16f / 9f)
-                                },
-                        ) {
-                            AndroidView(
-                                factory = { ctx ->
-                                    KinetixRenderView(ctx).also { view ->
-                                        // NEVER call setZOrderOnTop(true)
-                                        decoderPool?.let { view.setDecoderPool(it) }
-                                        onRegisterRenderView(view)
-                                        view.onStats = { stats -> renderStatsState.value = stats }
-                                        renderView = view
-                                        view.setSourcePath(activeSourcePath)
-                                    }
-                                },
-                                update = {},
-                                modifier = Modifier.fillMaxSize(),
-                            )
-                            if (!previewFullscreen) {
-                                Box(
-                                    modifier =
+                                (
+                                    if (previewFullscreen) {
                                         Modifier
-                                            .matchParentSize()
-                                            .border(1.dp, Color(0xFF2A3442)),
-                                )
-                            }
-                            if (previewFullscreen) {
-                                FullscreenExitOverlay(onExit = { previewFullscreen = false })
-                            }
-                        }
+                                            .fillMaxWidth()
+                                            .height(screenHeightDp.dp)
+                                            .background(Color.Black)
+                                    } else {
+                                        Modifier
+                                            .fillMaxWidth()
+                                            .aspectRatio(16f / 9f)
+                                    }
+                                ).onGloballyPositioned { coords ->
+                                    val root = rootCoordsHolder[0] ?: return@onGloballyPositioned
+                                    val pos = root.localPositionOf(coords, Offset.Zero)
+                                    val size = coords.size
+                                    val rect =
+                                        IntRect(
+                                            pos.x.roundToInt(),
+                                            pos.y.roundToInt(),
+                                            (pos.x + size.width).roundToInt(),
+                                            (pos.y + size.height).roundToInt(),
+                                        )
+                                    if (previewBoundsState.value != rect) previewBoundsState.value = rect
+                                },
+                        )
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
@@ -1447,26 +1688,19 @@ fun KinetixStudioApp(
                             )
                             TextButton(
                                 onClick = { showFxRack = !showFxRack },
-                                modifier = Modifier.height(32.dp),
+                                modifier = Modifier.heightIn(min = minTouchTarget),
                             ) {
                                 Text(if (showFxRack) "Hide FX" else "Show FX", fontSize = 11.sp)
                             }
                             TextButton(
                                 onClick = { previewFullscreen = true },
-                                modifier = Modifier.height(32.dp),
+                                modifier = Modifier.heightIn(min = minTouchTarget),
                             ) {
                                 Text("Full", fontSize = 11.sp)
                             }
                         }
-                        Text(
-                            text =
-                                "preview ${renderStatsState.value.fps.roundToInt()} fps · " +
-                                    "${String.format(Locale.US, "%.1f", renderStatsState.value.frameMillis)} ms · " +
-                                    "${renderStatsState.value.tiles} tiles ${renderStatsState.value.format}",
-                            color = StudioMuted,
-                            fontSize = 11.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
+                        RenderStatsBadge(
+                            statsProvider = { renderStatsState.value },
                         )
                         Text(
                             text =
@@ -1570,7 +1804,7 @@ fun KinetixStudioApp(
                                         ),
                                     )
                                 },
-                                modifier = Modifier.height(40.dp),
+                                modifier = Modifier.heightIn(min = minTouchTarget),
                             ) {
                                 Text(
                                     if (exporting) {
@@ -1582,7 +1816,7 @@ fun KinetixStudioApp(
                             }
                             Button(
                                 onClick = { importLauncher.launch(arrayOf("video/*", "image/*")) },
-                                modifier = Modifier.height(40.dp),
+                                modifier = Modifier.heightIn(min = minTouchTarget),
                             ) {
                                 Text("Import")
                             }
@@ -1774,6 +2008,57 @@ fun KinetixStudioApp(
                             modifier = Modifier.padding(top = 12.dp),
                         )
                     }
+                }
+
+                // Layer 1: single permanently mounted preview surface (no recomposition on bounds updates)
+                Box(
+                    modifier =
+                        Modifier
+                            .fillMaxSize()
+                            .layout { measurable, constraints ->
+                                val target =
+                                    if (previewFullscreen) {
+                                        IntRect(0, 0, constraints.maxWidth, constraints.maxHeight)
+                                    } else {
+                                        previewBoundsState.value
+                                    }
+                                val w = target.width.coerceIn(0, constraints.maxWidth)
+                                val h = target.height.coerceIn(0, constraints.maxHeight)
+                                val p = measurable.measure(Constraints.fixed(w.coerceAtLeast(0), h.coerceAtLeast(0)))
+                                layout(constraints.maxWidth, constraints.maxHeight) {
+                                    if (w > 0 && h > 0) {
+                                        p.place(target.left, target.top)
+                                    }
+                                }
+                            },
+                ) {
+                    AndroidView(
+                        factory = { ctx ->
+                            KinetixRenderView(ctx).also { view ->
+                                // NEVER call setZOrderOnTop(true)
+                                decoderPool?.let { view.setDecoderPool(it) }
+                                onRegisterRenderView(view)
+                                view.onStats = { stats -> renderStatsState.value = stats }
+                                renderView = view
+                                view.setSourcePath(activeSourcePath)
+                            }
+                        },
+                        update = {},
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                    if (!previewFullscreen) {
+                        Box(
+                            modifier =
+                                Modifier
+                                    .matchParentSize()
+                                    .border(1.dp, Color(0xFF2A3442)),
+                        )
+                    }
+                }
+
+                // Layer 2: fullscreen exit overlay
+                if (previewFullscreen) {
+                    FullscreenExitOverlay(onExit = { previewFullscreen = false })
                 }
                 if (showShortcuts) {
                     AlertDialog(
@@ -2327,7 +2612,7 @@ private fun EqRow(
         Text(label, modifier = Modifier.weight(1f))
         TextButton(
             onClick = { onChange((valueDb - 1f).coerceIn(-12f, 12f)) },
-            modifier = Modifier.height(40.dp),
+            modifier = Modifier.heightIn(min = 44.dp),
         ) {
             Text("−")
         }
@@ -2338,7 +2623,7 @@ private fun EqRow(
         )
         TextButton(
             onClick = { onChange((valueDb + 1f).coerceIn(-12f, 12f)) },
-            modifier = Modifier.height(40.dp),
+            modifier = Modifier.heightIn(min = 44.dp),
         ) {
             Text("+")
         }

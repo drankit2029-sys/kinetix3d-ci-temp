@@ -39,6 +39,7 @@ fun StudioShellRouter(
     sidePanelSlot: @Composable (Modifier) -> Unit,
     telemetrySlot: @Composable (Modifier) -> Unit = {},
     bottomSheetSlot: @Composable () -> Unit = {},
+    mediaPoolSlot: @Composable (Modifier) -> Unit = {},
 ) {
     val compactChrome = useCompactTimelineChrome(layoutMode, heightDp)
     when (layoutMode) {
@@ -79,6 +80,7 @@ fun StudioShellRouter(
                 timelineSlot = timelineSlot,
                 sidePanelSlot = sidePanelSlot,
                 topBarSlot = topBarSlot,
+                mediaPoolSlot = mediaPoolSlot,
             )
         }
     }
@@ -196,6 +198,7 @@ fun ExpandedDesktopShell(
     timelineSlot: @Composable (Modifier) -> Unit,
     sidePanelSlot: @Composable (Modifier) -> Unit,
     topBarSlot: @Composable (Modifier) -> Unit,
+    mediaPoolSlot: @Composable (Modifier) -> Unit = {},
 ) {
     Column(modifier = Modifier.fillMaxSize()) {
         topBarSlot(Modifier.fillMaxWidth().height(44.dp))
@@ -205,14 +208,11 @@ fun ExpandedDesktopShell(
                     .fillMaxWidth()
                     .weight(0.62f),
         ) {
-            Box(
-                modifier =
-                    Modifier
-                        .width(240.dp)
-                        .fillMaxHeight(),
-            ) {
-                // Media pool slot is hosted by sidePanelSlot in this shell variant.
-            }
+            mediaPoolSlot(
+                Modifier
+                    .width(240.dp)
+                    .fillMaxHeight(),
+            )
             previewSlot(
                 Modifier
                     .weight(1f)

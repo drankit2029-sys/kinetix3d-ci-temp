@@ -9,8 +9,11 @@ package com.kinetix3d.ui
 
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.awaitHorizontalTouchSlopOrCancellation
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.horizontalDrag
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -20,9 +23,11 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -224,11 +229,16 @@ fun TimelinePanel(
     thumbnails: Map<String, ImageBitmap> = emptyMap(),
     waveforms: Map<String, FloatArray> = emptyMap(),
     markers: List<TimelineMarker> = emptyList(),
+    compactChrome: Boolean = false,
+    minTouchTarget: Dp = 44.dp,
+    focusMode: StudioFocusMode = StudioFocusMode.BALANCED,
+    onToggleFocusMode: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     var pxPerSecond by remember { mutableFloatStateOf(72f) }
     val density = LocalDensity.current
-    val scrollState = rememberScrollState()
+    val horizontalScrollState = rememberScrollState()
+    val trackVerticalScrollState = rememberScrollState()
     val currentOnPlayheadChange by rememberUpdatedState(onPlayheadChange)
     val currentOnPlayingChange by rememberUpdatedState(onPlayingChange)
     val currentAudioPosition by rememberUpdatedState(audioPositionUs)
@@ -243,23 +253,14 @@ fun TimelinePanel(
     val currentTimelineWidthPx by rememberUpdatedState(timelineWidthPx)
     val currentDurationUs by rememberUpdatedState(durationUs)
     val currentViewportWidthPx by rememberUpdatedState(viewportWidthPx)
-    val scrollPx = scrollState.value.toFloat()
-    val visibleStartUs =
-        if (timelineWidthPx > 0f) (scrollPx / timelineWidthPx * durationUs).toLong() else 0L
-    val visibleEndUs =
-        if (timelineWidthPx > 0f) {
-            ((scrollPx + viewportWidthPx.coerceAtLeast(1f)) / timelineWidthPx * durationUs).toLong()
-        } else {
-            durationUs
-        }
     val recompCount = remember { intArrayOf(0) }
     SideEffect {
         recompCount[0]++
         android.util.Log.d("KinetixRecomp", "scope=TimelinePanel count=${recompCount[0]}")
     }
-    val trackHeight = 44.dp
+    val trackHeight = if (compactChrome) 40.dp else 44.dp
     val rulerHeight = 28.dp
-    val headerWidth = 76.dp
+    val headerWidth = if (compactChrome) 56.dp else 76.dp
     val selectedClip =
         project.tracks
             .asSequence()
@@ -296,16 +297,16 @@ fun TimelinePanel(
                     }
                 val playheadPx = (nextPts.toFloat() / durUs * tlWidthPx)
                 val margin = vpWidthPx * 0.2f
-                if (!scrollState.isScrollInProgress &&
+                if (!horizontalScrollState.isScrollInProgress &&
                     (
-                        playheadPx < scrollState.value + margin ||
-                            playheadPx > scrollState.value + vpWidthPx - margin
+                        playheadPx < horizontalScrollState.value + margin ||
+                            playheadPx > horizontalScrollState.value + vpWidthPx - margin
                     )
                 ) {
                     scrollTarget = (playheadPx - vpWidthPx / 2).toInt().coerceAtLeast(0)
                 }
             }
-            if (scrollTarget >= 0) scrollState.scrollTo(scrollTarget)
+            if (scrollTarget >= 0) horizontalScrollState.scrollTo(scrollTarget)
         }
     }
 
@@ -316,19 +317,21 @@ fun TimelinePanel(
                     .fillMaxWidth()
                     .padding(horizontal = 8.dp, vertical = 2.dp),
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = project.name,
-                    color = TimelineText,
-                    fontWeight = FontWeight.SemiBold,
-                    fontSize = 13.sp,
-                    maxLines = 1,
-                    modifier = Modifier.weight(1f),
-                )
-                TimecodeBadge(playheadUsProvider = playheadUsProvider)
+            if (!compactChrome) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = project.name,
+                        color = TimelineText,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 13.sp,
+                        maxLines = 1,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TimecodeBadge(playheadUsProvider = playheadUsProvider)
+                }
             }
             Row(
                 modifier =
@@ -340,7 +343,7 @@ fun TimelinePanel(
             ) {
                 Button(
                     onClick = { onPlayingChange(!isPlaying) },
-                    modifier = Modifier.height(40.dp),
+                    modifier = Modifier.heightIn(min = minTouchTarget),
                 ) {
                     Text(if (isPlaying) "Pause" else "Play")
                 }
@@ -476,27 +479,35 @@ fun TimelinePanel(
                         modifier = Modifier.padding(start = 8.dp),
                     )
                 }
-                project.tracks.forEachIndexed { index, track ->
-                    Column(
-                        modifier =
-                            Modifier
-                                .height(trackHeight)
-                                .fillMaxWidth()
-                                .background(if (index % 2 == 0) TimelineTrack else TimelineTrackAlt)
-                                .padding(start = 8.dp),
-                        verticalArrangement = Arrangement.Center,
-                    ) {
-                        Text(
-                            text = track.name,
-                            color = TimelineText,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        Text(
-                            text = track.type,
-                            color = TimelineMuted,
-                            fontSize = 8.sp,
-                        )
+                Column(
+                    modifier =
+                        Modifier
+                            .fillMaxWidth()
+                            .weight(1f)
+                            .verticalScroll(trackVerticalScrollState),
+                ) {
+                    project.tracks.forEachIndexed { index, track ->
+                        Column(
+                            modifier =
+                                Modifier
+                                    .height(trackHeight)
+                                    .fillMaxWidth()
+                                    .background(if (index % 2 == 0) TimelineTrack else TimelineTrackAlt)
+                                    .padding(start = 8.dp),
+                            verticalArrangement = Arrangement.Center,
+                        ) {
+                            Text(
+                                text = track.name,
+                                color = TimelineText,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                text = track.type,
+                                color = TimelineMuted,
+                                fontSize = 8.sp,
+                            )
+                        }
                     }
                 }
             }
@@ -506,11 +517,12 @@ fun TimelinePanel(
                         .weight(1f)
                         .fillMaxHeight()
                         .onSizeChanged { viewportWidthPx = it.width.toFloat() }
-                        .horizontalScroll(scrollState),
+                        .horizontalScroll(horizontalScrollState)
+                        .verticalScroll(trackVerticalScrollState),
             ) {
-                TimelineCanvas(
+                TimelineStaticTracksLayer(
                     project = project,
-                    playheadUs = playheadUsProvider(),
+                    playheadUsProvider = playheadUsProvider,
                     inPointUs = inPointUs,
                     outPointUs = outPointUs,
                     onPlayheadChange = { pts ->
@@ -522,8 +534,8 @@ fun TimelinePanel(
                     onTrimClip = onTrimClip,
                     onTrimStart = onTrimStart,
                     onTrimEnd = onTrimEnd,
-                    visibleStartUs = visibleStartUs,
-                    visibleEndUs = visibleEndUs,
+                    scrollPxProvider = { horizontalScrollState.value.toFloat() },
+                    viewportWidthPxProvider = { viewportWidthPx },
                     onMoveClipStart = onMoveClipStart,
                     onMoveClip = onMoveClip,
                     onMoveClipEnd = onMoveClipEnd,
@@ -535,15 +547,22 @@ fun TimelinePanel(
                     rulerHeight = rulerHeight,
                     trackHeight = trackHeight,
                 )
+                TimelinePlayheadOverlay(
+                    playheadUsProvider = playheadUsProvider,
+                    durationUs = durationUs,
+                    timelineWidthPx = timelineWidthPx,
+                    scrollPxProvider = { horizontalScrollState.value.toFloat() },
+                    modifier = Modifier.matchParentSize(),
+                )
             }
         }
     }
 }
 
 @Composable
-private fun TimelineCanvas(
+private fun TimelineStaticTracksLayer(
     project: TimelineProjectUi,
-    playheadUs: Long,
+    playheadUsProvider: () -> Long,
     inPointUs: Long,
     outPointUs: Long,
     onPlayheadChange: (Long) -> Unit,
@@ -552,8 +571,8 @@ private fun TimelineCanvas(
     onTrimClip: (String, Long, Long) -> Unit,
     onTrimStart: () -> Unit,
     onTrimEnd: () -> Unit,
-    visibleStartUs: Long,
-    visibleEndUs: Long,
+    scrollPxProvider: () -> Float,
+    viewportWidthPxProvider: () -> Float,
     onMoveClipStart: (String) -> Unit,
     onMoveClip: (String, Long) -> Unit,
     onMoveClipEnd: (String, Long) -> Unit,
@@ -565,6 +584,11 @@ private fun TimelineCanvas(
     rulerHeight: Dp,
     trackHeight: Dp,
 ) {
+    val recompCount = remember { intArrayOf(0) }
+    SideEffect {
+        recompCount[0]++
+        android.util.Log.d("KinetixRecomp", "scope=TimelineStaticTracksLayer count=${recompCount[0]}")
+    }
     val density = LocalDensity.current
     val textMeasurer = rememberTextMeasurer()
     val durationUs = project.durationUs.coerceAtLeast(1_000_000L)
@@ -575,8 +599,10 @@ private fun TimelineCanvas(
     val markerHitPx = with(density) { MARKER_HIT_DP.dp.toPx() }
     val totalHeight = rulerPx + trackPx * project.tracks.size
     val currentProject by rememberUpdatedState(project)
-    val currentPlayhead by rememberUpdatedState(playheadUs)
+    val currentPlayheadUsProvider by rememberUpdatedState(playheadUsProvider)
     val currentMarkers by rememberUpdatedState(markers)
+    val currentScrollPxProvider by rememberUpdatedState(scrollPxProvider)
+    val currentViewportWidthPxProvider by rememberUpdatedState(viewportWidthPxProvider)
     val currentSelectedClipId by rememberUpdatedState(selectedClipId)
     val currentOnSelectClip by rememberUpdatedState(onSelectClip)
     val currentOnPlayheadChange by rememberUpdatedState(onPlayheadChange)
@@ -586,14 +612,7 @@ private fun TimelineCanvas(
     val currentOnMoveClipStart by rememberUpdatedState(onMoveClipStart)
     val currentOnMoveClip by rememberUpdatedState(onMoveClip)
     val currentOnMoveClipEnd by rememberUpdatedState(onMoveClipEnd)
-    var trimHit by remember { mutableStateOf<ClipEdgeHit?>(null) }
-    var trimStartUs by remember { mutableLongStateOf(0L) }
-    var trimEndUs by remember { mutableLongStateOf(0L) }
-    var trimDeltaUs by remember { mutableLongStateOf(0L) }
-    var moveClip by remember { mutableStateOf<TimelineClipUi?>(null) }
-    var moveStartUs by remember { mutableLongStateOf(0L) }
-    var moveDeltaUs by remember { mutableLongStateOf(0L) }
-    var moveSnappedUs by remember { mutableLongStateOf(0L) }
+
     val snapThresholdUs =
         if (widthPx > 0f) {
             (with(density) { SNAP_DP.dp.toPx() } / widthPx * durationUs).toLong()
@@ -640,10 +659,23 @@ private fun TimelineCanvas(
                         }
                     }
                 }.pointerInput(durationUs, widthPx, edgeHitPx) {
-                    detectDragGestures(
-                        onDragStart = { offset ->
-                            val edgeHit =
-                                hitTestClipEdge(
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        val offset = down.position
+                        val edgeHit =
+                            hitTestClipEdge(
+                                x = offset.x,
+                                y = offset.y,
+                                project = currentProject,
+                                widthPx = widthPx,
+                                rulerPx = rulerPx,
+                                trackPx = trackPx,
+                                durationUs = durationUs,
+                                edgeHitPx = edgeHitPx,
+                            )
+                        val bodyHit =
+                            if (edgeHit == null) {
+                                hitTestClip(
                                     x = offset.x,
                                     y = offset.y,
                                     project = currentProject,
@@ -651,94 +683,87 @@ private fun TimelineCanvas(
                                     rulerPx = rulerPx,
                                     trackPx = trackPx,
                                     durationUs = durationUs,
-                                    edgeHitPx = edgeHitPx,
                                 )
-                            if (edgeHit != null) {
-                                trimHit = edgeHit
-                                trimStartUs = edgeHit.clip.startUs
-                                trimEndUs = edgeHit.clip.startUs + edgeHit.clip.durationUs
-                                trimDeltaUs = 0L
-                                moveClip = null
-                                currentOnSelectClip(edgeHit.clip.id)
-                                currentOnTrimStart()
                             } else {
-                                trimHit = null
-                                val bodyHit =
-                                    hitTestClip(
-                                        x = offset.x,
-                                        y = offset.y,
-                                        project = currentProject,
-                                        widthPx = widthPx,
-                                        rulerPx = rulerPx,
-                                        trackPx = trackPx,
-                                        durationUs = durationUs,
-                                    )
-                                if (bodyHit != null) {
-                                    moveClip = bodyHit
-                                    moveStartUs = bodyHit.startUs
-                                    moveDeltaUs = 0L
-                                    moveSnappedUs = bodyHit.startUs
-                                    currentOnSelectClip(bodyHit.id)
-                                    currentOnMoveClipStart(bodyHit.id)
-                                } else {
-                                    moveClip = null
-                                }
+                                null
                             }
-                        },
-                        onDragEnd = {
-                            val moving = moveClip
-                            if (moving != null) {
-                                currentOnMoveClipEnd(moving.id, moveSnappedUs)
+                        val isRuler = offset.y < rulerPx
+                        if (edgeHit == null && bodyHit == null && !isRuler) {
+                            // Free scroll: do not consume.
+                            return@awaitEachGesture
+                        }
+                        val slop =
+                            awaitHorizontalTouchSlopOrCancellation(down.id) { change, _ ->
+                                change.consume()
                             }
-                            if (trimHit != null) currentOnTrimEnd()
-                            trimHit = null
-                            moveClip = null
-                        },
-                        onDragCancel = {
-                            if (trimHit != null) currentOnTrimEnd()
-                            trimHit = null
-                            moveClip = null
-                        },
-                        onDrag = { change, dragAmount ->
-                            change.consume()
-                            val hit = trimHit
-                            val moving = moveClip
+                        if (slop == null) return@awaitEachGesture
+
+                        var trimHitLocal: ClipEdgeHit? = null
+                        var trimStartUsLocal = 0L
+                        var trimEndUsLocal = 0L
+                        var trimDeltaUsLocal = 0L
+                        var moveClipLocal: TimelineClipUi? = null
+                        var moveStartUsLocal = 0L
+                        var moveDeltaUsLocal = 0L
+                        var moveSnappedUsLocal = 0L
+
+                        if (edgeHit != null) {
+                            trimHitLocal = edgeHit
+                            trimStartUsLocal = edgeHit.clip.startUs
+                            trimEndUsLocal = edgeHit.clip.startUs + edgeHit.clip.durationUs
+                            currentOnSelectClip(edgeHit.clip.id)
+                            currentOnTrimStart()
+                        } else if (bodyHit != null) {
+                            moveClipLocal = bodyHit
+                            moveStartUsLocal = bodyHit.startUs
+                            moveSnappedUsLocal = bodyHit.startUs
+                            currentOnSelectClip(bodyHit.id)
+                            currentOnMoveClipStart(bodyHit.id)
+                        } else {
+                            // ruler scrub
+                            currentOnPlayheadChange(xToUs(offset.x, widthPx, durationUs))
+                        }
+
+                        fun applyDrag(
+                            positionX: Float,
+                            dragX: Float,
+                        ) {
+                            val hit = trimHitLocal
+                            val moving = moveClipLocal
                             if (hit != null) {
-                                trimDeltaUs += (dragAmount.x / widthPx * durationUs.toFloat()).toLong()
+                                trimDeltaUsLocal += (dragX / widthPx * durationUs.toFloat()).toLong()
                                 val (rawStart, rawEnd) =
                                     trimRange(
-                                        startUs = trimStartUs,
-                                        endUs = trimEndUs,
-                                        deltaUs = trimDeltaUs,
+                                        startUs = trimStartUsLocal,
+                                        endUs = trimEndUsLocal,
+                                        deltaUs = trimDeltaUsLocal,
                                         edge = hit.edge,
                                     )
                                 val targets =
                                     snapTargetsUs(
                                         project = currentProject,
-                                        playheadUs = currentPlayhead,
+                                        playheadUs = currentPlayheadUsProvider(),
                                         markers = currentMarkers,
                                         excludeClipId = hit.clip.id,
                                     )
                                 val newStart =
-                                    if (hit.edge == ClipEdge.START) {
+                                    if (hit.edge ==
+                                        ClipEdge.START
+                                    ) {
                                         snapUs(rawStart, targets, snapThresholdUs)
                                     } else {
                                         rawStart
                                     }
                                 val newEnd =
-                                    if (hit.edge == ClipEdge.END) {
-                                        snapUs(rawEnd, targets, snapThresholdUs)
-                                    } else {
-                                        rawEnd
-                                    }
+                                    if (hit.edge == ClipEdge.END) snapUs(rawEnd, targets, snapThresholdUs) else rawEnd
                                 currentOnTrimClip(hit.clip.id, newStart, newEnd)
                             } else if (moving != null) {
-                                moveDeltaUs += (dragAmount.x / widthPx * durationUs.toFloat()).toLong()
-                                val rawStart = (moveStartUs + moveDeltaUs).coerceAtLeast(0L)
+                                moveDeltaUsLocal += (dragX / widthPx * durationUs.toFloat()).toLong()
+                                val rawStart = (moveStartUsLocal + moveDeltaUsLocal).coerceAtLeast(0L)
                                 val targets =
                                     snapTargetsUs(
                                         project = currentProject,
-                                        playheadUs = currentPlayhead,
+                                        playheadUs = currentPlayheadUsProvider(),
                                         markers = currentMarkers,
                                         excludeClipId = moving.id,
                                     )
@@ -751,13 +776,26 @@ private fun TimelineCanvas(
                                         snappedEnd != rawEnd -> snappedEnd - moving.durationUs
                                         else -> rawStart
                                     }.coerceAtLeast(0L)
-                                moveSnappedUs = finalStart
+                                moveSnappedUsLocal = finalStart
                                 currentOnMoveClip(moving.id, finalStart)
                             } else {
-                                currentOnPlayheadChange(xToUs(change.position.x, widthPx, durationUs))
+                                currentOnPlayheadChange(xToUs(positionX, widthPx, durationUs))
                             }
-                        },
-                    )
+                        }
+
+                        applyDrag(slop.position.x, slop.position.x - offset.x)
+                        horizontalDrag(slop.id) { change ->
+                            change.consume()
+                            val dragX = change.position.x - change.previousPosition.x
+                            applyDrag(change.position.x, dragX)
+                        }
+
+                        val moving = moveClipLocal
+                        if (moving != null) {
+                            currentOnMoveClipEnd(moving.id, moveSnappedUsLocal)
+                        }
+                        if (trimHitLocal != null) currentOnTrimEnd()
+                    }
                 },
     ) {
         drawRect(TimelineTrack, size = Size(size.width, rulerPx))
@@ -781,6 +819,16 @@ private fun TimelineCanvas(
                 topLeft = Offset(0f, top),
                 size = Size(size.width, trackPx),
             )
+            val scrollPx = currentScrollPxProvider()
+            val vpPx = currentViewportWidthPxProvider().coerceAtLeast(1f)
+            val visibleStartUs =
+                if (size.width > 0f) (scrollPx / size.width * durationUs).toLong() else 0L
+            val visibleEndUs =
+                if (size.width > 0f) {
+                    ((scrollPx + vpPx) / size.width * durationUs).toLong()
+                } else {
+                    durationUs
+                }
             track.clips
                 .filter { it.startUs + it.durationUs >= visibleStartUs && it.startUs <= visibleEndUs }
                 .forEach { clip ->
@@ -882,9 +930,6 @@ private fun TimelineCanvas(
             drawLine(TimelineAccent, Offset(inX, 0f), Offset(inX, size.height), strokeWidth = 2f)
             drawLine(TimelineAccent, Offset(outX, 0f), Offset(outX, size.height), strokeWidth = 2f)
         }
-        val playheadX = (playheadUs.toFloat() / durationUs.toFloat()) * size.width
-        drawLine(TimelineAccent, Offset(playheadX, 0f), Offset(playheadX, size.height), strokeWidth = 2f)
-        drawCircle(TimelineAccent, radius = 5f, center = Offset(playheadX, 2f))
     }
 }
 
