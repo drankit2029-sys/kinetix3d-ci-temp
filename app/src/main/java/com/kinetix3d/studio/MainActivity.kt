@@ -12,6 +12,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -22,6 +23,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
@@ -33,9 +35,17 @@ import com.kinetix3d.ui.demoProjectState
 import java.io.File
 
 class MainActivity : ComponentActivity() {
+    override fun onResume() {
+        super.onResume()
+        (application as KinetixApplication).proxyPreemptionController.onForegroundResumed()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge()
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+        )
 
         val kinetix = application as KinetixApplication
         setContent {
@@ -43,7 +53,7 @@ class MainActivity : ComponentActivity() {
             val renderGuard by kinetix.renderGuard.collectAsState()
             val exportState by ExportForegroundService.state.collectAsState()
             val context = LocalContext.current
-            var activeProjectId by remember { mutableStateOf("demo") }
+            var activeProjectId by rememberSaveable { mutableStateOf("demo") }
             val projectStore =
                 remember(activeProjectId) {
                     ProjectStore.create(context.applicationContext, activeProjectId)
@@ -85,6 +95,12 @@ class MainActivity : ComponentActivity() {
                     projects = catalog.list()
                     activeProjectId = projectId
                 },
+                decoderPool = kinetix.decoderPool,
+                onRegisterRenderView = kinetix.proxyPreemptionController::registerRenderView,
+                onUnregisterRenderView = kinetix.proxyPreemptionController::unregisterRenderView,
+                onRegisterProxyWorker = kinetix.proxyPreemptionController::registerProxyWorker,
+                onUnregisterProxyWorker = kinetix.proxyPreemptionController::unregisterProxyWorker,
+                canStartProxy = kinetix.proxyPreemptionController::canStartProxy,
             )
         }
     }

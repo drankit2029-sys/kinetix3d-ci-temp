@@ -88,15 +88,16 @@ class RenderThread(
             return
         }
         val latch = CountDownLatch(1)
-        val posted = handler.post {
-            try {
-                runCatching { eglCore?.makeCurrent() }
-                executor?.close()
-                executor = null
-            } finally {
-                latch.countDown()
+        val posted =
+            handler.post {
+                try {
+                    runCatching { eglCore?.makeCurrent() }
+                    executor?.close()
+                    executor = null
+                } finally {
+                    latch.countDown()
+                }
             }
-        }
         if (posted) {
             runCatching { latch.await(timeoutMs, TimeUnit.MILLISECONDS) }
         }
@@ -159,8 +160,16 @@ class RenderThread(
         handler.post {
             this.width = width.coerceAtLeast(1)
             this.height = height.coerceAtLeast(1)
+            val core = eglCore
+            val window = surface
+            if (core != null && window != null && core.querySurfaceSize() != (this.width to this.height)) {
+                val recreated = core.createWindowSurface(window) && core.makeCurrent()
+                if (!recreated) {
+                    Log.w(TAG, "EGL window surface recreate failed on size change")
+                }
+            }
             lastTicket?.let { pendingTicket.set(it) }
-            requestRender()
+            renderFrame()
         }
     }
 

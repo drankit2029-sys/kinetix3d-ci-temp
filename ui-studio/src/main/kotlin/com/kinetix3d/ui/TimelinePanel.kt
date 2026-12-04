@@ -28,6 +28,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -39,6 +40,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -46,7 +48,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.drawText
@@ -224,31 +226,37 @@ fun TimelinePanel(
     markers: List<TimelineMarker> = emptyList(),
     modifier: Modifier = Modifier,
 ) {
-    val playheadUs by remember { derivedStateOf(playheadUsProvider) }
     var pxPerSecond by remember { mutableFloatStateOf(72f) }
-    val screenWidthDp = LocalConfiguration.current.screenWidthDp
     val density = LocalDensity.current
     val scrollState = rememberScrollState()
-    val currentPlayhead by rememberUpdatedState(playheadUs)
     val currentOnPlayheadChange by rememberUpdatedState(onPlayheadChange)
     val currentOnPlayingChange by rememberUpdatedState(onPlayingChange)
     val currentAudioPosition by rememberUpdatedState(audioPositionUs)
+    val currentPlayheadUsProvider by rememberUpdatedState(playheadUsProvider)
     val clock = remember { PlaybackClock(project.durationUs, project.fps) }
     clock.durationUs = project.durationUs
     clock.frameRate = project.fps
     val durationUs = project.durationUs.coerceAtLeast(1_000_000L)
+    var viewportWidthPx by remember { mutableFloatStateOf(0f) }
     val timelineWidth = ((durationUs / 1_000_000f) * pxPerSecond).dp
     val timelineWidthPx = with(density) { timelineWidth.toPx() }
-    val viewportWidthPx = with(density) { (screenWidthDp - 76).coerceAtLeast(120).dp.toPx() }
+    val currentTimelineWidthPx by rememberUpdatedState(timelineWidthPx)
+    val currentDurationUs by rememberUpdatedState(durationUs)
+    val currentViewportWidthPx by rememberUpdatedState(viewportWidthPx)
     val scrollPx = scrollState.value.toFloat()
     val visibleStartUs =
         if (timelineWidthPx > 0f) (scrollPx / timelineWidthPx * durationUs).toLong() else 0L
     val visibleEndUs =
         if (timelineWidthPx > 0f) {
-            ((scrollPx + viewportWidthPx) / timelineWidthPx * durationUs).toLong()
+            ((scrollPx + viewportWidthPx.coerceAtLeast(1f)) / timelineWidthPx * durationUs).toLong()
         } else {
             durationUs
         }
+    val recompCount = remember { intArrayOf(0) }
+    SideEffect {
+        recompCount[0]++
+        android.util.Log.d("KinetixRecomp", "scope=TimelinePanel count=${recompCount[0]}")
+    }
     val trackHeight = 44.dp
     val rulerHeight = 28.dp
     val headerWidth = 76.dp
@@ -264,30 +272,37 @@ fun TimelinePanel(
             return@LaunchedEffect
         }
         val startNanos = System.nanoTime()
-        clock.seekTo(currentPlayhead, startNanos)
+        clock.seekTo(currentPlayheadUsProvider(), startNanos)
         clock.play(startNanos)
         while (isPlaying) {
             var scrollTarget = -1
             withFrameNanos { frameNanos ->
+                val latestPtsUs = currentPlayheadUsProvider()
+                val durUs = currentDurationUs
+                val tlWidthPx = currentTimelineWidthPx
+                val vpWidthPx = currentViewportWidthPx.coerceAtLeast(1f)
                 val audio = currentAudioPosition?.invoke()
-                if (audio != null) {
-                    // Audio is the master clock; keep the wall clock in sync for fallback.
-                    clock.seekTo(audio, frameNanos)
-                    currentOnPlayheadChange(audio)
-                } else {
-                    val next = clock.framePtsUsAt(frameNanos)
-                    currentOnPlayheadChange(next)
-                    if (!clock.isPlaying) currentOnPlayingChange(false)
-                }
-                val playheadPx = (currentPlayhead.toFloat() / durationUs * timelineWidthPx)
-                val margin = viewportWidthPx * 0.2f
+                val nextPts =
+                    if (audio != null) {
+                        // Audio is the master clock; keep the wall clock in sync for fallback.
+                        clock.seekTo(audio, frameNanos)
+                        currentOnPlayheadChange(audio)
+                        audio
+                    } else {
+                        val next = clock.framePtsUsAt(frameNanos)
+                        currentOnPlayheadChange(next)
+                        if (!clock.isPlaying) currentOnPlayingChange(false)
+                        next
+                    }
+                val playheadPx = (nextPts.toFloat() / durUs * tlWidthPx)
+                val margin = vpWidthPx * 0.2f
                 if (!scrollState.isScrollInProgress &&
                     (
                         playheadPx < scrollState.value + margin ||
-                            playheadPx > scrollState.value + viewportWidthPx - margin
+                            playheadPx > scrollState.value + vpWidthPx - margin
                     )
                 ) {
-                    scrollTarget = (playheadPx - viewportWidthPx / 2).toInt().coerceAtLeast(0)
+                    scrollTarget = (playheadPx - vpWidthPx / 2).toInt().coerceAtLeast(0)
                 }
             }
             if (scrollTarget >= 0) scrollState.scrollTo(scrollTarget)
@@ -313,11 +328,7 @@ fun TimelinePanel(
                     maxLines = 1,
                     modifier = Modifier.weight(1f),
                 )
-                Text(
-                    text = formatTime(playheadUs),
-                    color = TimelineAccent,
-                    fontSize = 12.sp,
-                )
+                TimecodeBadge(playheadUsProvider = playheadUsProvider)
             }
             Row(
                 modifier =
@@ -344,7 +355,12 @@ fun TimelinePanel(
                 }
                 TextButton(
                     onClick = {
-                        val availableDp = (screenWidthDp - 76 - 16).coerceAtLeast(120)
+                        val availableDp =
+                            (
+                                (viewportWidthPx / density.density).coerceAtLeast(
+                                    120f,
+                                ) - 16f
+                            ).toInt().coerceAtLeast(120)
                         pxPerSecond =
                             (availableDp / (durationUs / 1_000_000f)).coerceIn(32f, 160f)
                     },
@@ -489,11 +505,12 @@ fun TimelinePanel(
                     Modifier
                         .weight(1f)
                         .fillMaxHeight()
+                        .onSizeChanged { viewportWidthPx = it.width.toFloat() }
                         .horizontalScroll(scrollState),
             ) {
                 TimelineCanvas(
                     project = project,
-                    playheadUs = playheadUs,
+                    playheadUs = playheadUsProvider(),
                     inPointUs = inPointUs,
                     outPointUs = outPointUs,
                     onPlayheadChange = { pts ->
@@ -872,8 +889,40 @@ private fun TimelineCanvas(
 }
 
 private const val TRIM_STEP_US = 500_000L
-private const val MARKER_HIT_DP = 12f
 private const val SNAP_DP = 10f
+
+@Composable
+private fun TimecodeBadge(playheadUsProvider: () -> Long) {
+    Text(
+        text = formatTime(playheadUsProvider()),
+        color = TimelineAccent,
+        fontSize = 12.sp,
+    )
+}
+
+@Composable
+private fun TimelinePlayheadOverlay(
+    playheadUsProvider: () -> Long,
+    durationUs: Long,
+    timelineWidthPx: Float,
+    scrollPxProvider: () -> Float,
+    modifier: Modifier = Modifier,
+) {
+    androidx.compose.foundation.layout.Spacer(
+        modifier =
+            modifier.drawBehind {
+                val px =
+                    (playheadUsProvider().toFloat() / durationUs.coerceAtLeast(1L)) * timelineWidthPx -
+                        scrollPxProvider()
+                drawLine(
+                    color = TimelineAccent,
+                    start = Offset(px, 0f),
+                    end = Offset(px, size.height),
+                    strokeWidth = 2.dp.toPx(),
+                )
+            },
+    )
+}
 
 private fun formatTime(us: Long): String {
     val totalMs = (us / 1_000L).coerceAtLeast(0L)

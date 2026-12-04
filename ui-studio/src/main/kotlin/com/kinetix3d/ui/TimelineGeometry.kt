@@ -11,6 +11,7 @@ import kotlin.math.abs
 
 internal const val MIN_CLIP_DURATION_US = 100_000L
 internal const val TRIM_EDGE_HIT_DP = 24f
+internal const val MARKER_HIT_DP = 16f
 
 internal enum class ClipEdge { START, END }
 
@@ -24,7 +25,7 @@ internal fun hitTestClip(
     y: Float,
     project: TimelineProjectUi,
     widthPx: Float,
-    rulerPx: Float,
+    rulerPx: Float = 0f,
     trackPx: Float,
     durationUs: Long,
 ): TimelineClipUi? {
@@ -43,7 +44,7 @@ internal fun hitTestClipEdge(
     y: Float,
     project: TimelineProjectUi,
     widthPx: Float,
-    rulerPx: Float,
+    rulerPx: Float = 0f,
     trackPx: Float,
     durationUs: Long,
     edgeHitPx: Float,

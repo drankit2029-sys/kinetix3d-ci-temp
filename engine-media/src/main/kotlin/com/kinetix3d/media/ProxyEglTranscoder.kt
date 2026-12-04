@@ -43,6 +43,7 @@ class ProxyEglTranscoder(
 ) {
     private val cancelled = AtomicBoolean(false)
     private val frameSyncObject = Object()
+
     @Volatile private var frameAvailable = false
     val teardownDone = CountDownLatch(1)
 
@@ -104,21 +105,42 @@ class ProxyEglTranscoder(
             val ex = MediaExtractor()
             extractor = ex
             ex.setDataSource(sourcePath)
-            val track = (0 until ex.trackCount).firstOrNull { i ->
-                ex.getTrackFormat(i).getString(MediaFormat.KEY_MIME).orEmpty().startsWith("video/")
-            } ?: error("no video track in $sourcePath")
+            val track =
+                (0 until ex.trackCount).firstOrNull { i ->
+                    ex
+                        .getTrackFormat(i)
+                        .getString(MediaFormat.KEY_MIME)
+                        .orEmpty()
+                        .startsWith("video/")
+                } ?: error("no video track in $sourcePath")
             val inputFormat = ex.getTrackFormat(track)
             ex.selectTrack(track)
 
-            val sourceRotation = (if (inputFormat.containsKey(MediaFormat.KEY_ROTATION)) inputFormat.getInteger(MediaFormat.KEY_ROTATION) else 0)
-                .let { ((it % 360) + 360) % 360 }
-                .let { when (it) { 90, 180, 270 -> it; else -> 0 } }
+            val sourceRotation =
+                (
+                    if (inputFormat.containsKey(
+                            MediaFormat.KEY_ROTATION,
+                        )
+                    ) {
+                        inputFormat.getInteger(MediaFormat.KEY_ROTATION)
+                    } else {
+                        0
+                    }
+                ).let { ((it % 360) + 360) % 360 }
+                    .let {
+                        when (it) {
+                            90, 180, 270 -> it
+                            else -> 0
+                        }
+                    }
             val codedWidth = inputFormat.getInteger(MediaFormat.KEY_WIDTH)
             val codedHeight = inputFormat.getInteger(MediaFormat.KEY_HEIGHT)
             var encW = targetWidth
             var encH = targetHeight
             if ((codedWidth >= codedHeight) != (encW >= encH)) {
-                val t = encW; encW = encH; encH = t
+                val t = encW
+                encW = encH
+                encH = t
             }
             encW = ProxyDecisionPolicy.align(encW)
             encH = ProxyDecisionPolicy.align(encH)
@@ -128,25 +150,40 @@ class ProxyEglTranscoder(
             check(eglDisplay != EGL14.EGL_NO_DISPLAY) { "eglGetDisplay failed" }
             val version = IntArray(2)
             check(EGL14.eglInitialize(eglDisplay, version, 0, version, 1)) { "eglInitialize failed" }
-            val baseAttribs = intArrayOf(
-                EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
-                EGL14.EGL_SURFACE_TYPE, EGL14.EGL_WINDOW_BIT,
-                EGL14.EGL_RED_SIZE, 8,
-                EGL14.EGL_GREEN_SIZE, 8,
-                EGL14.EGL_BLUE_SIZE, 8,
-                EGL14.EGL_ALPHA_SIZE, 8,
-                EGL14.EGL_NONE
-            )
-            val recordableAttribs = intArrayOf(
-                EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
-                EGL14.EGL_SURFACE_TYPE, EGL14.EGL_WINDOW_BIT,
-                EGL14.EGL_RED_SIZE, 8,
-                EGL14.EGL_GREEN_SIZE, 8,
-                EGL14.EGL_BLUE_SIZE, 8,
-                EGL14.EGL_ALPHA_SIZE, 8,
-                0x3142, 1, // EGL_RECORDABLE_ANDROID
-                EGL14.EGL_NONE
-            )
+            val baseAttribs =
+                intArrayOf(
+                    EGL14.EGL_RENDERABLE_TYPE,
+                    EGL14.EGL_OPENGL_ES2_BIT,
+                    EGL14.EGL_SURFACE_TYPE,
+                    EGL14.EGL_WINDOW_BIT,
+                    EGL14.EGL_RED_SIZE,
+                    8,
+                    EGL14.EGL_GREEN_SIZE,
+                    8,
+                    EGL14.EGL_BLUE_SIZE,
+                    8,
+                    EGL14.EGL_ALPHA_SIZE,
+                    8,
+                    EGL14.EGL_NONE,
+                )
+            val recordableAttribs =
+                intArrayOf(
+                    EGL14.EGL_RENDERABLE_TYPE,
+                    EGL14.EGL_OPENGL_ES2_BIT,
+                    EGL14.EGL_SURFACE_TYPE,
+                    EGL14.EGL_WINDOW_BIT,
+                    EGL14.EGL_RED_SIZE,
+                    8,
+                    EGL14.EGL_GREEN_SIZE,
+                    8,
+                    EGL14.EGL_BLUE_SIZE,
+                    8,
+                    EGL14.EGL_ALPHA_SIZE,
+                    8,
+                    0x3142,
+                    1, // EGL_RECORDABLE_ANDROID
+                    EGL14.EGL_NONE,
+                )
             val configs = arrayOfNulls<EGLConfig>(1)
             val num = IntArray(1)
             var ok = EGL14.eglChooseConfig(eglDisplay, recordableAttribs, 0, configs, 0, 1, num, 0) && num[0] > 0
@@ -163,18 +200,19 @@ class ProxyEglTranscoder(
             hasPresentationTimeExt = extensions.contains("EGL_ANDROID_presentation_time")
 
             // Encoder
-            val encFormat = MediaFormat.createVideoFormat("video/avc", encW, encH).apply {
-                setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                setInteger(MediaFormat.KEY_BIT_RATE, bitRate)
-                setInteger(MediaFormat.KEY_FRAME_RATE, cfrFps)
-                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 0)
-                setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
-                setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
-                setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+            val encFormat =
+                MediaFormat.createVideoFormat("video/avc", encW, encH).apply {
+                    setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                    setInteger(MediaFormat.KEY_BIT_RATE, bitRate)
+                    setInteger(MediaFormat.KEY_FRAME_RATE, cfrFps)
+                    setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 0)
+                    setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+                    setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+                    setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+                    }
                 }
-            }
             val enc = MediaCodec.createEncoderByType("video/avc")
             encoder = enc
             try {
@@ -233,16 +271,18 @@ class ProxyEglTranscoder(
             var hdrModeResolved = false
 
             fun resolveHdrMode(format: MediaFormat) {
-                val transfer = if (format.containsKey(MediaFormat.KEY_COLOR_TRANSFER)) {
-                    format.getInteger(MediaFormat.KEY_COLOR_TRANSFER)
-                } else {
-                    MediaFormat.COLOR_TRANSFER_SDR_VIDEO
-                }
-                hdrMode = when (transfer) {
-                    MediaFormat.COLOR_TRANSFER_HLG -> 1
-                    MediaFormat.COLOR_TRANSFER_ST2084 -> 2
-                    else -> 0
-                }
+                val transfer =
+                    if (format.containsKey(MediaFormat.KEY_COLOR_TRANSFER)) {
+                        format.getInteger(MediaFormat.KEY_COLOR_TRANSFER)
+                    } else {
+                        MediaFormat.COLOR_TRANSFER_SDR_VIDEO
+                    }
+                hdrMode =
+                    when (transfer) {
+                        MediaFormat.COLOR_TRANSFER_HLG -> 1
+                        MediaFormat.COLOR_TRANSFER_ST2084 -> 2
+                        else -> 0
+                    }
                 hdrModeResolved = true
             }
 
@@ -298,8 +338,21 @@ class ProxyEglTranscoder(
                                 EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, emitPts * 1000L)
                             }
                             EGL14.eglSwapBuffers(eglDisplay, eglSurface)
-                            drainEncoder(encoder!!, mux, muxTrackHolder = intArrayOf(muxTrack), muxStartedHolder = booleanArrayOf(muxStarted), lastMuxedPtsUsRef = longArrayOf(lastMuxedPtsUs), encodedFramesRef = intArrayOf(encodedFrames), cfrFps = cfrFps, hasPresentationTimeExt = hasPresentationTimeExt).let { r ->
-                                muxTrack = r[0].toInt(); muxStarted = r[1] == 1L; lastMuxedPtsUs = r[2]; encodedFrames = r[3].toInt()
+                            drainEncoder(
+                                encoder!!,
+                                mux,
+                                muxTrackHolder = intArrayOf(muxTrack),
+                                muxStartedHolder = booleanArrayOf(muxStarted),
+                                lastMuxedPtsUsRef = longArrayOf(lastMuxedPtsUs),
+                                encodedFramesRef = intArrayOf(encodedFrames),
+                                cfrFps = cfrFps,
+                                hasPresentationTimeExt = hasPresentationTimeExt,
+                            ).let { r ->
+                                muxTrack = r[0].toInt()
+                                muxStarted = r[1] == 1L
+                                lastMuxedPtsUs = r[2]
+                                encodedFrames =
+                                    r[3].toInt()
                             }
                         }
                     }
@@ -309,8 +362,21 @@ class ProxyEglTranscoder(
                 }
 
                 // drain encoder opportunistically
-                val d = drainEncoder(encoder!!, mux, intArrayOf(muxTrack), booleanArrayOf(muxStarted), longArrayOf(lastMuxedPtsUs), intArrayOf(encodedFrames), cfrFps, hasPresentationTimeExt)
-                muxTrack = d[0].toInt(); muxStarted = d[1] == 1L; lastMuxedPtsUs = d[2]; encodedFrames = d[3].toInt()
+                val d =
+                    drainEncoder(
+                        encoder!!,
+                        mux,
+                        intArrayOf(muxTrack),
+                        booleanArrayOf(muxStarted),
+                        longArrayOf(lastMuxedPtsUs),
+                        intArrayOf(encodedFrames),
+                        cfrFps,
+                        hasPresentationTimeExt,
+                    )
+                muxTrack = d[0].toInt()
+                muxStarted = d[1] == 1L
+                lastMuxedPtsUs = d[2]
+                encodedFrames = d[3].toInt()
             }
 
             encoder!!.signalEndOfInputStream()
@@ -319,8 +385,22 @@ class ProxyEglTranscoder(
             while (!eos) {
                 if (cancelled.get()) throw java.util.concurrent.CancellationException("Proxy transcode cancelled")
                 if (System.nanoTime() > eosDeadline) throw IllegalStateException("Encoder EOS drain timed out")
-                val d = drainEncoder(encoder!!, mux, intArrayOf(muxTrack), booleanArrayOf(muxStarted), longArrayOf(lastMuxedPtsUs), intArrayOf(encodedFrames), cfrFps, hasPresentationTimeExt, awaitEos = true)
-                muxTrack = d[0].toInt(); muxStarted = d[1] == 1L; lastMuxedPtsUs = d[2]; encodedFrames = d[3].toInt()
+                val d =
+                    drainEncoder(
+                        encoder!!,
+                        mux,
+                        intArrayOf(muxTrack),
+                        booleanArrayOf(muxStarted),
+                        longArrayOf(lastMuxedPtsUs),
+                        intArrayOf(encodedFrames),
+                        cfrFps,
+                        hasPresentationTimeExt,
+                        awaitEos = true,
+                    )
+                muxTrack = d[0].toInt()
+                muxStarted = d[1] == 1L
+                lastMuxedPtsUs = d[2]
+                encodedFrames = d[3].toInt()
                 eos = d[4] == 1L
             }
 
@@ -348,7 +428,14 @@ class ProxyEglTranscoder(
                 runCatching { GLES20.glDeleteTextures(1, intArrayOf(texId), 0) }
             }
             if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
-                runCatching { EGL14.eglMakeCurrent(eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT) }
+                runCatching {
+                    EGL14.eglMakeCurrent(
+                        eglDisplay,
+                        EGL14.EGL_NO_SURFACE,
+                        EGL14.EGL_NO_SURFACE,
+                        EGL14.EGL_NO_CONTEXT,
+                    )
+                }
                 if (eglSurface != EGL14.EGL_NO_SURFACE) runCatching { EGL14.eglDestroySurface(eglDisplay, eglSurface) }
                 if (eglContext != EGL14.EGL_NO_CONTEXT) runCatching { EGL14.eglDestroyContext(eglDisplay, eglContext) }
                 // do NOT eglTerminate(display)
@@ -394,19 +481,40 @@ class ProxyEglTranscoder(
         while (true) {
             val index = encoder.dequeueOutputBuffer(info, if (awaitEos) 10_000L else 0L)
             when {
-                index == MediaCodec.INFO_TRY_AGAIN_LATER -> break
+                index == MediaCodec.INFO_TRY_AGAIN_LATER -> {
+                    break
+                }
+
                 index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                     if (muxTrackHolder[0] < 0) muxTrackHolder[0] = muxer.addTrack(encoder.outputFormat)
-                    if (!muxStartedHolder[0]) { muxer.start(); muxStartedHolder[0] = true }
+                    if (!muxStartedHolder[0]) {
+                        muxer.start()
+                        muxStartedHolder[0] = true
+                    }
                 }
+
                 index >= 0 -> {
                     val buf = encoder.getOutputBuffer(index)
                     val isCodecConfig = info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0
                     if (!isCodecConfig && buf != null && info.size > 0 && muxStartedHolder[0]) {
                         buf.position(info.offset)
                         buf.limit(info.offset + info.size)
-                        val candidate = if (hasPresentationTimeExt && info.presentationTimeUs >= 0L) info.presentationTimeUs else ProxyDecisionPolicy.cfrTimestamp(encodedFramesRef[0], cfrFps)
-                        val monoPtsUs = if (lastMuxedPtsUsRef[0] == Long.MIN_VALUE) candidate.coerceAtLeast(0L) else max(candidate, lastMuxedPtsUsRef[0] + 1L)
+                        val candidate =
+                            if (hasPresentationTimeExt &&
+                                info.presentationTimeUs >= 0L
+                            ) {
+                                info.presentationTimeUs
+                            } else {
+                                ProxyDecisionPolicy.cfrTimestamp(encodedFramesRef[0], cfrFps)
+                            }
+                        val monoPtsUs =
+                            if (lastMuxedPtsUsRef[0] ==
+                                Long.MIN_VALUE
+                            ) {
+                                candidate.coerceAtLeast(0L)
+                            } else {
+                                max(candidate, lastMuxedPtsUsRef[0] + 1L)
+                            }
                         val outInfo = MediaCodec.BufferInfo()
                         outInfo.set(info.offset, info.size, monoPtsUs, info.flags)
                         muxer.writeSampleData(muxTrackHolder[0], buf, outInfo)
@@ -414,14 +522,27 @@ class ProxyEglTranscoder(
                         encodedFramesRef[0] = encodedFramesRef[0] + 1
                     }
                     encoder.releaseOutputBuffer(index, false)
-                    if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) { eos = true; break }
+                    if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) {
+                        eos = true
+                        break
+                    }
                 }
             }
         }
-        return longArrayOf(muxTrackHolder[0].toLong(), if (muxStartedHolder[0]) 1L else 0L, lastMuxedPtsUsRef[0], encodedFramesRef[0].toLong(), if (eos) 1L else 0L)
+        return longArrayOf(
+            muxTrackHolder[0].toLong(),
+            if (muxStartedHolder[0]) 1L else 0L,
+            lastMuxedPtsUsRef[0],
+            encodedFramesRef[0].toLong(),
+            if (eos) 1L else 0L,
+        )
     }
 
-    private fun copyFormatKey(src: MediaFormat, dst: MediaFormat, key: String) {
+    private fun copyFormatKey(
+        src: MediaFormat,
+        dst: MediaFormat,
+        key: String,
+    ) {
         if (!src.containsKey(key)) return
         runCatching { dst.setInteger(key, src.getInteger(key)) }
             .recoverCatching { dst.setLong(key, src.getLong(key)) }
@@ -439,7 +560,10 @@ class ProxyEglTranscoder(
         return tex[0]
     }
 
-    private class GlOesProgram(private val width: Int, private val height: Int) {
+    private class GlOesProgram(
+        private val width: Int,
+        private val height: Int,
+    ) {
         private val program: Int
         private val aPos: Int
         private val aTex: Int
@@ -450,7 +574,8 @@ class ProxyEglTranscoder(
         private val vbo: Int
 
         init {
-            val vss = """
+            val vss =
+                """
                 attribute vec4 aPosition;
                 attribute vec4 aTexCoord;
                 uniform mat4 uMvp;
@@ -460,8 +585,9 @@ class ProxyEglTranscoder(
                     gl_Position = uMvp * aPosition;
                     vTexCoord = (uTexMatrix * aTexCoord).xy;
                 }
-            """.trimIndent()
-            val fss = """
+                """.trimIndent()
+            val fss =
+                """
                 #extension GL_OES_EGL_image_external : require
                 precision highp float;
                 varying vec2 vTexCoord;
@@ -515,7 +641,7 @@ class ProxyEglTranscoder(
                     vec3 sdrLin = reinhardToneMap(lin709);
                     gl_FragColor = vec4(linearToRec709(sdrLin), color.a);
                 }
-            """.trimIndent()
+                """.trimIndent()
             val vs = compile(GLES20.GL_VERTEX_SHADER, vss)
             val fs = compile(GLES20.GL_FRAGMENT_SHADER, fss)
             program = GLES20.glCreateProgram()
@@ -528,12 +654,25 @@ class ProxyEglTranscoder(
             uTex = GLES20.glGetUniformLocation(program, "uTexture")
             uTexMatrix = GLES20.glGetUniformLocation(program, "uTexMatrix")
             uHdrMode = GLES20.glGetUniformLocation(program, "uHdrMode")
-            val verts = floatArrayOf(
-                -1f, -1f, 0f, 0f,
-                 1f, -1f, 1f, 0f,
-                -1f,  1f, 0f, 1f,
-                 1f,  1f, 1f, 1f,
-            )
+            val verts =
+                floatArrayOf(
+                    -1f,
+                    -1f,
+                    0f,
+                    0f,
+                    1f,
+                    -1f,
+                    1f,
+                    0f,
+                    -1f,
+                    1f,
+                    0f,
+                    1f,
+                    1f,
+                    1f,
+                    1f,
+                    1f,
+                )
             val bb = ByteBuffer.allocateDirect(verts.size * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
             bb.put(verts).position(0)
             val bufs = IntArray(1)
@@ -544,7 +683,11 @@ class ProxyEglTranscoder(
             GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, 0)
         }
 
-        fun draw(texId: Int, texMatrix: FloatArray, hdrMode: Int) {
+        fun draw(
+            texId: Int,
+            texMatrix: FloatArray,
+            hdrMode: Int,
+        ) {
             GLES20.glViewport(0, 0, width, height)
             GLES20.glClearColor(0f, 0f, 0f, 1f)
             GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
@@ -569,7 +712,10 @@ class ProxyEglTranscoder(
             GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, 0)
         }
 
-        private fun compile(type: Int, src: String): Int {
+        private fun compile(
+            type: Int,
+            src: String,
+        ): Int {
             val shader = GLES20.glCreateShader(type)
             GLES20.glShaderSource(shader, src)
             GLES20.glCompileShader(shader)

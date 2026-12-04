@@ -36,8 +36,10 @@ class AllIntraProxyWorker(
     private val canRun: () -> Boolean = { true },
 ) {
     private val cancelled = AtomicBoolean(false)
+
     @Volatile private var job: Job? = null
     private val scope = CoroutineScope(dispatcher + Job())
+
     @Volatile private var activeTranscoder: ProxyEglTranscoder? = null
 
     fun start(): Job {
@@ -63,60 +65,62 @@ class AllIntraProxyWorker(
         scope.coroutineContext[Job]?.cancel()
     }
 
-    private suspend fun build() = withContext(dispatcher) {
-        val tmp = File(outputPath + ".tmp")
-        var lease: DecoderPool.Lease? = null
-        var transcoderStarted = false
-        val transcoder = ProxyEglTranscoder(
-            sourcePath = sourcePath,
-            targetWidth = targetWidth,
-            targetHeight = targetHeight,
-            cfrFps = cfrFps,
-            bitRate = bitRate,
-            outputPath = outputPath,
-        )
-        activeTranscoder = transcoder
-        try {
-            if (!canRun()) throw CancellationException("Proxy preempted")
-            if (decoderPool != null) {
-                val delays = longArrayOf(250L, 500L, 1000L, 1500L, 2000L)
-                var attempt = 0
-                while (isActive && !cancelled.get() && canRun()) {
-                    lease = decoderPool.acquire(sourcePath)
-                    if (lease != null) break
-                    if (attempt >= delays.size) break
-                    delay(delays[attempt])
-                    attempt++
-                }
-                if (lease == null) throw CancellationException("Decoder pool unavailable for proxy")
-            }
-            if (cancelled.get() || !isActive) throw CancellationException("Proxy cancelled")
-            withContext(Dispatchers.Main.immediate) { onProgress(0f) }
-            transcoderStarted = true
-            transcoder.transcode()
-            withContext(Dispatchers.Main.immediate) { onProgress(1f) }
-            withContext(Dispatchers.Main.immediate) { onComplete(outputPath) }
-        } catch (t: CancellationException) {
-            runCatching { tmp.delete() }
-            throw t
-        } catch (t: Throwable) {
-            runCatching { tmp.delete() }
-            Log.w(TAG, "proxy build failed for $sourcePath", t)
-            withContext(Dispatchers.Main.immediate) { onFailure(t) }
-        } finally {
-            withContext(NonCancellable) {
-                activeTranscoder?.cancel()
-                if (transcoderStarted) {
-                    runCatching {
-                        transcoder.teardownDone.await(1_500L, TimeUnit.MILLISECONDS)
+    private suspend fun build() =
+        withContext(dispatcher) {
+            val tmp = File(outputPath + ".tmp")
+            var lease: DecoderPool.Lease? = null
+            var transcoderStarted = false
+            val transcoder =
+                ProxyEglTranscoder(
+                    sourcePath = sourcePath,
+                    targetWidth = targetWidth,
+                    targetHeight = targetHeight,
+                    cfrFps = cfrFps,
+                    bitRate = bitRate,
+                    outputPath = outputPath,
+                )
+            activeTranscoder = transcoder
+            try {
+                if (!canRun()) throw CancellationException("Proxy preempted")
+                if (decoderPool != null) {
+                    val delays = longArrayOf(250L, 500L, 1000L, 1500L, 2000L)
+                    var attempt = 0
+                    while (isActive && !cancelled.get() && canRun()) {
+                        lease = decoderPool.acquire(sourcePath)
+                        if (lease != null) break
+                        if (attempt >= delays.size) break
+                        delay(delays[attempt])
+                        attempt++
                     }
+                    if (lease == null) throw CancellationException("Decoder pool unavailable for proxy")
                 }
-                lease?.let { decoderPool?.release(it) }
-                lease = null
-                activeTranscoder = null
+                if (cancelled.get() || !isActive) throw CancellationException("Proxy cancelled")
+                withContext(Dispatchers.Main.immediate) { onProgress(0f) }
+                transcoderStarted = true
+                transcoder.transcode()
+                withContext(Dispatchers.Main.immediate) { onProgress(1f) }
+                withContext(Dispatchers.Main.immediate) { onComplete(outputPath) }
+            } catch (t: CancellationException) {
+                runCatching { tmp.delete() }
+                throw t
+            } catch (t: Throwable) {
+                runCatching { tmp.delete() }
+                Log.w(TAG, "proxy build failed for $sourcePath", t)
+                withContext(Dispatchers.Main.immediate) { onFailure(t) }
+            } finally {
+                withContext(NonCancellable) {
+                    activeTranscoder?.cancel()
+                    if (transcoderStarted) {
+                        runCatching {
+                            transcoder.teardownDone.await(1_500L, TimeUnit.MILLISECONDS)
+                        }
+                    }
+                    lease?.let { decoderPool?.release(it) }
+                    lease = null
+                    activeTranscoder = null
+                }
             }
         }
-    }
 
     companion object {
         private const val TAG = "KinetixProxyWorker"

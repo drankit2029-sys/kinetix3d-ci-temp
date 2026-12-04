@@ -77,6 +77,11 @@ class DagRenderExecutor(
                 .maxOf { it.output.bottom }
                 .toInt()
                 .coerceAtLeast(1)
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+        GLES20.glDisable(GLES20.GL_SCISSOR_TEST)
+        GLES20.glViewport(0, 0, windowWidth, windowHeight)
+        GLES20.glClearColor(0f, 0f, 0f, 1f)
+        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
         for (tile in plan.tiles) {
             val roi = tile.requiredRoI
             val roiWidth =
@@ -513,6 +518,8 @@ class DagRenderExecutor(
         val sourceY0 = (tile.output.top - roi.top).toInt().coerceAtLeast(0)
         val sourceX1 = (sourceX0 + tile.output.width.toInt()).coerceAtMost(roi.width.toInt())
         val sourceY1 = (sourceY0 + tile.output.height.toInt()).coerceAtMost(roi.height.toInt())
+        GLES20.glDisable(GLES20.GL_SCISSOR_TEST)
+        GLES20.glViewport(0, 0, windowWidth, windowHeight)
         GLES30.glBindFramebuffer(GLES30.GL_READ_FRAMEBUFFER, framebuffer)
         GLES30.glBindFramebuffer(GLES30.GL_DRAW_FRAMEBUFFER, 0)
         GLES30.glBlitFramebuffer(

@@ -66,6 +66,17 @@ class EglCore {
         return EGL14.eglSwapBuffers(display, surface)
     }
 
+    fun querySurfaceSize(): Pair<Int, Int>? {
+        if (display == EGL14.EGL_NO_DISPLAY || surface == EGL14.EGL_NO_SURFACE) return null
+        val out = IntArray(1)
+        val wOk = EGL14.eglQuerySurface(display, surface, EGL14.EGL_WIDTH, out, 0)
+        val w = out[0]
+        val hOk = EGL14.eglQuerySurface(display, surface, EGL14.EGL_HEIGHT, out, 0)
+        val h = out[0]
+        if (!wOk || !hOk || w <= 0 || h <= 0) return null
+        return w to h
+    }
+
     /** Stamps the next swap with the encoder presentation timestamp (nanoseconds). */
     fun setPresentationTime(nanos: Long) {
         if (display == EGL14.EGL_NO_DISPLAY || surface == EGL14.EGL_NO_SURFACE) return

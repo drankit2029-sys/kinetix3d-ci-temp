@@ -41,11 +41,14 @@ class ProxyPreemptionController(
                 throttled.set(true)
                 workers.forEach { it.cancel() }
             }
+
             TrimReason.UI_HIDDEN,
             TrimReason.BACKGROUND,
             TrimReason.FOREGROUND,
             TrimReason.UNKNOWN,
-            -> Unit
+            -> {
+                Unit
+            }
         }
     }
 
@@ -56,6 +59,7 @@ class ProxyPreemptionController(
                 throttled.set(false)
                 true
             }
+
             else -> {
                 throttled.set(true)
                 false
