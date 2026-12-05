@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
@@ -73,7 +74,10 @@ fun VernierDrumRoller(
     val haptics = hapticsAndInput ?: rememberHapticsAndInputApiManager()
     val density = LocalDensity.current.density
 
-    var current by remember(value) { mutableFloatStateOf(value) }
+    var current by remember { mutableFloatStateOf(value) }
+
+    // keep in sync when parent-controlled value changes externally
+    LaunchedEffect(value) { current = value }
 
     // gesture-local holders (no recomposition per move)
     val drag =
@@ -93,7 +97,7 @@ fun VernierDrumRoller(
                 .defaultMinSize(minWidth = minTouchTarget, minHeight = minTouchTarget)
                 .background(ObsidianCanvas, RoundedCornerShape(10.dp))
                 .border(1.dp, ObsidianHairline, RoundedCornerShape(10.dp))
-                .pointerInput(orientation, step, transientKey(value)) {
+                .pointerInput(orientation, step) {
                     awaitPointerEventScope {
                         while (true) {
                             val event = awaitPointerEvent()
@@ -272,8 +276,6 @@ fun VernierDrumRoller(
         )
     }
 }
-
-private fun transientKey(value: Float): Float = value
 
 private fun formatReadout(
     label: String,
