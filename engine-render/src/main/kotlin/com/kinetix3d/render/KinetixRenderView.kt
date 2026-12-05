@@ -49,7 +49,7 @@ class KinetixRenderView
             renderThread.setSourcePath(findTestMedia(context))
             renderThread.setStatsListener { stats -> post { onStats?.invoke(stats) } }
             holder.addCallback(this)
-            holder.setFormat(PixelFormat.RGBA_8888)
+            holder.setFormat(PixelFormat.RGBX_8888)
         }
 
         fun setDecoderPool(pool: DecoderPool) {
@@ -93,9 +93,15 @@ class KinetixRenderView
             setPlaybackState(playheadUs, overlayPtsUs, playing)
         }
 
-        fun setPlaybackState(playheadUs: Long, overlayPtsUs: Long, playing: Boolean) {
+        fun setPlaybackState(
+            playheadUs: Long,
+            overlayPtsUs: Long,
+            playing: Boolean,
+        ) {
             val isColdStart = lastPostedPlayheadUs < 0L
-            if (isColdStart || playheadUs != lastPostedPlayheadUs || overlayPtsUs != lastPostedOverlayPtsUs || playing != isPlaying) {
+            if (isColdStart || playheadUs != lastPostedPlayheadUs || overlayPtsUs != lastPostedOverlayPtsUs ||
+                playing != isPlaying
+            ) {
                 this.playheadUs = playheadUs
                 this.overlayPtsUs = overlayPtsUs
                 this.isPlaying = playing
