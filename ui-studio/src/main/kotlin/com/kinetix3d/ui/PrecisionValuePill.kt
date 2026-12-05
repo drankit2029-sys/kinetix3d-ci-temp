@@ -1,30 +1,292 @@
 package com.kinetix3d.ui
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.kinetix3d.ui.theme.InkPrimary
 import com.kinetix3d.ui.theme.InkSecondary
-import com.kinetix3d.ui.theme.InkMuted
 import com.kinetix3d.ui.theme.KinetixCyan
-import com.kinetix3d.ui.theme.KinetixTypography
+import com.kinetix3d.ui.theme.KinetixTimecodeStyle
+import com.kinetix3d.ui.theme.ObsidianCard
+import com.kinetix3d.ui.theme.ObsidianDialog
+import com.kinetix3d.ui.theme.ObsidianHairline
+import com.kinetix3d.ui.theme.ObsidianIconButton
+import com.kinetix3d.ui.theme.ObsidianPanel
+import com.kinetix3d.ui.theme.StudioIcons
 
+/** Minimum touch target (>= 44.dp primary; >= 24.dp absolute floor). */
+val PRECISION_PILL_MIN_TOUCH_TARGET: Dp = 44.dp
+
+/**
+ * Tappable Obsidian numeric pill ([KinetixTimecodeStyle] `tnum`,
+ * [ObsidianCard]/[ObsidianHairline] border).
+ *
+ * Tapping opens a dark numeric-entry [ObsidianDialog] with keypad + field.
+ * Exposes [onTextInputOrModalActiveChange]: emits `true` when open/focused,
+ * `false` on commit/dismiss/dispose (so `4C` wires it into `hasModalDialog` &
+ * `isTextInputFocused` guards).
+ *
+ * `label`, `valueText`, `modifier`, `onTextInputOrModalActiveChange` remain
+ * source-compatible with the skeleton.
+ */
 @Composable
 fun PrecisionValuePill(
     label: String,
     valueText: String,
     modifier: Modifier = Modifier,
     onTextInputOrModalActiveChange: (Boolean) -> Unit = {},
+    onCommit: (String) -> Unit = {},
+    minTouchTarget: Dp = PRECISION_PILL_MIN_TOUCH_TARGET,
 ) {
-    // Placeholder: real implementation would support text edit and report active state.
-    Row(modifier = modifier.padding(horizontal = 8.dp, vertical = 4.dp)) {
+    var open by remember { mutableStateOf(false) }
+    var draft by remember(valueText) { mutableStateOf(sanitizeNumeric(valueText)) }
+
+    fun emitActive(active: Boolean) = onTextInputOrModalActiveChange(active)
+
+    DisposableEffect(Unit) {
+        onDispose { onTextInputOrModalActiveChange(false) }
+    }
+
+    // pill
+    Row(
+        modifier =
+            modifier
+                .defaultMinSize(minWidth = minTouchTarget, minHeight = minTouchTarget)
+                .background(ObsidianCard, RoundedCornerShape(8.dp))
+                .border(1.dp, ObsidianHairline, RoundedCornerShape(8.dp))
+                .clickable(role = Role.Button) {
+                    draft = sanitizeNumeric(valueText)
+                    open = true
+                    emitActive(true)
+                }.padding(horizontal = 10.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Text(text = label, color = InkSecondary, style = KinetixTimecodeStyle.copy(color = InkSecondary), maxLines = 1)
         Text(
-            text = "$label: $valueText",
-            color = InkSecondary,
-            style = KinetixTypography.bodySmall,
+            text = valueText,
+            color = InkPrimary,
+            style = KinetixTimecodeStyle,
+            maxLines = 1,
+        )
+    }
+
+    if (open) {
+        ObsidianDialog(
+            onDismissRequest = {
+                open = false
+                emitActive(false)
+            },
+            title = { Text(label, color = InkPrimary) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    // dark numeric field
+                    Box(
+                        modifier =
+                            Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .background(ObsidianPanel, RoundedCornerShape(8.dp))
+                                .border(1.dp, KinetixCyan, RoundedCornerShape(8.dp))
+                                .padding(horizontal = 12.dp),
+                        contentAlignment = Alignment.CenterEnd,
+                    ) {
+                        BasicTextField(
+                            value = draft,
+                            onValueChange = { draft = filterNumeric(it) },
+                            singleLine = true,
+                            textStyle = KinetixTimecodeStyle.copy(textAlign = TextAlign.End),
+                            cursorBrush = SolidColor(KinetixCyan),
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                    NumericKeypad(
+                        onDigit = { draft = filterNumeric(draft + it) },
+                        onDot = { if (!draft.contains('.')) draft = filterNumeric("$draft.") },
+                        onBackspace = { draft = draft.dropLast(1) },
+                        onClear = { draft = "" },
+                        onNegate = { draft = toggleSign(draft) },
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val out = draft
+                        open = false
+                        emitActive(false)
+                        onCommit(out)
+                    },
+                    modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Icon(
+                            StudioIcons.Check,
+                            contentDescription = "Commit",
+                            tint = KinetixCyan,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Text("OK", color = KinetixCyan)
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        open = false
+                        emitActive(false)
+                    },
+                    modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Icon(
+                            StudioIcons.Close,
+                            contentDescription = "Dismiss",
+                            tint = InkSecondary,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Text("Cancel", color = InkSecondary)
+                    }
+                }
+            },
         )
     }
 }
+
+@Composable
+private fun NumericKeypad(
+    onDigit: (String) -> Unit,
+    onDot: () -> Unit,
+    onBackspace: () -> Unit,
+    onClear: () -> Unit,
+    onNegate: () -> Unit,
+) {
+    val keys =
+        listOf(
+            listOf("7", "8", "9"),
+            listOf("4", "5", "6"),
+            listOf("1", "2", "3"),
+            listOf("0", ".", "-"),
+        )
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        keys.forEach { row ->
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                row.forEach { key ->
+                    KeypadButton(
+                        label = key,
+                        modifier = Modifier.weight(1f),
+                        onClick = {
+                            when (key) {
+                                "." -> onDot()
+                                "-" -> onNegate()
+                                else -> onDigit(key)
+                            }
+                        },
+                    )
+                }
+            }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+            KeypadButton(label = "CLR", modifier = Modifier.weight(1f), onClick = onClear)
+            // backspace
+            ObsidianIconButton(
+                icon = StudioIcons.Delete,
+                contentDescription = "Backspace",
+                onClick = onBackspace,
+                minTouchTarget = 48.dp,
+                modifier = Modifier.weight(1f),
+            )
+        }
+    }
+}
+
+@Composable
+private fun KeypadButton(
+    label: String,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    Box(
+        modifier =
+            modifier
+                .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                .background(ObsidianCard, RoundedCornerShape(8.dp))
+                .border(1.dp, ObsidianHairline, RoundedCornerShape(8.dp))
+                .clickable(role = Role.Button, onClick = onClick)
+                .padding(8.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(label, color = InkPrimary, style = KinetixTimecodeStyle, textAlign = TextAlign.Center)
+    }
+}
+
+private fun sanitizeNumeric(text: String): String {
+    val t = text.trim()
+    return if (t.isEmpty()) "" else filterNumeric(t)
+}
+
+private fun filterNumeric(text: String): String {
+    // keep digits, single dot, leading minus
+    val out = StringBuilder()
+    var seenDot = false
+    for ((i, c) in text.withIndex()) {
+        when {
+            c.isDigit() -> {
+                out.append(c)
+            }
+
+            c == '.' && !seenDot -> {
+                seenDot = true
+                out.append(c)
+            }
+
+            c == '-' && i == 0 -> {
+                out.append(c)
+            }
+        }
+    }
+    return out.toString()
+}
+
+private fun toggleSign(text: String): String =
+    when {
+        text.startsWith("-") -> text.removePrefix("-")
+        text.isEmpty() -> "-"
+        else -> "-$text"
+    }
