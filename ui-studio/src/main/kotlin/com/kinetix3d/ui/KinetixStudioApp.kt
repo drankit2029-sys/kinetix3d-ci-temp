@@ -12,6 +12,7 @@ package com.kinetix3d.ui
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.provider.OpenableColumns
@@ -20,17 +21,25 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.absoluteOffset
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -40,9 +49,8 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -53,6 +61,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -61,13 +70,17 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
@@ -78,6 +91,10 @@ import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
@@ -85,14 +102,17 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
-import androidx.compose.ui.window.Popup
 import com.kinetix3d.media.AllIntraProxyWorker
 import com.kinetix3d.media.AudioPlayback
 import com.kinetix3d.media.DecoderPoolManager
 import com.kinetix3d.media.KinetixAudioNative
+import com.kinetix3d.media.MediaImportProbe
 import com.kinetix3d.media.ProxyDecisionPolicy
 import com.kinetix3d.media.ScheduledClip
 import com.kinetix3d.media.WaveformGenerator
@@ -114,12 +134,31 @@ import com.kinetix3d.render.demoClipGraph
 import com.kinetix3d.render.demoCompositeGraph
 import com.kinetix3d.render.demoEffectsGraph
 import com.kinetix3d.render.demoKernelGraph
+import com.kinetix3d.ui.theme.InkPrimary
+import com.kinetix3d.ui.theme.InkSecondary
+import com.kinetix3d.ui.theme.KinetixAmber
+import com.kinetix3d.ui.theme.KinetixCyan
+import com.kinetix3d.ui.theme.KinetixOnCyan
+import com.kinetix3d.ui.theme.KinetixTheme
+import com.kinetix3d.ui.theme.ObsidianCanvas
+import com.kinetix3d.ui.theme.ObsidianCard
+import com.kinetix3d.ui.theme.ObsidianDialog
+import com.kinetix3d.ui.theme.ObsidianHairline
+import com.kinetix3d.ui.theme.ObsidianIconButton
+import com.kinetix3d.ui.theme.ObsidianPanel
+import com.kinetix3d.ui.theme.ObsidianPillBadge
+import com.kinetix3d.ui.theme.ObsidianSegmentedBar
+import com.kinetix3d.ui.theme.PreviewTelemetryPill
+import com.kinetix3d.ui.theme.StudioIcons
+import com.kinetix3d.ui.theme.sanitizeTelemetryDisplayName
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Locale
 import kotlin.math.roundToInt
+import androidx.compose.foundation.shape.RoundedCornerShape as RShape
 import com.kinetix3d.ai.ModuleInfo as EngineAi
 import com.kinetix3d.evaluator.ModuleInfo as CoreEvaluator
 import com.kinetix3d.media.ModuleInfo as EngineMedia
@@ -127,17 +166,37 @@ import com.kinetix3d.model.ModuleInfo as CoreModel
 import com.kinetix3d.platform.ModuleInfo as CorePlatformApi
 import com.kinetix3d.render.ModuleInfo as EngineRender
 
-private val StudioBackground = Color(0xFF10141B)
-private val StudioAccent = Color(0xFF38E1C6)
-private val StudioMuted = Color(0xFF8A94A3)
-private val StudioText = Color(0xFFE7ECF3)
-private val StudioWarning = Color(0xFFFFB454)
+internal val StudioBackground = ObsidianCanvas
+internal val StudioAccent = KinetixCyan
+internal val StudioMuted = InkSecondary
+internal val StudioText = InkPrimary
+private val StudioWarning = KinetixAmber
 
 private const val EXPORT_DEMO_US = 3_000_000L
 private const val KEY_SEEK_STEP_US = 500_000L
+
+private data class PlaybackPushState(
+    val playheadUs: Long,
+    val overlayPtsUs: Long,
+    val playing: Boolean,
+)
+
 private const val UNDO_LIMIT = 50
 private val MEDIA_BINS = listOf("default", "b-roll", "music", "titles")
-private val COMPOSITE_BLEND_MODES = listOf("Normal", "Screen", "Multiply", "Add")
+internal val COMPOSITE_BLEND_MODES = listOf("Normal", "Screen", "Multiply", "Add")
+
+internal val KERNEL_EFFECTS =
+    listOf("warp", "glitch", "vectorify", "keyer", "oscillate", "optics", "style", "corner")
+
+data class DebugAutomationConfig(
+    val importPath: String? = null,
+    val autoPlay: Boolean = false,
+    val fullscreen: Boolean = false,
+    val exportInUs: Long = -1L,
+    val exportOutUs: Long = -1L,
+    val cancelAfterMs: Long = -1L,
+    val nonce: Long = System.nanoTime(),
+)
 
 private fun formatSeconds(us: Long): String = String.format(Locale.US, "%.1fs", us / 1_000_000.0)
 
@@ -173,7 +232,7 @@ private fun probeRustAbi(): String =
         "unavailable (${t.javaClass.simpleName})"
     }
 
-private data class StudioModule(
+internal data class StudioModule(
     val name: String,
     val description: String,
 )
@@ -190,6 +249,80 @@ private val studioModules =
     )
 
 @Composable
+private fun SectionLabel(
+    text: String,
+    modifier: Modifier = Modifier,
+) {
+    Text(
+        text = text,
+        color = StudioMuted,
+        fontSize = 11.sp,
+        modifier = modifier,
+    )
+}
+
+@Composable
+private fun StatusLine(
+    text: String,
+    color: Color,
+) {
+    Text(
+        text = text,
+        color = color,
+        fontSize = 12.sp,
+        lineHeight = 16.sp,
+    )
+}
+
+private fun HardwareTier.displayName(): String =
+    when (this) {
+        HardwareTier.TIER_1 -> "TIER 1 · flagship"
+        HardwareTier.TIER_2 -> "TIER 2 · mainstream"
+        HardwareTier.TIER_3 -> "TIER 3 · low-RAM"
+    }
+
+private fun DeviceCapabilityProfile.capabilityLine(): String =
+    buildString {
+        append(maxHwDecoders)
+        append(" hw decoders · ")
+        append(if (supportsRgba16f) "RGBA16F" else "RGBA8 only")
+        append(if (supportsAhbZeroCopy) " · AHB zero-copy" else " · FBO-copy fallback")
+        append(" · max ")
+        append(maxTextureSize)
+        append("px")
+    }
+
+@Composable
+private fun ModuleRow(module: StudioModule) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Box(
+            modifier =
+                Modifier
+                    .size(10.dp)
+                    .clip(CircleShape)
+                    .background(StudioAccent),
+        )
+        Column {
+            Text(
+                text = module.name,
+                color = StudioText,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+            Text(
+                text = module.description,
+                color = StudioMuted,
+                fontSize = 11.sp,
+                lineHeight = 14.sp,
+            )
+        }
+    }
+}
+
+@Composable
 fun KinetixStudioApp(
     deviceProfile: DeviceCapabilityProfile? = null,
     renderGuard: DirtyRenderLock.Inspection? = null,
@@ -202,24 +335,38 @@ fun KinetixStudioApp(
     projects: List<ProjectSummary> = emptyList(),
     onOpenProject: (String) -> Unit = {},
     onNewProject: () -> Unit = {},
+    decoderPool: com.kinetix3d.media.DecoderPool? = null,
+    onRegisterRenderView: (KinetixRenderView) -> Unit = {},
+    onUnregisterRenderView: (KinetixRenderView) -> Unit = {},
+    onRegisterProxyWorker: (AllIntraProxyWorker) -> Unit = {},
+    onUnregisterProxyWorker: (AllIntraProxyWorker) -> Unit = {},
+    canStartProxy: () -> Boolean = { true },
+    debugAutomation: DebugAutomationConfig? = null,
 ) {
-    var playheadUs by remember { mutableLongStateOf(0L) }
+    val playheadUsState = remember { mutableLongStateOf(0L) }
     var demoState by remember { mutableStateOf(demoProjectState()) }
     var selectedClipId by remember { mutableStateOf<String?>(null) }
     var selectedEffects by remember { mutableStateOf<List<String>>(emptyList()) }
     var compositeBlendMode by remember { mutableIntStateOf(0) }
     var showFxRack by remember { mutableStateOf(true) }
     var previewFullscreen by remember { mutableStateOf(false) }
+    var focusMode by remember { mutableStateOf(StudioFocusMode.BALANCED) }
+    var sidePanelTab by remember { mutableIntStateOf(0) }
+    var showPortraitSheet by remember { mutableStateOf(false) }
+    val previewBoundsState = remember { mutableStateOf(IntRect.Zero) }
+    val rootCoordsHolder = remember { arrayOfNulls<androidx.compose.ui.layout.LayoutCoordinates>(1) }
     var proxyBySource by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
     var proxyBuilding by remember { mutableStateOf(false) }
     var proxyWorker by remember { mutableStateOf<AllIntraProxyWorker?>(null) }
     var importedSourceFps by remember { mutableIntStateOf(30) }
+    var importedSourceVfr by remember { mutableStateOf(false) }
+    var importedSourceVideoMime by remember { mutableStateOf<String?>(null) }
     BackHandler(enabled = previewFullscreen) { previewFullscreen = false }
     var isPlaying by remember { mutableStateOf(false) }
     var persistenceStatus by remember { mutableStateOf("in-memory demo") }
-    var renderStats by remember { mutableStateOf(RenderStats()) }
-    var thumbnails by remember { mutableStateOf<Map<String, ImageBitmap>>(emptyMap()) }
-    var waveforms by remember { mutableStateOf<Map<String, FloatArray>>(emptyMap()) }
+    val renderStatsState = remember { mutableStateOf(RenderStats()) }
+    var thumbnailsByPath by remember { mutableStateOf<Map<String, ImageBitmap>>(emptyMap()) }
+    var waveformsByPath by remember { mutableStateOf<Map<String, FloatArray>>(emptyMap()) }
     var importStatus by remember { mutableStateOf<String?>(null) }
     var inPointUs by remember { mutableLongStateOf(0L) }
     var outPointUs by remember { mutableLongStateOf(0L) }
@@ -230,6 +377,7 @@ fun KinetixStudioApp(
     var tagText by remember { mutableStateOf("") }
     var showMarkers by remember { mutableStateOf(false) }
     var showShortcuts by remember { mutableStateOf(false) }
+    var isTextInputFocused by remember { mutableStateOf(false) }
     var exportBitRate by remember { mutableIntStateOf(12_000_000) }
     var exportWidth by remember { mutableIntStateOf(1920) }
     var exportHeight by remember { mutableIntStateOf(1080) }
@@ -352,20 +500,27 @@ fun KinetixStudioApp(
                     }
                 }.flatten()
         }
-    val playheadUsProvider: () -> Long = { playheadUs }
+    val playheadUsProvider: () -> Long = { playheadUsState.longValue }
+    val decoderPoolManager = remember { DecoderPoolManager(maxDecoders = 4) }
     val activeClip by
         remember(scheduledClips) {
             derivedStateOf {
-                DecoderPoolManager(maxDecoders = 4).activeClip(playheadUs, scheduledClips)
+                decoderPoolManager.activeClip(playheadUsState.longValue, scheduledClips)
             }
         }
     val originalSourcePath =
         activeClip?.sourcePath?.takeIf { it.isNotBlank() } ?: activeMediaPath
+    var verifiedProxyBySource by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
+    LaunchedEffect(proxyBySource) {
+        verifiedProxyBySource =
+            withContext(Dispatchers.IO) {
+                proxyBySource.filterValues { path -> File(path).isFile }
+            }
+    }
     // Each clip resolves its own proxy; a proxy for one asset must never be
     // applied to a different clip on the timeline.
     val activeSourcePath =
-        originalSourcePath?.let { proxyBySource[it] }?.takeIf { File(it).isFile }
-            ?: originalSourcePath
+        originalSourcePath?.let { verifiedProxyBySource[it] } ?: originalSourcePath
     val activeClipLabel =
         activeClip?.let { scheduled ->
             timelineProject.tracks
@@ -379,18 +534,12 @@ fun KinetixStudioApp(
         remember(overlayTrack) {
             derivedStateOf {
                 overlayTrack?.clips?.firstOrNull {
-                    playheadUs >= it.startUs && playheadUs < it.startUs + it.durationUs
+                    playheadUsState.longValue >= it.startUs && playheadUsState.longValue < it.startUs + it.durationUs
                 }
             }
         }
     val overlaySourcePath =
         overlayClip?.assetId?.let { assetPaths[it] } ?: activeMediaPath
-    val overlayPtsUs by
-        remember(overlayClip) {
-            derivedStateOf {
-                overlayClip?.let { it.sourceInUs + (playheadUs - it.startUs) } ?: 0L
-            }
-        }
     val focusRequester = remember { FocusRequester() }
     val undoStack = remember { mutableStateListOf<ProjectState>() }
     val redoStack = remember { mutableStateListOf<ProjectState>() }
@@ -422,6 +571,209 @@ fun KinetixStudioApp(
             }
         }
     }
+
+    suspend fun importMediaFile(file: File): MediaAssetDescriptor? =
+        runCatching {
+            withContext(Dispatchers.IO) {
+                val mime =
+                    when (file.extension.lowercase()) {
+                        "png" -> "image/png"
+                        "jpg", "jpeg" -> "image/jpeg"
+                        "mov" -> "video/quicktime"
+                        else -> "video/mp4"
+                    }
+                val kind = if (mime.startsWith("image/")) AssetKind.IMAGE else AssetKind.VIDEO
+                if (kind == AssetKind.IMAGE) {
+                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    BitmapFactory.decodeFile(file.absolutePath, bounds)
+                    val fingerprint = MediaImportProbe.computeFastFingerprint(file)
+                    importedSourceFps = 30
+                    importedSourceVfr = false
+                    importedSourceVideoMime = null
+                    MediaAssetDescriptor(
+                        assetId = "asset-${System.currentTimeMillis()}",
+                        uri = file.absolutePath,
+                        mimeType = mime,
+                        sizeBytes = file.length(),
+                        kind = AssetKind.IMAGE,
+                        fastFingerprint = fingerprint,
+                        durationUs = 0L,
+                        width = bounds.outWidth.coerceAtLeast(0),
+                        height = bounds.outHeight.coerceAtLeast(0),
+                        rotationDegrees = 0,
+                        name = file.name,
+                    )
+                } else {
+                    val probe = runCatching { MediaImportProbe.probe(file.absolutePath) }.getOrNull()
+                    val retriever =
+                        runCatching {
+                            MediaMetadataRetriever().apply { setDataSource(file.absolutePath) }
+                        }.getOrNull()
+                    val durationMs =
+                        probe?.durationUs?.let { it / 1000L }
+                            ?: retriever
+                                ?.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                                ?.toLongOrNull()
+                            ?: 0L
+                    val width =
+                        probe?.width?.takeIf { it > 0 }
+                            ?: retriever
+                                ?.extractMetadata(
+                                    MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH,
+                                )?.toIntOrNull()
+                            ?: 0
+                    val height =
+                        probe?.height?.takeIf { it > 0 }
+                            ?: retriever
+                                ?.extractMetadata(
+                                    MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT,
+                                )?.toIntOrNull()
+                            ?: 0
+                    val rotationDegrees = probe?.rotationDegrees ?: 0
+                    val sourceFps =
+                        probe
+                            ?.fps
+                            ?.takeIf { it > 0.0 }
+                            ?.toInt()
+                            ?.coerceIn(1, 120)
+                            ?: runCatching { retriever?.extractMetadata(21)?.toIntOrNull() }.getOrNull()?.takeIf {
+                                it in
+                                    1..120
+                            }
+                            ?: 30
+                    retriever?.runCatching { release() }
+                    importedSourceFps = sourceFps
+                    importedSourceVfr = probe?.isVfr ?: false
+                    importedSourceVideoMime = probe?.videoMime
+                    MediaAssetDescriptor(
+                        assetId = "asset-${System.currentTimeMillis()}",
+                        uri = file.absolutePath,
+                        mimeType = mime,
+                        sizeBytes = file.length(),
+                        kind = AssetKind.VIDEO,
+                        fastFingerprint = probe?.fastFingerprint ?: MediaImportProbe.computeFastFingerprint(file),
+                        durationUs = if (probe != null) probe.durationUs else durationMs * 1000L,
+                        width = width,
+                        height = height,
+                        rotationDegrees = rotationDegrees,
+                        colorStandard = probe?.colorStandard ?: com.kinetix3d.model.ColorStandard.UNKNOWN,
+                        colorTransfer = probe?.colorTransfer ?: com.kinetix3d.model.ColorTransfer.UNKNOWN,
+                        colorRange = probe?.colorRange ?: com.kinetix3d.model.ColorRange.UNKNOWN,
+                        name = file.name,
+                    )
+                }
+            }
+        }.onSuccess { asset ->
+            activeMediaPath = asset.uri
+            prefs.edit().putString("source_path", asset.uri).apply()
+            val updated = demoState.copy(mediaPool = demoState.mediaPool.putting(asset.assetId, asset))
+            applyEdit(updated)
+            val store = projectStore
+            if (store != null) {
+                scope.launch {
+                    runCatching { store.recordSnapshot(updated) }
+                        .onSuccess { persistenceStatus = "asset added" }
+                        .onFailure { persistenceStatus = "save failed" }
+                }
+            }
+            importStatus = "imported"
+            android.util.Log.d(
+                "KinetixProxy",
+                "imported asset=${asset.assetId} path=${asset.uri} mime=${asset.mimeType}",
+            )
+            val proxyFps = importedSourceFps.coerceIn(1, 120)
+            if (asset.kind == AssetKind.VIDEO && !proxyBySource.containsKey(asset.uri)) {
+                val profile = deviceProfile ?: DeviceCapabilityProfile.tier2Default()
+                val mimeForDecision = importedSourceVideoMime ?: asset.mimeType
+                val vMime =
+                    when {
+                        mimeForDecision.contains("hevc", ignoreCase = true) ||
+                            mimeForDecision.contains("h265", ignoreCase = true) -> {
+                            com.kinetix3d.model.VideoMime.HEVC
+                        }
+
+                        mimeForDecision.contains("av01", ignoreCase = true) ||
+                            mimeForDecision.contains("av1", ignoreCase = true) -> {
+                            com.kinetix3d.model.VideoMime.AV1
+                        }
+
+                        else -> {
+                            com.kinetix3d.model.VideoMime.H264
+                        }
+                    }
+                if (ProxyDecisionPolicy.shouldProxy(
+                        vfr = importedSourceVfr,
+                        width = asset.width,
+                        height = asset.height,
+                        fps = proxyFps.toDouble(),
+                        mime = vMime,
+                        profile = profile,
+                    )
+                ) {
+                    val (w, h) =
+                        ProxyDecisionPolicy.targetSize(
+                            asset.width,
+                            asset.height,
+                            profile.tier,
+                            profile.largeMemoryClassMb,
+                        )
+                    val key = ProxyDecisionPolicy.cacheKey(asset.fastFingerprint ?: asset.assetId, h, proxyFps)
+                    val cacheDir = File(context.getExternalFilesDir(null), "proxies")
+                    cacheDir.mkdirs()
+                    val out = File(cacheDir, "$key.mp4")
+                    if (out.isFile) {
+                        proxyBySource = proxyBySource + (asset.uri to out.absolutePath)
+                        android.util.Log.d("KinetixProxy", "reuse cached proxy path=${out.absolutePath}")
+                        importStatus = "proxy ready"
+                    } else {
+                        android.util.Log.d("KinetixProxy", "proxy start source=${asset.uri} out=${out.absolutePath}")
+                        proxyBuilding = true
+                        val worker =
+                            AllIntraProxyWorker(
+                                sourcePath = asset.uri,
+                                targetWidth = w,
+                                targetHeight = h,
+                                cfrFps = proxyFps,
+                                bitRate = ProxyDecisionPolicy.targetBitRate(proxyFps.toDouble()),
+                                outputPath = out.absolutePath,
+                                decoderPool = decoderPool,
+                                canRun = canStartProxy,
+                                onComplete = { path ->
+                                    proxyBySource = proxyBySource + (asset.uri to path)
+                                    val updatedState =
+                                        demoState.copy(
+                                            mediaPool =
+                                                demoState.mediaPool.putting(
+                                                    asset.assetId,
+                                                    (demoState.mediaPool[asset.assetId] ?: asset).copy(proxyUri = path),
+                                                ),
+                                        )
+                                    demoState = updatedState
+                                    proxyBuilding = false
+                                    proxyWorker?.let { onUnregisterProxyWorker(it) }
+                                    proxyWorker = null
+                                    importStatus = "proxy ready"
+                                    android.util.Log.d("KinetixProxy", "proxy ready path=$path")
+                                },
+                                onFailure = { err ->
+                                    proxyBuilding = false
+                                    proxyWorker?.let { onUnregisterProxyWorker(it) }
+                                    proxyWorker = null
+                                    importStatus = "proxy failed: ${err.message}"
+                                    android.util.Log.w("KinetixProxy", "proxy failed", err)
+                                },
+                            )
+                        proxyWorker?.let { onUnregisterProxyWorker(it) }
+                        onRegisterProxyWorker(worker)
+                        proxyWorker = worker
+                        worker.start()
+                    }
+                }
+            }
+        }.onFailure {
+            importStatus = "import failed: ${it.message}"
+        }.getOrNull()
+
     val importLauncher =
         rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
             if (uri != null) {
@@ -460,47 +812,105 @@ fun KinetixStudioApp(
                                             if (cursor.moveToFirst()) cursor.getString(0) else null
                                         }?.takeIf { it.isNotBlank() }
                                         ?: target.name
-                                val retriever = MediaMetadataRetriever()
-                                retriever.setDataSource(target.absolutePath)
-                                val durationMs =
-                                    retriever
-                                        .extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
-                                        ?.toLongOrNull() ?: 0L
-                                val width =
-                                    retriever
-                                        .extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)
-                                        ?.toIntOrNull() ?: 0
-                                val height =
-                                    retriever
-                                        .extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
-                                        ?.toIntOrNull() ?: 0
-                                val sourceFps =
-                                    runCatching {
-                                        retriever
-                                            // METADATA_KEY_VIDEO_FRAME_RATE (key 21, API 30+).
-                                            .extractMetadata(21)
-                                            ?.toIntOrNull()
-                                    }.getOrNull()?.takeIf { it in 1..120 } ?: 30
-                                retriever.release()
-                                importedSourceFps = sourceFps
-                                MediaAssetDescriptor(
-                                    assetId = "asset-${System.currentTimeMillis()}",
-                                    uri = target.absolutePath,
-                                    mimeType = mime.ifBlank { "video/mp4" },
-                                    sizeBytes = target.length(),
-                                    kind = if (mime.startsWith("image/")) AssetKind.IMAGE else AssetKind.VIDEO,
-                                    durationUs = durationMs * 1000L,
-                                    width = width,
-                                    height = height,
-                                    name = displayName,
-                                )
+                                val kind = if (mime.startsWith("image/")) AssetKind.IMAGE else AssetKind.VIDEO
+                                if (kind == AssetKind.IMAGE) {
+                                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                                    BitmapFactory.decodeFile(target.absolutePath, bounds)
+                                    val fingerprint = MediaImportProbe.computeFastFingerprint(target)
+                                    importedSourceFps = 30
+                                    importedSourceVfr = false
+                                    importedSourceVideoMime = null
+                                    MediaAssetDescriptor(
+                                        assetId = "asset-${System.currentTimeMillis()}",
+                                        uri = target.absolutePath,
+                                        mimeType = mime.ifBlank { "image/*" },
+                                        sizeBytes = target.length(),
+                                        kind = AssetKind.IMAGE,
+                                        fastFingerprint = fingerprint,
+                                        durationUs = 0L,
+                                        width = bounds.outWidth.coerceAtLeast(0),
+                                        height = bounds.outHeight.coerceAtLeast(0),
+                                        rotationDegrees = 0,
+                                        name = displayName,
+                                    )
+                                } else {
+                                    val probe = runCatching { MediaImportProbe.probe(target.absolutePath) }.getOrNull()
+                                    val retriever =
+                                        runCatching {
+                                            MediaMetadataRetriever().apply {
+                                                setDataSource(
+                                                    target.absolutePath,
+                                                )
+                                            }
+                                        }.getOrNull()
+                                    val durationMs =
+                                        probe?.durationUs?.let { it / 1000L }
+                                            ?: retriever
+                                                ?.extractMetadata(
+                                                    MediaMetadataRetriever.METADATA_KEY_DURATION,
+                                                )?.toLongOrNull()
+                                            ?: 0L
+                                    val width =
+                                        probe?.width?.takeIf { it > 0 }
+                                            ?: retriever
+                                                ?.extractMetadata(
+                                                    MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH,
+                                                )?.toIntOrNull()
+                                            ?: 0
+                                    val height =
+                                        probe?.height?.takeIf { it > 0 }
+                                            ?: retriever
+                                                ?.extractMetadata(
+                                                    MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT,
+                                                )?.toIntOrNull()
+                                            ?: 0
+                                    val rotationDegrees = probe?.rotationDegrees ?: 0
+                                    val sourceFps =
+                                        probe
+                                            ?.fps
+                                            ?.takeIf { it > 0.0 }
+                                            ?.toInt()
+                                            ?.coerceIn(1, 120)
+                                            ?: runCatching {
+                                                retriever
+                                                    ?.extractMetadata(
+                                                        21,
+                                                    )?.toIntOrNull()
+                                            }.getOrNull()?.takeIf {
+                                                it in
+                                                    1..120
+                                            }
+                                            ?: 30
+                                    retriever?.runCatching { release() }
+                                    importedSourceFps = sourceFps
+                                    importedSourceVfr = probe?.isVfr ?: false
+                                    importedSourceVideoMime = probe?.videoMime
+                                    MediaAssetDescriptor(
+                                        assetId = "asset-${System.currentTimeMillis()}",
+                                        uri = target.absolutePath,
+                                        mimeType = mime.ifBlank { "video/mp4" },
+                                        sizeBytes = target.length(),
+                                        kind = AssetKind.VIDEO,
+                                        fastFingerprint =
+                                            probe?.fastFingerprint ?: MediaImportProbe.computeFastFingerprint(target),
+                                        durationUs = if (probe != null) probe.durationUs else durationMs * 1000L,
+                                        width = width,
+                                        height = height,
+                                        rotationDegrees = rotationDegrees,
+                                        colorStandard =
+                                            probe?.colorStandard ?: com.kinetix3d.model.ColorStandard.UNKNOWN,
+                                        colorTransfer =
+                                            probe?.colorTransfer ?: com.kinetix3d.model.ColorTransfer.UNKNOWN,
+                                        colorRange = probe?.colorRange ?: com.kinetix3d.model.ColorRange.UNKNOWN,
+                                        name = displayName,
+                                    )
+                                }
                             }
                         }
                     imported
                         .onSuccess { asset ->
                             activeMediaPath = asset.uri
                             prefs.edit().putString("source_path", asset.uri).apply()
-                            renderView?.setSourcePath(asset.uri)
                             val updated =
                                 demoState.copy(
                                     mediaPool = demoState.mediaPool.putting(asset.assetId, asset),
@@ -524,14 +934,25 @@ fun KinetixStudioApp(
                             )
                             if (asset.kind == AssetKind.VIDEO && !proxyBySource.containsKey(asset.uri)) {
                                 val profile = deviceProfile ?: DeviceCapabilityProfile.tier2Default()
+                                val mimeForDecision = importedSourceVideoMime ?: asset.mimeType
                                 val mime =
                                     when {
-                                        asset.mimeType.contains("hevc") -> com.kinetix3d.model.VideoMime.HEVC
-                                        asset.mimeType.contains("av01") -> com.kinetix3d.model.VideoMime.AV1
-                                        else -> com.kinetix3d.model.VideoMime.H264
+                                        mimeForDecision.contains("hevc", ignoreCase = true) ||
+                                            mimeForDecision.contains("h265", ignoreCase = true) -> {
+                                            com.kinetix3d.model.VideoMime.HEVC
+                                        }
+
+                                        mimeForDecision.contains("av01", ignoreCase = true) ||
+                                            mimeForDecision.contains("av1", ignoreCase = true) -> {
+                                            com.kinetix3d.model.VideoMime.AV1
+                                        }
+
+                                        else -> {
+                                            com.kinetix3d.model.VideoMime.H264
+                                        }
                                     }
                                 if (ProxyDecisionPolicy.shouldProxy(
-                                        vfr = false,
+                                        vfr = importedSourceVfr,
                                         width = asset.width,
                                         height = asset.height,
                                         fps = proxyFps.toDouble(),
@@ -569,19 +990,42 @@ fun KinetixStudioApp(
                                                 cfrFps = proxyFps,
                                                 bitRate = ProxyDecisionPolicy.targetBitRate(proxyFps.toDouble()),
                                                 outputPath = out.absolutePath,
+                                                decoderPool = decoderPool,
+                                                canRun = canStartProxy,
                                                 onComplete = { path ->
                                                     proxyBySource = proxyBySource + (asset.uri to path)
+                                                    val updatedState =
+                                                        demoState.copy(
+                                                            mediaPool =
+                                                                demoState.mediaPool.putting(
+                                                                    asset.assetId,
+                                                                    (demoState.mediaPool[asset.assetId] ?: asset).copy(
+                                                                        proxyUri = path,
+                                                                    ),
+                                                                ),
+                                                        )
+                                                    demoState = updatedState
                                                     proxyBuilding = false
+                                                    proxyWorker?.let { onUnregisterProxyWorker(it) }
+                                                    proxyWorker = null
                                                     importStatus = "proxy ready"
+                                                    projectStore?.let { store ->
+                                                        scope.launch {
+                                                            runCatching { store.recordSnapshot(updatedState) }
+                                                        }
+                                                    }
                                                     Log.d("KinetixProxy", "proxy ready $path")
                                                 },
                                                 onFailure = { err ->
                                                     proxyBuilding = false
+                                                    proxyWorker?.let { onUnregisterProxyWorker(it) }
+                                                    proxyWorker = null
                                                     importStatus = "proxy failed: ${err.message}"
                                                     Log.w("KinetixProxy", "proxy failed", err)
                                                 },
                                             )
                                         proxyWorker = worker
+                                        onRegisterProxyWorker(worker)
                                         worker.start()
                                     }
                                 }
@@ -593,7 +1037,7 @@ fun KinetixStudioApp(
             }
         }
     val addMarker: () -> Unit = {
-        val updated = ProjectEditor.addMarker(demoState, playheadUs)
+        val updated = ProjectEditor.addMarker(demoState, playheadUsState.longValue)
         if (updated != demoState) {
             applyEdit(updated)
             val store = projectStore
@@ -648,7 +1092,7 @@ fun KinetixStudioApp(
                 ProjectEditor.addClip(
                     state = demoState,
                     trackId = track.name,
-                    startUs = playheadUs,
+                    startUs = playheadUsState.longValue,
                     durationUs = 3_000_000L,
                     sourceInUs = 500_000L,
                     assetId = assetId,
@@ -677,7 +1121,7 @@ fun KinetixStudioApp(
                 ProjectEditor.addClip(
                     state = demoState,
                     trackId = track.name,
-                    startUs = playheadUs,
+                    startUs = playheadUsState.longValue,
                     durationUs = duration,
                     sourceInUs = 0L,
                     assetId = asset.assetId,
@@ -697,7 +1141,7 @@ fun KinetixStudioApp(
     }
     val splitClip: (String) -> Unit = { id ->
         val before = demoState
-        val updated = ProjectEditor.splitClip(before, id, playheadUs)
+        val updated = ProjectEditor.splitClip(before, id, playheadUsState.longValue)
         if (updated != before) {
             val newId =
                 updated
@@ -719,7 +1163,7 @@ fun KinetixStudioApp(
         }
     }
     val splitAll: () -> Unit = {
-        val updated = ProjectEditor.splitAll(demoState, playheadUs)
+        val updated = ProjectEditor.splitAll(demoState, playheadUsState.longValue)
         if (updated != demoState) {
             applyEdit(updated)
             selectedClipId = null
@@ -877,9 +1321,26 @@ fun KinetixStudioApp(
         }
     }
 
-    LaunchedEffect(activeClip?.clipId) {
-        val path = activeClip?.sourcePath
-        if (!path.isNullOrBlank()) renderView?.setSourcePath(path)
+    LaunchedEffect(renderView, activeSourcePath) {
+        renderView?.setSourcePath(activeSourcePath)
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            renderView?.let { view ->
+                onUnregisterRenderView(view)
+                view.release()
+            }
+            renderView = null
+        }
+    }
+
+    DisposableEffect(proxyWorker) {
+        val worker = proxyWorker
+        if (worker != null) onRegisterProxyWorker(worker)
+        onDispose {
+            if (worker != null) onUnregisterProxyWorker(worker)
+        }
     }
 
     // Audio always comes from the original clip; the proxy is video-only.
@@ -908,7 +1369,7 @@ fun KinetixStudioApp(
     LaunchedEffect(isPlaying, audioPlayback) {
         val playback = audioPlayback
         if (isPlaying) {
-            playback?.start(playheadUs)
+            playback?.start(playheadUsState.longValue)
             playback?.setVolume(if (muted) 0f else 1f)
         } else {
             playback?.stop()
@@ -919,35 +1380,63 @@ fun KinetixStudioApp(
         audioPlayback?.setVolume(if (muted) 0f else 1f)
     }
 
-    LaunchedEffect(timelineProject, activeMediaPath, assetPaths) {
-        val videoClips = timelineProject.tracks.flatMap { it.clips }.filter { it.isVideo }
-        val audioClips = timelineProject.tracks.flatMap { it.clips }.filter { !it.isVideo }
-        thumbnails =
-            withContext(Dispatchers.IO) {
-                videoClips
-                    .mapNotNull { clip ->
-                        val path =
-                            clip.assetId?.let { assetPaths[it] }
-                                ?: activeMediaPath
-                                ?: return@mapNotNull null
-                        extractThumbnail(path, clip.startUs + clip.durationUs / 2)
-                            ?.let { clip.id to it.asImageBitmap() }
-                    }.toMap()
+    val distinctAssets =
+        remember(demoState.mediaPool, activeMediaPath) {
+            val fromPool =
+                demoState.mediaPool.values.map { asset ->
+                    Triple(asset.assetId, asset.uri, asset.fastFingerprint)
+                }
+            val active = activeMediaPath
+            val extras =
+                if (active != null && fromPool.none { it.second == active }) {
+                    listOf(Triple("active:$active", active, null as String?))
+                } else {
+                    emptyList()
+                }
+            (fromPool + extras).distinctBy { it.second }
+        }
+
+    LaunchedEffect(distinctAssets) {
+        val peaksDir = File(context.cacheDir, "peaks")
+        val thumbUpdates = mutableMapOf<String, ImageBitmap>()
+        val waveUpdates = mutableMapOf<String, FloatArray>()
+        withContext(Dispatchers.IO) {
+            peaksDir.mkdirs()
+            for ((assetKey, uri, fastFingerprint) in distinctAssets) {
+                if (!thumbnailsByPath.containsKey(uri)) {
+                    extractThumbnail(uri, 0L)?.let { thumbUpdates[uri] = it.asImageBitmap() }
+                }
+                if (!waveformsByPath.containsKey(uri)) {
+                    val fp = fastFingerprint ?: assetKey
+                    waveUpdates[uri] =
+                        WaveformGenerator.generateOrLoadCached(uri, fp, peaksDir, 256)
+                }
             }
-        waveforms =
-            withContext(Dispatchers.IO) {
-                val peaksByPath = mutableMapOf<String, FloatArray>()
-                audioClips
-                    .mapNotNull { clip ->
-                        val path =
-                            clip.assetId?.let { assetPaths[it] }
-                                ?: activeMediaPath
-                                ?: return@mapNotNull null
-                        val peaks = peaksByPath.getOrPut(path) { WaveformGenerator.generate(path, 256) }
-                        clip.id to peaks
-                    }.toMap()
-            }
+        }
+        if (thumbUpdates.isNotEmpty()) thumbnailsByPath = thumbnailsByPath + thumbUpdates
+        if (waveUpdates.isNotEmpty()) waveformsByPath = waveformsByPath + waveUpdates
     }
+
+    val thumbnails =
+        remember(timelineProject, thumbnailsByPath, assetPaths, activeMediaPath) {
+            timelineProject.tracks
+                .flatMap { it.clips }
+                .filter { it.isVideo }
+                .mapNotNull { clip ->
+                    val path = clip.assetId?.let { assetPaths[it] } ?: activeMediaPath ?: return@mapNotNull null
+                    thumbnailsByPath[path]?.let { clip.id to it }
+                }.toMap()
+        }
+    val waveforms =
+        remember(timelineProject, waveformsByPath, assetPaths, activeMediaPath) {
+            timelineProject.tracks
+                .flatMap { it.clips }
+                .filter { !it.isVideo }
+                .mapNotNull { clip ->
+                    val path = clip.assetId?.let { assetPaths[it] } ?: activeMediaPath ?: return@mapNotNull null
+                    waveformsByPath[path]?.let { clip.id to it }
+                }.toMap()
+        }
 
     LaunchedEffect(projectStore) {
         val store = projectStore ?: return@LaunchedEffect
@@ -958,1042 +1447,1343 @@ fun KinetixStudioApp(
         } else {
             val recovered = runCatching { store.recover(loaded) }.getOrDefault(loaded)
             demoState = recovered
+            val hydrated =
+                withContext(Dispatchers.IO) {
+                    recovered.mediaPool.values
+                        .mapNotNull { asset ->
+                            val p = asset.proxyUri
+                            if (p != null && File(p).isFile) asset.uri to p else null
+                        }.toMap()
+                }
+            if (hydrated.isNotEmpty()) proxyBySource = proxyBySource + hydrated
             persistenceStatus = "restored ${recovered.projectId}"
         }
     }
 
-    MaterialTheme {
+    val recompCount = remember { intArrayOf(0) }
+    SideEffect {
+        recompCount[0]++
+        Log.d("KinetixRecomp", "scope=KinetixStudioApp count=${recompCount[0]}")
+    }
+
+    val currentOverlayClip by rememberUpdatedState(overlayClip)
+    val currentIsPlaying by rememberUpdatedState(isPlaying)
+
+    LaunchedEffect(renderView, deviceProfile) {
+        val view = renderView ?: return@LaunchedEffect
+        view.setDeviceProfile(deviceProfile ?: DeviceCapabilityProfile.tier2Default())
+    }
+    LaunchedEffect(renderView, demoState, demoGraph, previewScale) {
+        val view = renderView ?: return@LaunchedEffect
+        view.setProjectState(demoState, demoGraph)
+        view.setPreviewScale(previewScale)
+    }
+    LaunchedEffect(renderView, activeSourcePath) {
+        val view = renderView ?: return@LaunchedEffect
+        view.setSourcePath(activeSourcePath)
+    }
+    LaunchedEffect(renderView, selectedEffects, overlayClip, overlaySourcePath) {
+        val view = renderView ?: return@LaunchedEffect
+        view.setOverlaySourcePath(
+            if (selectedEffects == listOf("composite") && overlayClip != null) {
+                overlaySourcePath
+            } else {
+                null
+            },
+        )
+    }
+    LaunchedEffect(renderView) {
+        val view = renderView ?: return@LaunchedEffect
+        snapshotFlow {
+            val pts = playheadUsState.longValue
+            val overlayPts =
+                currentOverlayClip?.let { clip ->
+                    clip.sourceInUs + (pts - clip.startUs)
+                } ?: 0L
+            PlaybackPushState(pts, overlayPts, currentIsPlaying)
+        }.collect { state ->
+            view.setPlaybackState(state.playheadUs, state.overlayPtsUs, state.playing)
+        }
+    }
+
+    LaunchedEffect(debugAutomation) {
+        val cfg = debugAutomation ?: return@LaunchedEffect
+        val importedAsset = cfg.importPath?.let { path -> importMediaFile(File(path)) }
+        if (cfg.fullscreen) {
+            previewFullscreen = true
+        }
+        if (cfg.autoPlay) {
+            isPlaying = true
+        }
+        if (cfg.exportInUs >= 0L && cfg.exportOutUs > cfg.exportInUs) {
+            inPointUs = cfg.exportInUs
+            outPointUs = cfg.exportOutUs
+            val sourceUri = importedAsset?.uri ?: activeMediaPath
+            if (sourceUri != null) {
+                onExport(
+                    ExportRequest(
+                        sourcePath = sourceUri,
+                        startUs = cfg.exportInUs,
+                        durationUs = cfg.exportOutUs - cfg.exportInUs,
+                        width = exportWidth,
+                        height = exportHeight,
+                        fps = settings.fps,
+                        effects = selectedEffects,
+                        overlayPath = if (selectedEffects == listOf("composite")) overlaySourcePath else null,
+                        overlayPtsOffsetUs =
+                            if (selectedEffects == listOf("composite")) {
+                                overlayClip?.let { it.sourceInUs - it.startUs } ?: 0L
+                            } else {
+                                0L
+                            },
+                        bitRate = exportBitRate,
+                    ),
+                )
+                if (cfg.cancelAfterMs > 0L) {
+                    delay(cfg.cancelAfterMs)
+                    onCancelExport()
+                }
+            }
+        }
+    }
+
+    KinetixTheme {
         Scaffold(
             modifier = Modifier.fillMaxSize(),
             containerColor = StudioBackground,
         ) { innerPadding ->
-            Column(
+            Box(
                 modifier =
                     Modifier
                         .fillMaxSize()
-                        .padding(innerPadding)
-                        .navigationBarsPadding()
-                        .focusRequester(focusRequester)
-                        .focusable()
-                        .onPreviewKeyEvent { event ->
-                            if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
-                            if (event.isCtrlPressed && event.key == Key.Z) {
-                                if (event.isShiftPressed) redo() else undo()
-                                return@onPreviewKeyEvent true
-                            }
-                            when (event.key) {
-                                Key.C -> {
-                                    cycleClip()
-                                    true
-                                }
-
-                                Key.S -> {
-                                    if (event.isShiftPressed) splitAll() else selectedClipId?.let(splitClip)
-                                    true
-                                }
-
-                                Key.R -> {
-                                    selectedClipId?.let(rippleTrim)
-                                    true
-                                }
-
-                                Key.D -> {
-                                    selectedClipId?.let(detachAudio)
-                                    true
-                                }
-
-                                Key.Comma -> {
-                                    selectedClipId?.let { slipClip(it, -KEY_SEEK_STEP_US) }
-                                    true
-                                }
-
-                                Key.Period -> {
-                                    selectedClipId?.let { slipClip(it, KEY_SEEK_STEP_US) }
-                                    true
-                                }
-
-                                Key.Semicolon -> {
-                                    selectedClipId?.let { slideClip(it, -KEY_SEEK_STEP_US) }
-                                    true
-                                }
-
-                                Key.Apostrophe -> {
-                                    selectedClipId?.let { slideClip(it, KEY_SEEK_STEP_US) }
-                                    true
-                                }
-
-                                Key.I -> {
-                                    inPointUs = playheadUs
-                                    true
-                                }
-
-                                Key.O -> {
-                                    outPointUs = playheadUs
-                                    true
-                                }
-
-                                Key.Delete, Key.Backspace -> {
-                                    selectedClipId?.let(deleteClip)
-                                    true
-                                }
-
-                                Key.Spacebar -> {
-                                    isPlaying = !isPlaying
-                                    true
-                                }
-
-                                Key.MoveHome -> {
-                                    playheadUs = 0L
-                                    true
-                                }
-
-                                Key.DirectionLeft -> {
-                                    if (event.isShiftPressed) {
-                                        moveSelected(-KEY_SEEK_STEP_US)
-                                    } else {
-                                        playheadUs = (playheadUs - KEY_SEEK_STEP_US).coerceAtLeast(0L)
-                                    }
-                                    true
-                                }
-
-                                Key.DirectionRight -> {
-                                    if (event.isShiftPressed) {
-                                        moveSelected(KEY_SEEK_STEP_US)
-                                    } else {
-                                        playheadUs =
-                                            (playheadUs + KEY_SEEK_STEP_US)
-                                                .coerceAtMost(timelineProject.durationUs)
-                                    }
-                                    true
-                                }
-
-                                else -> {
-                                    false
-                                }
-                            }
-                        }.verticalScroll(rememberScrollState())
-                        .padding(innerPadding)
-                        .padding(horizontal = 16.dp, vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+                        .onGloballyPositioned { rootCoordsHolder[0] = it },
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
+                BoxWithConstraints(
+                    modifier =
+                        Modifier
+                            .fillMaxSize()
+                            .padding(innerPadding)
+                            .displayCutoutPadding()
+                            .imePadding()
+                            .focusRequester(focusRequester)
+                            .focusable()
+                            .onPreviewKeyEvent { event ->
+                                if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                                val hasModalDialog =
+                                    tagAssetId != null ||
+                                        showSettings ||
+                                        showProjects ||
+                                        showMedia ||
+                                        showMarkers ||
+                                        showShortcuts ||
+                                        showEq ||
+                                        showPortraitSheet
+                                if (isTextInputFocused || hasModalDialog) return@onPreviewKeyEvent false
+                                if (event.isCtrlPressed && event.key == Key.Z) {
+                                    if (event.isShiftPressed) redo() else undo()
+                                    return@onPreviewKeyEvent true
+                                }
+                                when (event.key) {
+                                    Key.C -> {
+                                        cycleClip()
+                                        true
+                                    }
+
+                                    Key.S -> {
+                                        if (event.isShiftPressed) splitAll() else selectedClipId?.let(splitClip)
+                                        true
+                                    }
+
+                                    Key.R -> {
+                                        selectedClipId?.let(rippleTrim)
+                                        true
+                                    }
+
+                                    Key.D -> {
+                                        selectedClipId?.let(detachAudio)
+                                        true
+                                    }
+
+                                    Key.Comma -> {
+                                        selectedClipId?.let { slipClip(it, -KEY_SEEK_STEP_US) }
+                                        true
+                                    }
+
+                                    Key.Period -> {
+                                        selectedClipId?.let { slipClip(it, KEY_SEEK_STEP_US) }
+                                        true
+                                    }
+
+                                    Key.Semicolon -> {
+                                        selectedClipId?.let { slideClip(it, -KEY_SEEK_STEP_US) }
+                                        true
+                                    }
+
+                                    Key.Apostrophe -> {
+                                        selectedClipId?.let { slideClip(it, KEY_SEEK_STEP_US) }
+                                        true
+                                    }
+
+                                    Key.I -> {
+                                        inPointUs = playheadUsState.longValue
+                                        true
+                                    }
+
+                                    Key.O -> {
+                                        outPointUs = playheadUsState.longValue
+                                        true
+                                    }
+
+                                    Key.Delete, Key.Backspace -> {
+                                        selectedClipId?.let(deleteClip)
+                                        true
+                                    }
+
+                                    Key.Spacebar -> {
+                                        isPlaying = !isPlaying
+                                        true
+                                    }
+
+                                    Key.MoveHome -> {
+                                        playheadUsState.longValue = 0L
+                                        true
+                                    }
+
+                                    Key.DirectionLeft -> {
+                                        if (event.isShiftPressed) {
+                                            moveSelected(-KEY_SEEK_STEP_US)
+                                        } else {
+                                            playheadUsState.longValue =
+                                                (playheadUsState.longValue - KEY_SEEK_STEP_US).coerceAtLeast(0L)
+                                        }
+                                        true
+                                    }
+
+                                    Key.DirectionRight -> {
+                                        if (event.isShiftPressed) {
+                                            moveSelected(KEY_SEEK_STEP_US)
+                                        } else {
+                                            playheadUsState.longValue =
+                                                (playheadUsState.longValue + KEY_SEEK_STEP_US)
+                                                    .coerceAtMost(timelineProject.durationUs)
+                                        }
+                                        true
+                                    }
+
+                                    else -> {
+                                        false
+                                    }
+                                }
+                            },
                 ) {
-                    Text(
-                        text = "Kinetix3D",
-                        color = StudioText,
-                        fontSize = 20.sp,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Text(
-                        text = demoState.activeComposition().name,
-                        color = StudioAccent,
-                        fontSize = 12.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
+                    val studioLayoutMode = classifyStudioLayout(maxWidth.value.toInt(), maxHeight.value.toInt())
+                    val studioMetrics = studioLayoutMetrics(studioLayoutMode, maxHeight.value.toInt())
+                    val compactChrome = studioMetrics.compactChrome
+                    val minTouchTarget = studioMetrics.minTouchTarget
+                    val onToggleFocusMode = {
+                        focusMode =
+                            when (focusMode) {
+                                StudioFocusMode.BALANCED -> StudioFocusMode.FOCUS_TIMELINE
+                                StudioFocusMode.FOCUS_TIMELINE -> StudioFocusMode.FOCUS_PREVIEW
+                                StudioFocusMode.FOCUS_PREVIEW -> StudioFocusMode.BALANCED
+                            }
+                    }
+                    val topBar: @Composable (Modifier) -> Unit = { mod ->
+                        Row(
+                            modifier = mod.fillMaxWidth().padding(horizontal = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.weight(1f),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Text(
+                                    text = "Kinetix3D",
+                                    color = KinetixCyan,
+                                    fontSize = 18.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                )
+                                Box(
+                                    modifier =
+                                        Modifier
+                                            .background(ObsidianCard, RoundedCornerShape(999.dp))
+                                            .border(1.dp, ObsidianHairline, RoundedCornerShape(999.dp))
+                                            .clickable { showProjects = true }
+                                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                                ) {
+                                    Text(
+                                        text = "${demoState.activeComposition().name} ▾",
+                                        color = InkPrimary,
+                                        fontSize = 11.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                            ObsidianIconButton(
+                                icon = StudioIcons.Undo,
+                                contentDescription = "Undo",
+                                onClick = { undo() },
+                                minTouchTarget = minTouchTarget,
+                                enabled = undoStack.isNotEmpty(),
+                                tint = InkSecondary,
+                            )
+                            ObsidianIconButton(
+                                icon = StudioIcons.Redo,
+                                contentDescription = "Redo",
+                                onClick = { redo() },
+                                minTouchTarget = minTouchTarget,
+                                enabled = redoStack.isNotEmpty(),
+                                tint = InkSecondary,
+                            )
+                            ObsidianIconButton(
+                                icon = StudioIcons.Settings,
+                                contentDescription = "Settings",
+                                onClick = { showSettings = true },
+                                minTouchTarget = minTouchTarget,
+                                tint = InkSecondary,
+                            )
+                            if (studioLayoutMode == StudioLayoutMode.COMPACT_PORTRAIT) {
+                                ObsidianIconButton(
+                                    icon = StudioIcons.Sliders,
+                                    contentDescription = "Inspector",
+                                    onClick = { showPortraitSheet = true },
+                                    minTouchTarget = minTouchTarget,
+                                    tint = InkSecondary,
+                                )
+                            }
+                            Box(
+                                modifier =
+                                    Modifier
+                                        .defaultMinSize(minHeight = minTouchTarget)
+                                        .background(KinetixCyan, RoundedCornerShape(999.dp))
+                                        .clickable {
+                                            sidePanelTab = 2
+                                            if (studioLayoutMode ==
+                                                StudioLayoutMode.COMPACT_PORTRAIT
+                                            ) {
+                                                showPortraitSheet = true
+                                            }
+                                        }.padding(horizontal = 14.dp, vertical = 8.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    "Export",
+                                    color = KinetixOnCyan,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
+                        }
+                    }
+
+                    val previewPane: @Composable (Modifier) -> Unit = { slotModifier ->
+                        Box(
+                            modifier =
+                                slotModifier
+                                    .onGloballyPositioned { coords ->
+                                        val root = rootCoordsHolder[0] ?: return@onGloballyPositioned
+                                        val pos = root.localPositionOf(coords, Offset.Zero)
+                                        val size = coords.size
+                                        val rect =
+                                            IntRect(
+                                                pos.x.roundToInt(),
+                                                pos.y.roundToInt(),
+                                                (pos.x + size.width).roundToInt(),
+                                                (pos.y + size.height).roundToInt(),
+                                            )
+                                        if (previewBoundsState.value != rect) previewBoundsState.value = rect
+                                    },
+                        )
+                    }
+
+                    val telemetry: @Composable (Modifier) -> Unit = { mod ->
+                        Row(
+                            mod.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            // Leaf read of renderStatsState to keep KinetixRecomp == 0 at root.
+                            val matchedAsset =
+                                demoState.mediaPool.values.firstOrNull {
+                                    (originalSourcePath != null && it.uri == originalSourcePath) ||
+                                        (activeSourcePath != null && it.proxyUri == activeSourcePath)
+                                }
+                            val rawName =
+                                matchedAsset?.displayName()
+                                    ?: originalSourcePath?.let { File(it).name }
+                                    ?: "Procedural"
+                            val cleanDisplayName = sanitizeTelemetryDisplayName(rawName)
+                            val isProxy = activeSourcePath != null && activeSourcePath != originalSourcePath
+                            PreviewTelemetryPill(
+                                statsProvider = { renderStatsState.value },
+                                displayName = cleanDisplayName,
+                                isProxy = isProxy,
+                                onClick = {
+                                    sidePanelTab = 3
+                                    showPortraitSheet = true
+                                },
+                                modifier = Modifier.weight(1f, fill = false),
+                            )
+                            Spacer(Modifier.weight(1f))
+                            ObsidianIconButton(
+                                icon = StudioIcons.Fullscreen,
+                                contentDescription = "Fullscreen",
+                                onClick = { previewFullscreen = true },
+                                minTouchTarget = minTouchTarget,
+                            )
+                        }
+                    }
+
+                    val sidePanel: @Composable (Modifier) -> Unit = { mod ->
+                        val tabTitles = listOf("FX", "Media", "Export", "Device")
+                        Column(
+                            mod.fillMaxSize().verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            ObsidianSegmentedBar(
+                                items = tabTitles,
+                                selectedIndex = sidePanelTab,
+                                onSelect = { sidePanelTab = it },
+                                minTouchTarget = minTouchTarget,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            when (sidePanelTab) {
+                                0 -> {
+                                    FxRackPanel(
+                                        selectedEffects = selectedEffects,
+                                        minTouchTarget = minTouchTarget,
+                                        onSelectEffects = { selectedEffects = it },
+                                        onClearFx = { selectedEffects = emptyList() },
+                                        compositeBlendMode = compositeBlendMode,
+                                        onSelectBlendMode = { compositeBlendMode = it },
+                                        kernelEffects = KERNEL_EFFECTS,
+                                        compositeBlendModes = COMPOSITE_BLEND_MODES,
+                                    )
+                                }
+
+                                1 -> {
+                                    MediaPoolPanel(assets = demoState.mediaPool.values.toList())
+                                    TextButton(
+                                        onClick = { importLauncher.launch(arrayOf("video/*", "image/*")) },
+                                    ) { Text("Import") }
+                                    TextButton(onClick = { showMedia = true }) { Text("Open Media Pool") }
+                                }
+
+                                2 -> {
+                                    ExportSettingsPanel(minTouchTarget = minTouchTarget)
+                                    Text(
+                                        "hardware H.264 · $exportWidth×$exportHeight · ${exportBitRate / 1_000_000} Mbps",
+                                        color = StudioMuted,
+                                        fontSize = 11.sp,
+                                    )
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Button(
+                                            onClick = {
+                                                val path =
+                                                    ProxyDecisionPolicy.exportSource(
+                                                        originalSourcePath.orEmpty(),
+                                                        activeSourcePath,
+                                                    )
+                                                if (path.isBlank()) return@Button
+                                                if (path.endsWith(".png", true) || path.endsWith(".jpg", true) ||
+                                                    path.endsWith(".jpeg", true)
+                                                ) {
+                                                    return@Button
+                                                }
+                                                onExport(
+                                                    ExportRequest(
+                                                        sourcePath = path,
+                                                        startUs = rangeStartUs,
+                                                        durationUs = (rangeEndUs - rangeStartUs).coerceAtLeast(1L),
+                                                        width = exportWidth,
+                                                        height = exportHeight,
+                                                        fps = settings.fps,
+                                                        effects = selectedEffects,
+                                                        overlayPath =
+                                                            if (selectedEffects ==
+                                                                listOf("composite")
+                                                            ) {
+                                                                overlaySourcePath
+                                                            } else {
+                                                                null
+                                                            },
+                                                        overlayPtsOffsetUs =
+                                                            if (selectedEffects ==
+                                                                listOf("composite")
+                                                            ) {
+                                                                overlayClip?.let {
+                                                                    it.sourceInUs -
+                                                                        it.startUs
+                                                                }
+                                                                    ?: 0L
+                                                            } else {
+                                                                0L
+                                                            },
+                                                        bitRate = exportBitRate,
+                                                    ),
+                                                )
+                                            },
+                                            enabled = !exporting,
+                                            modifier = Modifier.heightIn(min = minTouchTarget),
+                                        ) {
+                                            Text(
+                                                if (exporting) {
+                                                    "Exporting…"
+                                                } else {
+                                                    "Export ${String.format(
+                                                        Locale.US,
+                                                        "%.1fs",
+                                                        rangeDurationUs / 1_000_000.0,
+                                                    )}"
+                                                },
+                                            )
+                                        }
+                                        TextButton(onClick = {
+                                            importLauncher.launch(arrayOf("video/*", "image/*"))
+                                        }, modifier = Modifier.heightIn(min = minTouchTarget)) { Text("Import") }
+                                        if (exportState is ExportState.Success) {
+                                            TextButton(onClick = {
+                                                val intent =
+                                                    Intent(
+                                                        Intent.ACTION_VIEW,
+                                                        Uri.parse(exportState.uri),
+                                                    ).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                                runCatching { context.startActivity(intent) }
+                                            }) { Text("Open") }
+                                        }
+                                        if (exporting) {
+                                            TextButton(onClick = onCancelExport) { Text("Cancel") }
+                                        }
+                                    }
+                                    if (exportStatus != null) {
+                                        Text(exportStatus ?: "", color = StudioMuted, fontSize = 11.sp)
+                                    }
+                                    if (exporting) {
+                                        LinearProgressIndicator(
+                                            progress = { exportProgress },
+                                            modifier = Modifier.fillMaxWidth(),
+                                        )
+                                    }
+                                }
+
+                                3 -> {
+                                    DeviceRecoveryPanel {
+                                        ProfileSummary(profile = deviceProfile)
+                                        RecoverySummary(inspection = renderGuard)
+                                        studioModules.forEach { module ->
+                                            Text(
+                                                "${module.name}: ${module.description}",
+                                                color = StudioMuted,
+                                                fontSize = 11.sp,
+                                            )
+                                        }
+                                    }
+                                    Text(
+                                        "rust audio core: ${remember { probeRustAbi() }}",
+                                        color = StudioAccent,
+                                        fontSize = 12.sp,
+                                    )
+                                    Text(
+                                        "minSdk 26 · targetSdk 37 · compileSdk 37 · RGBA16F pipeline",
+                                        color = StudioMuted,
+                                        fontSize = 11.sp,
+                                    )
+                                }
+                            }
+                            StudioSectionTitle("Tools")
+                            Row(
+                                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                TextButton(onClick = addMarker) { Text("Add Marker", fontSize = 11.sp) }
+                                TextButton(onClick = { showMarkers = true }) { Text("Markers", fontSize = 11.sp) }
+                                TextButton(onClick = { showShortcuts = true }) { Text("Keys", fontSize = 11.sp) }
+                                TextButton(onClick = { showEq = true }) { Text("EQ", fontSize = 11.sp) }
+                                TextButton(onClick = addOverlay) { Text("Add Overlay", fontSize = 11.sp) }
+                                TextButton(
+                                    onClick = { inPointUs = playheadUsState.longValue },
+                                ) { Text("Set In", fontSize = 11.sp) }
+                                TextButton(
+                                    onClick = { outPointUs = playheadUsState.longValue },
+                                ) { Text("Set Out", fontSize = 11.sp) }
+                                TextButton(onClick = splitAll) { Text("Split All", fontSize = 11.sp) }
+                                TextButton(
+                                    onClick = undo,
+                                    enabled = undoStack.isNotEmpty(),
+                                ) { Text("Undo", fontSize = 11.sp) }
+                                TextButton(
+                                    onClick = redo,
+                                    enabled = redoStack.isNotEmpty(),
+                                ) { Text("Redo", fontSize = 11.sp) }
+                            }
+                        }
+                    }
+
+                    val bottomSheet: @Composable () -> Unit = {
+                        PortraitBottomSheetHost(
+                            show = showPortraitSheet,
+                            onDismiss = { showPortraitSheet = false },
+                            title = "Inspector / FX / Media / Export / Device",
+                        ) {
+                            sidePanel(Modifier.fillMaxWidth())
+                        }
+                    }
+
+                    val timeline: @Composable (Modifier) -> Unit = { slotModifier ->
+                        TimelinePanel(
+                            project = timelineProject,
+                            playheadUsProvider = playheadUsProvider,
+                            inPointUs = inPointUs,
+                            outPointUs = outPointUs,
+                            onPlayheadChange = { playheadUsState.longValue = it },
+                            isPlaying = isPlaying,
+                            onPlayingChange = { isPlaying = it },
+                            muted = muted,
+                            onMutedChange = { muted = it },
+                            audioPositionUs = {
+                                val playback = audioPlayback
+                                if (playback != null && playback.isActive()) {
+                                    playback.startPtsUs() + playback.positionUs()
+                                } else {
+                                    null
+                                }
+                            },
+                            selectedClipId = selectedClipId,
+                            onSelectClip = { selectedClipId = it },
+                            onTrimClip = { id, start, end ->
+                                demoState = demoState.trimClip(id, start, end)
+                            },
+                            onTrimStart = { trimBefore = demoState },
+                            onTrimEnd = {
+                                val before = trimBefore
+                                if (before != null && demoState != before) {
+                                    undoStack.add(before)
+                                    if (undoStack.size > UNDO_LIMIT) undoStack.removeAt(0)
+                                    redoStack.clear()
+                                    val store = projectStore
+                                    if (store != null) {
+                                        scope.launch {
+                                            runCatching { store.recordSnapshot(demoState) }
+                                                .onFailure { persistenceStatus = "save failed" }
+                                        }
+                                    }
+                                }
+                                trimBefore = null
+                            },
+                            onRippleTrimClip = { id, newEnd -> rippleTrim(id) },
+                            onSlipClip = { id, delta -> slipClip(id, delta) },
+                            onSlideClip = { id, delta -> slideClip(id, delta) },
+                            onSplitClip = splitClip,
+                            onDeleteClip = deleteClip,
+                            onDetachAudio = detachAudio,
+                            onMoveClipStart = { moveBefore = demoState },
+                            onMoveClip = { id, startUs ->
+                                demoState = ProjectEditor.moveClip(demoState, id, startUs)
+                            },
+                            onMoveClipEnd = { id, startUs ->
+                                val before = moveBefore
+                                val updated = ProjectEditor.moveClip(demoState, id, startUs)
+                                if (before != null && updated != before) {
+                                    undoStack.add(before)
+                                    if (undoStack.size > UNDO_LIMIT) undoStack.removeAt(0)
+                                    redoStack.clear()
+                                    demoState = updated
+                                    val store = projectStore
+                                    if (store != null) {
+                                        scope.launch {
+                                            runCatching { store.recordSnapshot(updated) }
+                                                .onSuccess { persistenceStatus = "moved" }
+                                                .onFailure { persistenceStatus = "save failed" }
+                                        }
+                                    }
+                                }
+                                moveBefore = null
+                            },
+                            thumbnails = thumbnails,
+                            waveforms = waveforms,
+                            markers = demoState.markers,
+                            compactChrome = compactChrome,
+                            minTouchTarget = minTouchTarget,
+                            focusMode = focusMode,
+                            onToggleFocusMode = onToggleFocusMode,
+                            modifier = slotModifier.clip(RoundedCornerShape(12.dp)),
+                        )
+                    }
+
+                    StudioShellRouter(
+                        layoutMode = studioLayoutMode,
+                        heightDp = maxHeight.value.toInt(),
+                        focusMode = focusMode,
+                        onToggleFocusMode = onToggleFocusMode,
+                        previewSlot = previewPane,
+                        timelineSlot = timeline,
+                        topBarSlot = topBar,
+                        sidePanelSlot = sidePanel,
+                        telemetrySlot = telemetry,
+                        bottomSheetSlot = bottomSheet,
+                        bottomDockSlot = { mod ->
+                            Row(
+                                modifier = mod,
+                                horizontalArrangement = Arrangement.SpaceEvenly,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                @Composable
+                                fun DockAction(
+                                    label: String,
+                                    icon: androidx.compose.ui.graphics.vector.ImageVector,
+                                    onClick: () -> Unit,
+                                ) {
+                                    Column(
+                                        modifier =
+                                            Modifier
+                                                .defaultMinSize(minWidth = 44.dp, minHeight = 44.dp)
+                                                .clickable(onClick = onClick)
+                                                .padding(horizontal = 6.dp, vertical = 4.dp),
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.Center,
+                                    ) {
+                                        Icon(
+                                            imageVector = icon,
+                                            contentDescription = label,
+                                            tint = InkSecondary,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                        Text(
+                                            text = label,
+                                            color = InkSecondary,
+                                            fontSize = 9.sp,
+                                            maxLines = 1,
+                                        )
+                                    }
+                                }
+
+                                DockAction("Add", StudioIcons.Filmstrip) {
+                                    sidePanelTab = 1
+                                    showPortraitSheet = true
+                                }
+                                DockAction("Split", StudioIcons.Scissors) {
+                                    selectedClipId?.let(splitClip)
+                                        ?: activeClip?.clipId?.let(splitClip)
+                                        ?: splitAll()
+                                }
+                                DockAction("Marker", StudioIcons.MarkerFlag) {
+                                    addMarker()
+                                }
+                                DockAction("FX", StudioIcons.Sliders) {
+                                    sidePanelTab = 0
+                                    showPortraitSheet = true
+                                }
+                                DockAction("Audio", StudioIcons.DetachAudio) {
+                                    showEq = true
+                                }
+                            }
+                        },
+                        mediaPoolSlot = { mod ->
+                            Column(mod.padding(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                ObsidianCard {
+                                    Row(
+                                        Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        StudioSectionTitle("Media Pool", modifier = Modifier.weight(1f))
+                                        ObsidianIconButton(
+                                            icon = StudioIcons.Add,
+                                            contentDescription = "Import media",
+                                            onClick = { importLauncher.launch(arrayOf("video/*", "image/*")) },
+                                            minTouchTarget = minTouchTarget,
+                                            tint = KinetixCyan,
+                                        )
+                                        ObsidianIconButton(
+                                            icon = StudioIcons.Filmstrip,
+                                            contentDescription = "Open media pool",
+                                            onClick = { showMedia = true },
+                                            minTouchTarget = minTouchTarget,
+                                        )
+                                    }
+                                    val poolItems =
+                                        demoState.mediaPool.values
+                                            .take(8)
+                                            .toList()
+                                    if (poolItems.isEmpty()) {
+                                        Text("No media imported", color = InkSecondary, fontSize = 12.sp)
+                                    } else {
+                                        poolItems.forEach { asset ->
+                                            Row(
+                                                Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            ) {
+                                                Text(
+                                                    text = asset.displayName().substringBeforeLast('.'),
+                                                    color = InkPrimary,
+                                                    fontSize = 12.sp,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    modifier = Modifier.weight(1f),
+                                                )
+                                                ObsidianPillBadge(
+                                                    text = asset.kind.name.lowercase(Locale.US),
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        },
                     )
                 }
+
+                // Layer 1: single permanently mounted preview surface (no recomposition on bounds updates)
                 Box(
                     modifier =
-                        if (previewFullscreen) {
-                            Modifier
-                                .fillMaxWidth()
-                                .height(screenHeightDp.dp)
-                                .background(Color.Black)
-                        } else {
-                            Modifier
-                                .fillMaxWidth()
-                                .aspectRatio(16f / 9f)
-                                .clip(RoundedCornerShape(12.dp))
-                        },
+                        Modifier
+                            .absoluteOffset {
+                                if (previewFullscreen) {
+                                    IntOffset.Zero
+                                } else {
+                                    IntOffset(previewBoundsState.value.left, previewBoundsState.value.top)
+                                }
+                            }.layout { measurable, constraints ->
+                                val target =
+                                    if (previewFullscreen) {
+                                        IntRect(0, 0, constraints.maxWidth, constraints.maxHeight)
+                                    } else {
+                                        previewBoundsState.value
+                                    }
+                                val w = target.width.coerceIn(0, constraints.maxWidth)
+                                val h = target.height.coerceIn(0, constraints.maxHeight)
+                                val p = measurable.measure(Constraints.fixed(w, h))
+                                layout(w, h) {
+                                    if (w > 0 && h > 0) p.place(0, 0)
+                                }
+                            }.background(ObsidianCanvas),
                 ) {
                     AndroidView(
-                        factory = { context ->
-                            KinetixRenderView(context).also { view ->
-                                view.onStats = { stats -> renderStats = stats }
+                        factory = { ctx ->
+                            KinetixRenderView(ctx).also { view ->
+                                // NEVER call setZOrderOnTop(true)
+                                decoderPool?.let { view.setDecoderPool(it) }
+                                onRegisterRenderView(view)
+                                view.onStats = { stats -> renderStatsState.value = stats }
                                 renderView = view
                                 view.setSourcePath(activeSourcePath)
                             }
                         },
-                        update = { view ->
-                            view.setDeviceProfile(deviceProfile ?: DeviceCapabilityProfile.tier2Default())
-                            view.setProjectState(demoState, demoGraph)
-                            view.setPreviewScale(previewScale)
-                            view.setPlaying(isPlaying)
-                            view.setPlayheadUs(playheadUsProvider())
-                            view.setSourcePath(activeSourcePath)
-                            view.setOverlaySourcePath(
-                                if (selectedEffects == listOf("composite") && overlayClip != null) {
-                                    overlaySourcePath
-                                } else {
-                                    null
-                                },
-                            )
-                            view.setOverlayPtsUs(overlayPtsUs)
-                        },
+                        update = {},
+                        // CRITICAL: never clip this SurfaceView below API 33.
                         modifier = Modifier.fillMaxSize(),
                     )
+                    if (!previewFullscreen) {
+                        Box(
+                            modifier =
+                                Modifier
+                                    .matchParentSize()
+                                    .border(1.dp, ObsidianHairline),
+                        )
+                    }
                 }
+
+                // Layer 2: fullscreen exit overlay
                 if (previewFullscreen) {
-                    Popup(alignment = Alignment.TopEnd) {
-                        TextButton(
-                            onClick = { previewFullscreen = false },
-                            modifier =
-                                Modifier
-                                    .padding(16.dp)
-                                    .background(Color(0x99000000), RoundedCornerShape(8.dp)),
-                        ) {
-                            Text("Exit", color = Color.White)
-                        }
-                    }
+                    FullscreenExitOverlay(onExit = { previewFullscreen = false })
                 }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text =
-                            "${settings.width}×${settings.height} · ${settings.fps.toInt()} fps · " +
-                                "${(settings.height * previewScale).toInt()}p PREVIEW · $effectLabel" +
-                                if (proxyBuilding) {
-                                    " · proxy building"
-                                } else if (activeSourcePath != originalSourcePath) {
-                                    " · PROXY"
-                                } else {
-                                    ""
-                                },
-                        color = StudioMuted,
-                        fontSize = 12.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
-                    TextButton(
-                        onClick = { showFxRack = !showFxRack },
-                        modifier = Modifier.height(32.dp),
-                    ) {
-                        Text(if (showFxRack) "Hide FX" else "Show FX", fontSize = 11.sp)
-                    }
-                    TextButton(
-                        onClick = { previewFullscreen = true },
-                        modifier = Modifier.height(32.dp),
-                    ) {
-                        Text("Full", fontSize = 11.sp)
-                    }
-                }
-                Text(
-                    text =
-                        "preview ${renderStats.fps.roundToInt()} fps · " +
-                            "${String.format(Locale.US, "%.1f", renderStats.frameMillis)} ms · " +
-                            "${renderStats.tiles} tiles ${renderStats.format}",
-                    color = StudioMuted,
-                    fontSize = 11.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    text =
-                        "source: ${activeSourcePath?.let { File(it).name } ?: "procedural"}" +
-                            " · clip: $activeClipLabel" +
-                            (importStatus?.let { " · $it" } ?: ""),
-                    color = StudioMuted,
-                    fontSize = 11.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                if (showFxRack) {
-                    Row(
-                        modifier =
-                            Modifier
-                                .fillMaxWidth()
-                                .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        FilterChip(
-                            selected = selectedEffects.isEmpty(),
-                            onClick = { selectedEffects = emptyList() },
-                            label = { Text("Clean") },
-                        )
-                        FilterChip(
-                            selected = selectedEffects == listOf("color"),
-                            onClick = { selectedEffects = listOf("color") },
-                            label = { Text("Color") },
-                        )
-                        FilterChip(
-                            selected = selectedEffects == listOf("composite"),
-                            onClick = { selectedEffects = listOf("composite") },
-                            label = { Text("Composite") },
-                        )
-                        listOf("warp", "glitch", "vectorify", "keyer", "oscillate", "optics", "style", "corner")
-                            .forEach { effect ->
-                                FilterChip(
-                                    selected = effect in selectedEffects,
-                                    onClick = {
-                                        val base = selectedEffects.filter { it != "color" }
-                                        selectedEffects = if (effect in base) base - effect else base + effect
-                                    },
-                                    label = { Text(effect.replaceFirstChar { it.uppercase() }) },
-                                )
+                if (showShortcuts) {
+                    ObsidianDialog(
+                        onDismissRequest = { showShortcuts = false },
+                        title = { Text("Keyboard shortcuts") },
+                        text = {
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                listOf(
+                                    "Space — play / pause",
+                                    "Home / ← / → — seek 0.5s",
+                                    "C — cycle selected clip",
+                                    "S — split selected clip",
+                                    "Shift+S — split all tracks",
+                                    "Del / Backspace — delete clip",
+                                    "R — ripple trim out 0.5s",
+                                    "D — detach audio",
+                                    ", / . — slip source −/+0.5s",
+                                    "; / ' — slide clip −/+0.5s",
+                                    "Shift+← / → — move clip 0.5s",
+                                    "I / O — set in / out point",
+                                    "Ctrl+Z / Ctrl+Shift+Z — undo / redo",
+                                ).forEach { line ->
+                                    Text(line, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
                             }
-                    }
-                    if (selectedEffects == listOf("composite")) {
-                        Row(
-                            modifier =
-                                Modifier
-                                    .fillMaxWidth()
-                                    .horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            COMPOSITE_BLEND_MODES.forEachIndexed { index, name ->
-                                FilterChip(
-                                    selected = compositeBlendMode == index,
-                                    onClick = { compositeBlendMode = index },
-                                    label = { Text(name) },
-                                )
-                            }
-                        }
-                    }
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    Button(
-                        onClick = {
-                            val path =
-                                ProxyDecisionPolicy.exportSource(
-                                    originalSourcePath.orEmpty(),
-                                    activeSourcePath,
-                                )
-                            if (path.isBlank()) return@Button
-                            if (path.endsWith(".png", true) || path.endsWith(".jpg", true) ||
-                                path.endsWith(".jpeg", true)
-                            ) {
-                                return@Button
-                            }
-                            onExport(
-                                ExportRequest(
-                                    sourcePath = path,
-                                    startUs = rangeStartUs,
-                                    durationUs = (rangeEndUs - rangeStartUs).coerceAtLeast(1L),
-                                    width = exportWidth,
-                                    height = exportHeight,
-                                    fps = settings.fps,
-                                    effects = selectedEffects,
-                                    overlayPath =
-                                        if (selectedEffects == listOf("composite")) overlaySourcePath else null,
-                                    overlayPtsOffsetUs =
-                                        if (selectedEffects == listOf("composite")) {
-                                            overlayClip?.let { it.sourceInUs - it.startUs } ?: 0L
-                                        } else {
-                                            0L
-                                        },
-                                    bitRate = exportBitRate,
-                                ),
-                            )
                         },
-                        modifier = Modifier.height(40.dp),
-                    ) {
-                        Text(
-                            if (exporting) {
-                                "Exporting…"
-                            } else {
-                                "Export ${String.format(Locale.US, "%.1fs", rangeDurationUs / 1_000_000.0)}"
-                            },
-                        )
-                    }
-                    Button(
-                        onClick = { importLauncher.launch(arrayOf("video/*", "image/*")) },
-                        modifier = Modifier.height(40.dp),
-                    ) {
-                        Text("Import")
-                    }
-                    if (exportState is ExportState.Success) {
-                        TextButton(
-                            onClick = {
-                                val intent =
-                                    Intent(Intent.ACTION_VIEW, Uri.parse(exportState.uri))
-                                        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                runCatching { context.startActivity(intent) }
-                            },
-                        ) {
-                            Text("Open")
-                        }
-                    }
-                    if (exporting) {
-                        TextButton(onClick = onCancelExport) {
-                            Text("Cancel")
-                        }
-                    }
-                }
-                Text(
-                    text =
-                        exportStatus
-                            ?: "hardware H.264 · $exportWidth×$exportHeight · " +
-                            "${exportBitRate / 1_000_000} Mbps",
-                    color = StudioMuted,
-                    fontSize = 11.sp,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                if (exporting) {
-                    LinearProgressIndicator(
-                        progress = { exportProgress },
-                        modifier = Modifier.fillMaxWidth(),
+                        confirmButton = {
+                            TextButton(onClick = { showShortcuts = false }) {
+                                Text("Close")
+                            }
+                        },
                     )
                 }
-                TimelinePanel(
-                    project = timelineProject,
-                    playheadUsProvider = playheadUsProvider,
-                    inPointUs = inPointUs,
-                    outPointUs = outPointUs,
-                    onPlayheadChange = { playheadUs = it },
-                    isPlaying = isPlaying,
-                    onPlayingChange = { isPlaying = it },
-                    muted = muted,
-                    onMutedChange = { muted = it },
-                    audioPositionUs = {
-                        val playback = audioPlayback
-                        if (playback != null && playback.isActive()) {
-                            playback.startPtsUs() + playback.positionUs()
-                        } else {
-                            null
-                        }
-                    },
-                    selectedClipId = selectedClipId,
-                    onSelectClip = { selectedClipId = it },
-                    onTrimClip = { id, start, end ->
-                        demoState = demoState.trimClip(id, start, end)
-                    },
-                    onTrimStart = { trimBefore = demoState },
-                    onTrimEnd = {
-                        val before = trimBefore
-                        if (before != null && demoState != before) {
-                            undoStack.add(before)
-                            if (undoStack.size > UNDO_LIMIT) undoStack.removeAt(0)
-                            redoStack.clear()
-                            val store = projectStore
-                            if (store != null) {
-                                scope.launch {
-                                    runCatching { store.recordSnapshot(demoState) }
-                                        .onSuccess { persistenceStatus = "saved" }
-                                        .onFailure { persistenceStatus = "save failed" }
+                if (showMarkers) {
+                    ObsidianDialog(
+                        onDismissRequest = { showMarkers = false },
+                        title = { Text("Markers") },
+                        text = {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                if (demoState.markers.isEmpty()) {
+                                    Text(
+                                        "No markers yet. Use Add Marker at the playhead.",
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                demoState.markers.forEach { marker ->
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(
+                                            "${formatSeconds(marker.ptsUs)} ${marker.label}".trim(),
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        TextButton(onClick = { removeMarker(marker.markerId) }) {
+                                            Text("Delete")
+                                        }
+                                    }
                                 }
                             }
-                        }
-                        trimBefore = null
-                    },
-                    onRippleTrimClip = { id, _ -> rippleTrim(id) },
-                    onSlipClip = slipClip,
-                    onSlideClip = slideClip,
-                    onSplitClip = splitClip,
-                    onDeleteClip = deleteClip,
-                    onDetachAudio = detachAudio,
-                    onMoveClipStart = { moveBefore = demoState },
-                    onMoveClip = { id, start ->
-                        demoState = ProjectEditor.moveClip(demoState, id, start)
-                    },
-                    onMoveClipEnd = { id, start ->
-                        val before = moveBefore
-                        val updated = ProjectEditor.moveClip(demoState, id, start)
-                        if (before != null && updated != before) {
-                            undoStack.add(before)
-                            if (undoStack.size > UNDO_LIMIT) undoStack.removeAt(0)
-                            redoStack.clear()
-                            demoState = updated
-                            val store = projectStore
-                            if (store != null) {
-                                scope.launch {
-                                    runCatching { store.recordSnapshot(updated) }
-                                        .onSuccess { persistenceStatus = "moved" }
-                                        .onFailure { persistenceStatus = "save failed" }
-                                }
+                        },
+                        confirmButton = {
+                            TextButton(onClick = { showMarkers = false }) {
+                                Text("Close")
                             }
-                        }
-                        moveBefore = null
-                    },
-                    thumbnails = thumbnails,
-                    waveforms = waveforms,
-                    markers = demoState.markers,
-                    modifier =
-                        Modifier
-                            .fillMaxWidth()
-                            .height(timelineHeight)
-                            .clip(RoundedCornerShape(12.dp)),
-                )
-                Row(
-                    modifier =
-                        Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    TextButton(onClick = addMarker) {
-                        Text("Add Marker")
-                    }
-                    TextButton(onClick = { showMarkers = true }) {
-                        Text("Markers")
-                    }
-                    TextButton(onClick = { showShortcuts = true }) {
-                        Text("Keys")
-                    }
-                    TextButton(onClick = { showMedia = true }) {
-                        Text("Media")
-                    }
-                    TextButton(onClick = { showEq = true }) {
-                        Text("EQ")
-                    }
-                    TextButton(onClick = { showProjects = true }) {
-                        Text("Projects")
-                    }
-                    TextButton(onClick = addOverlay) {
-                        Text("Add Overlay")
-                    }
-                    TextButton(onClick = { showSettings = true }) {
-                        Text("Settings")
-                    }
-                    TextButton(onClick = { inPointUs = playheadUs }) {
-                        Text("Set In")
-                    }
-                    TextButton(onClick = { outPointUs = playheadUs }) {
-                        Text("Set Out")
-                    }
-                    TextButton(onClick = splitAll) {
-                        Text("Split All")
-                    }
-                    TextButton(onClick = undo, enabled = undoStack.isNotEmpty()) {
-                        Text("Undo")
-                    }
-                    TextButton(onClick = redo, enabled = redoStack.isNotEmpty()) {
-                        Text("Redo")
-                    }
-                    Text(
-                        text =
-                            "project: $persistenceStatus" +
-                                if (hasRange) {
-                                    " · range ${formatSeconds(inPointUs)}–${formatSeconds(outPointUs)}"
-                                } else {
-                                    ""
-                                },
-                        color = StudioMuted,
-                        fontSize = 11.sp,
-                        modifier = Modifier.weight(1f),
+                        },
                     )
                 }
-                SectionLabel(
-                    text = "DEVICE",
-                    modifier = Modifier.padding(top = 8.dp),
-                )
-                ProfileSummary(deviceProfile)
-                SectionLabel(
-                    text = "SAFE RECOVERY",
-                    modifier = Modifier.padding(top = 8.dp),
-                )
-                RecoverySummary(renderGuard)
-                SectionLabel(
-                    text = "MODULES",
-                    modifier = Modifier.padding(top = 8.dp),
-                )
-                studioModules.forEach { module ->
-                    ModuleRow(module)
-                }
-                Text(
-                    text = "rust audio core: ${remember { probeRustAbi() }}",
-                    color = StudioAccent,
-                    fontSize = 12.sp,
-                    modifier = Modifier.padding(top = 2.dp),
-                )
-                Text(
-                    text = "minSdk 26 · targetSdk 37 · compileSdk 37 · RGBA16F pipeline",
-                    color = StudioMuted,
-                    fontSize = 11.sp,
-                    modifier = Modifier.padding(top = 12.dp),
-                )
-            }
-        }
-        if (showShortcuts) {
-            AlertDialog(
-                onDismissRequest = { showShortcuts = false },
-                title = { Text("Keyboard shortcuts") },
-                text = {
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        listOf(
-                            "Space — play / pause",
-                            "Home / ← / → — seek 0.5s",
-                            "C — cycle selected clip",
-                            "S — split selected clip",
-                            "Shift+S — split all tracks",
-                            "Del / Backspace — delete clip",
-                            "R — ripple trim out 0.5s",
-                            "D — detach audio",
-                            ", / . — slip source −/+0.5s",
-                            "; / ' — slide clip −/+0.5s",
-                            "Shift+← / → — move clip 0.5s",
-                            "I / O — set in / out point",
-                            "Ctrl+Z / Ctrl+Shift+Z — undo / redo",
-                        ).forEach { line ->
-                            Text(line, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                    }
-                },
-                confirmButton = {
-                    TextButton(onClick = { showShortcuts = false }) {
-                        Text("Close")
-                    }
-                },
-            )
-        }
-        if (showMarkers) {
-            AlertDialog(
-                onDismissRequest = { showMarkers = false },
-                title = { Text("Markers") },
-                text = {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        if (demoState.markers.isEmpty()) {
-                            Text(
-                                "No markers yet. Use Add Marker at the playhead.",
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                        demoState.markers.forEach { marker ->
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
+                if (showMedia) {
+                    ObsidianDialog(
+                        onDismissRequest = { showMedia = false },
+                        title = { Text("Media pool") },
+                        text = {
+                            Column(
+                                modifier = Modifier.verticalScroll(rememberScrollState()),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
-                                Text(
-                                    "${formatSeconds(marker.ptsUs)} ${marker.label}".trim(),
-                                    modifier = Modifier.weight(1f),
+                                if (demoState.mediaPool.isEmpty()) {
+                                    Text(
+                                        "Import a video or image to add it to the pool.",
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                demoState.mediaPool.values
+                                    .groupBy { it.binId }
+                                    .toSortedMap()
+                                    .forEach { (bin, assets) ->
+                                        Text(
+                                            bin.uppercase(),
+                                            color = MaterialTheme.colorScheme.primary,
+                                            fontSize = 11.sp,
+                                        )
+                                        assets.forEach { asset ->
+                                            Column(
+                                                modifier =
+                                                    Modifier
+                                                        .fillMaxWidth()
+                                                        .clickable {
+                                                            activeMediaPath = asset.uri
+                                                            prefs.edit().putString("source_path", asset.uri).apply()
+                                                            showMedia = false
+                                                        },
+                                            ) {
+                                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                                    Column(modifier = Modifier.weight(1f)) {
+                                                        Text(asset.displayName(), maxLines = 1)
+                                                        Text(
+                                                            "${asset.kind} · ${asset.width}×${asset.height}",
+                                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                            fontSize = 11.sp,
+                                                        )
+                                                    }
+                                                    Text(
+                                                        "${asset.sizeBytes / 1024} KB",
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                        fontSize = 11.sp,
+                                                    )
+                                                    TextButton(onClick = { removeAsset(asset.assetId) }) {
+                                                        Text("Delete")
+                                                    }
+                                                }
+                                                Row(
+                                                    modifier =
+                                                        Modifier
+                                                            .fillMaxWidth()
+                                                            .horizontalScroll(rememberScrollState()),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                                ) {
+                                                    TextButton(onClick = { addAssetToTimeline(asset) }) {
+                                                        Text("Add")
+                                                    }
+                                                    TextButton(
+                                                        onClick = {
+                                                            val next =
+                                                                MEDIA_BINS[
+                                                                    (MEDIA_BINS.indexOf(asset.binId) + 1)
+                                                                        .mod(MEDIA_BINS.size),
+                                                                ]
+                                                            val updated =
+                                                                ProjectEditor.setAssetBin(
+                                                                    demoState,
+                                                                    asset.assetId,
+                                                                    next,
+                                                                )
+                                                            if (updated != demoState) {
+                                                                applyEdit(updated)
+                                                                val store = projectStore
+                                                                if (store != null) {
+                                                                    scope.launch {
+                                                                        runCatching { store.recordSnapshot(updated) }
+                                                                            .onSuccess {
+                                                                                persistenceStatus =
+                                                                                    "bin updated"
+                                                                            }.onFailure {
+                                                                                persistenceStatus =
+                                                                                    "save failed"
+                                                                            }
+                                                                    }
+                                                                }
+                                                            }
+                                                        },
+                                                    ) {
+                                                        Text("Bin: ${asset.binId}")
+                                                    }
+                                                    TextButton(
+                                                        onClick = {
+                                                            tagAssetId = asset.assetId
+                                                            tagText = ""
+                                                        },
+                                                    ) {
+                                                        Text("Tag")
+                                                    }
+                                                    asset.tags.forEach { tag ->
+                                                        Text(
+                                                            "#$tag",
+                                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                            fontSize = 11.sp,
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                            }
+                        },
+                        confirmButton = {
+                            TextButton(
+                                onClick = {
+                                    importLauncher.launch(arrayOf("video/*", "image/*"))
+                                    showMedia = false
+                                },
+                            ) {
+                                Text("Import")
+                            }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = { showMedia = false }) {
+                                Text("Close")
+                            }
+                        },
+                    )
+                }
+                val tagAsset = tagAssetId?.let { demoState.mediaPool[it] }
+                if (tagAsset != null) {
+                    ObsidianDialog(
+                        onDismissRequest = { tagAssetId = null },
+                        title = { Text("Tags · ${tagAsset.kind}") },
+                        text = {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedTextField(
+                                    value = tagText,
+                                    onValueChange = { tagText = it },
+                                    label = { Text("New tag") },
+                                    singleLine = true,
+                                    modifier = Modifier.onFocusChanged { isTextInputFocused = it.isFocused },
                                 )
-                                TextButton(onClick = { removeMarker(marker.markerId) }) {
-                                    Text("Delete")
+                                tagAsset.tags.forEach { tag ->
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Text("#$tag", modifier = Modifier.weight(1f))
+                                        TextButton(
+                                            onClick = {
+                                                val updated =
+                                                    ProjectEditor.removeAssetTag(
+                                                        demoState,
+                                                        tagAsset.assetId,
+                                                        tag,
+                                                    )
+                                                if (updated != demoState) {
+                                                    applyEdit(updated)
+                                                    val store = projectStore
+                                                    if (store != null) {
+                                                        scope.launch {
+                                                            runCatching { store.recordSnapshot(updated) }
+                                                                .onSuccess { persistenceStatus = "tag removed" }
+                                                                .onFailure { persistenceStatus = "save failed" }
+                                                        }
+                                                    }
+                                                }
+                                            },
+                                        ) {
+                                            Text("Remove")
+                                        }
+                                    }
                                 }
                             }
-                        }
-                    }
-                },
-                confirmButton = {
-                    TextButton(onClick = { showMarkers = false }) {
-                        Text("Close")
-                    }
-                },
-            )
-        }
-        if (showMedia) {
-            AlertDialog(
-                onDismissRequest = { showMedia = false },
-                title = { Text("Media pool") },
-                text = {
-                    Column(
-                        modifier = Modifier.verticalScroll(rememberScrollState()),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        if (demoState.mediaPool.isEmpty()) {
-                            Text(
-                                "Import a video or image to add it to the pool.",
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                        demoState.mediaPool.values
-                            .groupBy { it.binId }
-                            .toSortedMap()
-                            .forEach { (bin, assets) ->
-                                Text(
-                                    bin.uppercase(),
-                                    color = MaterialTheme.colorScheme.primary,
-                                    fontSize = 11.sp,
-                                )
-                                assets.forEach { asset ->
-                                    Column(
+                        },
+                        confirmButton = {
+                            TextButton(
+                                onClick = {
+                                    val updated =
+                                        ProjectEditor.addAssetTag(
+                                            demoState,
+                                            tagAsset.assetId,
+                                            tagText,
+                                        )
+                                    if (updated != demoState) {
+                                        applyEdit(updated)
+                                        val store = projectStore
+                                        if (store != null) {
+                                            scope.launch {
+                                                runCatching { store.recordSnapshot(updated) }
+                                                    .onSuccess { persistenceStatus = "tag added" }
+                                                    .onFailure { persistenceStatus = "save failed" }
+                                            }
+                                        }
+                                    }
+                                    tagText = ""
+                                },
+                            ) {
+                                Text("Add")
+                            }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = { tagAssetId = null }) {
+                                Text("Close")
+                            }
+                        },
+                    )
+                }
+                if (showProjects) {
+                    ObsidianDialog(
+                        onDismissRequest = { showProjects = false },
+                        title = { Text("Projects") },
+                        text = {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                if (projects.isEmpty()) {
+                                    Text(
+                                        "No saved projects yet.",
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                projects.forEach { project ->
+                                    Row(
                                         modifier =
                                             Modifier
                                                 .fillMaxWidth()
                                                 .clickable {
-                                                    activeMediaPath = asset.uri
-                                                    prefs.edit().putString("source_path", asset.uri).apply()
-                                                    renderView?.setSourcePath(asset.uri)
-                                                    showMedia = false
+                                                    onOpenProject(project.projectId)
+                                                    showProjects = false
                                                 },
+                                        verticalAlignment = Alignment.CenterVertically,
                                     ) {
-                                        Row(verticalAlignment = Alignment.CenterVertically) {
-                                            Column(modifier = Modifier.weight(1f)) {
-                                                Text(asset.displayName(), maxLines = 1)
-                                                Text(
-                                                    "${asset.kind} · ${asset.width}×${asset.height}",
-                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                    fontSize = 11.sp,
-                                                )
-                                            }
-                                            Text(
-                                                "${asset.sizeBytes / 1024} KB",
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                fontSize = 11.sp,
-                                            )
-                                            TextButton(onClick = { removeAsset(asset.assetId) }) {
-                                                Text("Delete")
-                                            }
-                                        }
-                                        Row(
-                                            modifier =
-                                                Modifier
-                                                    .fillMaxWidth()
-                                                    .horizontalScroll(rememberScrollState()),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                        ) {
-                                            TextButton(onClick = { addAssetToTimeline(asset) }) {
-                                                Text("Add")
-                                            }
-                                            TextButton(
-                                                onClick = {
-                                                    val next =
-                                                        MEDIA_BINS[
-                                                            (MEDIA_BINS.indexOf(asset.binId) + 1)
-                                                                .mod(MEDIA_BINS.size),
-                                                        ]
-                                                    val updated =
-                                                        ProjectEditor.setAssetBin(
-                                                            demoState,
-                                                            asset.assetId,
-                                                            next,
-                                                        )
-                                                    if (updated != demoState) {
-                                                        applyEdit(updated)
-                                                        val store = projectStore
-                                                        if (store != null) {
-                                                            scope.launch {
-                                                                runCatching { store.recordSnapshot(updated) }
-                                                                    .onSuccess { persistenceStatus = "bin updated" }
-                                                                    .onFailure { persistenceStatus = "save failed" }
-                                                            }
-                                                        }
-                                                    }
-                                                },
-                                            ) {
-                                                Text("Bin: ${asset.binId}")
-                                            }
-                                            TextButton(
-                                                onClick = {
-                                                    tagAssetId = asset.assetId
-                                                    tagText = ""
-                                                },
-                                            ) {
-                                                Text("Tag")
-                                            }
-                                            asset.tags.forEach { tag ->
-                                                Text(
-                                                    "#$tag",
-                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                    fontSize = 11.sp,
-                                                )
-                                            }
-                                        }
+                                        Text(project.displayName, modifier = Modifier.weight(1f))
+                                        Text(
+                                            "${project.sizeBytes / 1024} KB",
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            fontSize = 11.sp,
+                                        )
                                     }
                                 }
                             }
-                    }
-                },
-                confirmButton = {
-                    TextButton(
-                        onClick = {
-                            importLauncher.launch(arrayOf("video/*", "image/*"))
-                            showMedia = false
                         },
-                    ) {
-                        Text("Import")
-                    }
-                },
-                dismissButton = {
-                    TextButton(onClick = { showMedia = false }) {
-                        Text("Close")
-                    }
-                },
-            )
-        }
-        val tagAsset = tagAssetId?.let { demoState.mediaPool[it] }
-        if (tagAsset != null) {
-            AlertDialog(
-                onDismissRequest = { tagAssetId = null },
-                title = { Text("Tags · ${tagAsset.kind}") },
-                text = {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedTextField(
-                            value = tagText,
-                            onValueChange = { tagText = it },
-                            label = { Text("New tag") },
-                            singleLine = true,
-                        )
-                        tagAsset.tags.forEach { tag ->
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text("#$tag", modifier = Modifier.weight(1f))
+                        confirmButton = {
+                            TextButton(
+                                onClick = {
+                                    onNewProject()
+                                    showProjects = false
+                                },
+                            ) {
+                                Text("New Project")
+                            }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = { showProjects = false }) {
+                                Text("Close")
+                            }
+                        },
+                    )
+                }
+                if (showEq) {
+                    ObsidianDialog(
+                        onDismissRequest = { showEq = false },
+                        title = { Text("Audio EQ") },
+                        text = {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                EqRow("Low 200 Hz", eqLowDb) { eqLowDb = it }
+                                EqRow("Mid 1 kHz", eqMidDb) { eqMidDb = it }
+                                EqRow("High 4 kHz", eqHighDb) { eqHighDb = it }
                                 TextButton(
                                     onClick = {
-                                        val updated =
-                                            ProjectEditor.removeAssetTag(
-                                                demoState,
-                                                tagAsset.assetId,
-                                                tag,
-                                            )
-                                        if (updated != demoState) {
-                                            applyEdit(updated)
-                                            val store = projectStore
-                                            if (store != null) {
-                                                scope.launch {
-                                                    runCatching { store.recordSnapshot(updated) }
-                                                        .onSuccess { persistenceStatus = "tag removed" }
-                                                        .onFailure { persistenceStatus = "save failed" }
-                                                }
-                                            }
-                                        }
+                                        eqLowDb = 0f
+                                        eqMidDb = 0f
+                                        eqHighDb = 0f
                                     },
                                 ) {
-                                    Text("Remove")
+                                    Text("Reset")
                                 }
                             }
-                        }
-                    }
-                },
-                confirmButton = {
-                    TextButton(
-                        onClick = {
-                            val updated =
-                                ProjectEditor.addAssetTag(demoState, tagAsset.assetId, tagText)
-                            if (updated != demoState) {
-                                applyEdit(updated)
-                                val store = projectStore
-                                if (store != null) {
-                                    scope.launch {
-                                        runCatching { store.recordSnapshot(updated) }
-                                            .onSuccess { persistenceStatus = "tag added" }
-                                            .onFailure { persistenceStatus = "save failed" }
-                                    }
-                                }
-                            }
-                            tagText = ""
                         },
-                    ) {
-                        Text("Add")
-                    }
-                },
-                dismissButton = {
-                    TextButton(onClick = { tagAssetId = null }) {
-                        Text("Close")
-                    }
-                },
-            )
-        }
-        if (showProjects) {
-            AlertDialog(
-                onDismissRequest = { showProjects = false },
-                title = { Text("Projects") },
-                text = {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        if (projects.isEmpty()) {
-                            Text(
-                                "No saved projects yet.",
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                        projects.forEach { project ->
-                            Row(
-                                modifier =
-                                    Modifier
-                                        .fillMaxWidth()
-                                        .clickable {
-                                            onOpenProject(project.projectId)
-                                            showProjects = false
-                                        },
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Text(project.displayName, modifier = Modifier.weight(1f))
+                        confirmButton = {
+                            TextButton(onClick = { showEq = false }) {
+                                Text("Close")
+                            }
+                        },
+                    )
+                }
+                if (showSettings) {
+                    ObsidianDialog(
+                        onDismissRequest = { showSettings = false },
+                        title = { Text("Project settings") },
+                        text = {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Text(
-                                    "${project.sizeBytes / 1024} KB",
+                                    "Resolution",
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     fontSize = 11.sp,
                                 )
-                            }
-                        }
-                    }
-                },
-                confirmButton = {
-                    TextButton(
-                        onClick = {
-                            onNewProject()
-                            showProjects = false
-                        },
-                    ) {
-                        Text("New Project")
-                    }
-                },
-                dismissButton = {
-                    TextButton(onClick = { showProjects = false }) {
-                        Text("Close")
-                    }
-                },
-            )
-        }
-        if (showEq) {
-            AlertDialog(
-                onDismissRequest = { showEq = false },
-                title = { Text("Audio EQ") },
-                text = {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        EqRow("Low 200 Hz", eqLowDb) { eqLowDb = it }
-                        EqRow("Mid 1 kHz", eqMidDb) { eqMidDb = it }
-                        EqRow("High 4 kHz", eqHighDb) { eqHighDb = it }
-                        TextButton(
-                            onClick = {
-                                eqLowDb = 0f
-                                eqMidDb = 0f
-                                eqHighDb = 0f
-                            },
-                        ) {
-                            Text("Reset")
-                        }
-                    }
-                },
-                confirmButton = {
-                    TextButton(onClick = { showEq = false }) {
-                        Text("Close")
-                    }
-                },
-            )
-        }
-        if (showSettings) {
-            AlertDialog(
-                onDismissRequest = { showSettings = false },
-                title = { Text("Project settings") },
-                text = {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(
-                            "Resolution",
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            fontSize = 11.sp,
-                        )
-                        listOf(1920 to 1080, 3840 to 2160).forEach { (width, height) ->
-                            Row(
-                                modifier =
-                                    Modifier
-                                        .fillMaxWidth()
-                                        .selectable(
+                                listOf(1920 to 1080, 3840 to 2160).forEach { (width, height) ->
+                                    Row(
+                                        modifier =
+                                            Modifier
+                                                .fillMaxWidth()
+                                                .selectable(
+                                                    selected = settings.width == width && settings.height == height,
+                                                    onClick = { applySettings(width, height, settings.fps) },
+                                                    role = Role.RadioButton,
+                                                ),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        RadioButton(
                                             selected = settings.width == width && settings.height == height,
-                                            onClick = { applySettings(width, height, settings.fps) },
-                                            role = Role.RadioButton,
-                                        ),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                RadioButton(
-                                    selected = settings.width == width && settings.height == height,
-                                    onClick = null,
-                                )
-                                Text("$width×$height")
-                            }
-                        }
-                        Text(
-                            "Frame rate",
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            fontSize = 11.sp,
-                        )
-                        listOf(30.0, 60.0).forEach { fps ->
-                            Row(
-                                modifier =
-                                    Modifier
-                                        .fillMaxWidth()
-                                        .selectable(
-                                            selected = settings.fps == fps,
-                                            onClick = { applySettings(settings.width, settings.height, fps) },
-                                            role = Role.RadioButton,
-                                        ),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                RadioButton(
-                                    selected = settings.fps == fps,
-                                    onClick = null,
-                                )
-                                Text("${fps.toInt()} fps")
-                            }
-                        }
-                        Text(
-                            "Export resolution",
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            fontSize = 11.sp,
-                        )
-                        listOf(1920 to 1080, 3840 to 2160).forEach { (width, height) ->
-                            val supported = width < 3840 || canExport4k
-                            Row(
-                                modifier =
-                                    Modifier
-                                        .fillMaxWidth()
-                                        .selectable(
-                                            selected = exportWidth == width && exportHeight == height,
-                                            enabled = supported,
-                                            onClick = {
-                                                exportWidth = width
-                                                exportHeight = height
-                                            },
-                                            role = Role.RadioButton,
-                                        ),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                RadioButton(
-                                    selected = exportWidth == width && exportHeight == height,
-                                    onClick = null,
-                                    enabled = supported,
-                                )
+                                            onClick = null,
+                                        )
+                                        Text("$width×$height")
+                                    }
+                                }
                                 Text(
-                                    "$width×$height",
-                                    color =
-                                        if (supported) {
-                                            MaterialTheme.colorScheme.onSurface
-                                        } else {
-                                            MaterialTheme.colorScheme.onSurfaceVariant
-                                        },
+                                    "Frame rate",
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    fontSize = 11.sp,
                                 )
-                            }
-                        }
-                        if (!canExport4k) {
-                            Text(
-                                "4K encoding is not supported on this device; 1080p is selected.",
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                fontSize = 11.sp,
-                            )
-                        }
-                        Text(
-                            "Export bitrate",
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            fontSize = 11.sp,
-                        )
-                        listOf(6_000_000, 12_000_000, 24_000_000).forEach { rate ->
-                            Row(
-                                modifier =
-                                    Modifier
-                                        .fillMaxWidth()
-                                        .selectable(
+                                listOf(30.0, 60.0).forEach { fps ->
+                                    Row(
+                                        modifier =
+                                            Modifier
+                                                .fillMaxWidth()
+                                                .selectable(
+                                                    selected = settings.fps == fps,
+                                                    onClick = { applySettings(settings.width, settings.height, fps) },
+                                                    role = Role.RadioButton,
+                                                ),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        RadioButton(
+                                            selected = settings.fps == fps,
+                                            onClick = null,
+                                        )
+                                        Text("${fps.toInt()} fps")
+                                    }
+                                }
+                                Text(
+                                    "Export resolution",
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    fontSize = 11.sp,
+                                )
+                                listOf(1920 to 1080, 3840 to 2160).forEach { (width, height) ->
+                                    val supported = width < 3840 || canExport4k
+                                    Row(
+                                        modifier =
+                                            Modifier
+                                                .fillMaxWidth()
+                                                .selectable(
+                                                    selected = exportWidth == width && exportHeight == height,
+                                                    enabled = supported,
+                                                    onClick = {
+                                                        exportWidth = width
+                                                        exportHeight = height
+                                                    },
+                                                    role = Role.RadioButton,
+                                                ),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        RadioButton(
+                                            selected = exportWidth == width && exportHeight == height,
+                                            onClick = null,
+                                            enabled = supported,
+                                        )
+                                        Text(
+                                            "$width×$height",
+                                            color =
+                                                if (supported) {
+                                                    MaterialTheme.colorScheme.onSurface
+                                                } else {
+                                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                                },
+                                        )
+                                    }
+                                }
+                                if (!canExport4k) {
+                                    Text(
+                                        "4K encoding is not supported on this device; 1080p is selected.",
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        fontSize = 11.sp,
+                                    )
+                                }
+                                Text(
+                                    "Export bitrate",
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    fontSize = 11.sp,
+                                )
+                                listOf(6_000_000, 12_000_000, 24_000_000).forEach { rate ->
+                                    Row(
+                                        modifier =
+                                            Modifier
+                                                .fillMaxWidth()
+                                                .selectable(
+                                                    selected = exportBitRate == rate,
+                                                    onClick = { exportBitRate = rate },
+                                                    role = Role.RadioButton,
+                                                ),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        RadioButton(
                                             selected = exportBitRate == rate,
-                                            onClick = { exportBitRate = rate },
-                                            role = Role.RadioButton,
-                                        ),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                RadioButton(
-                                    selected = exportBitRate == rate,
-                                    onClick = null,
-                                )
-                                Text("${rate / 1_000_000} Mbps")
+                                            onClick = null,
+                                        )
+                                        Text("${rate / 1_000_000} Mbps")
+                                    }
+                                }
                             }
-                        }
-                    }
-                },
-                confirmButton = {
-                    TextButton(onClick = { showSettings = false }) {
-                        Text("Done")
-                    }
-                },
-            )
+                        },
+                        confirmButton = {
+                            TextButton(onClick = { showSettings = false }) {
+                                Text("Done")
+                            }
+                        },
+                    )
+                }
+            }
         }
     }
 }
@@ -2045,80 +2835,6 @@ private fun RecoverySummary(inspection: DirtyRenderLock.Inspection?) {
 }
 
 @Composable
-private fun SectionLabel(
-    text: String,
-    modifier: Modifier = Modifier,
-) {
-    Text(
-        text = text,
-        color = StudioMuted,
-        fontSize = 11.sp,
-        modifier = modifier,
-    )
-}
-
-@Composable
-private fun StatusLine(
-    text: String,
-    color: Color,
-) {
-    Text(
-        text = text,
-        color = color,
-        fontSize = 12.sp,
-        lineHeight = 16.sp,
-    )
-}
-
-private fun HardwareTier.displayName(): String =
-    when (this) {
-        HardwareTier.TIER_1 -> "TIER 1 · flagship"
-        HardwareTier.TIER_2 -> "TIER 2 · mainstream"
-        HardwareTier.TIER_3 -> "TIER 3 · low-RAM"
-    }
-
-private fun DeviceCapabilityProfile.capabilityLine(): String =
-    buildString {
-        append(maxHwDecoders)
-        append(" hw decoders · ")
-        append(if (supportsRgba16f) "RGBA16F" else "RGBA8 only")
-        append(if (supportsAhbZeroCopy) " · AHB zero-copy" else " · FBO-copy fallback")
-        append(" · max ")
-        append(maxTextureSize)
-        append("px")
-    }
-
-@Composable
-private fun ModuleRow(module: StudioModule) {
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        Box(
-            modifier =
-                Modifier
-                    .size(10.dp)
-                    .clip(CircleShape)
-                    .background(StudioAccent),
-        )
-        Column {
-            Text(
-                text = module.name,
-                color = StudioText,
-                fontSize = 14.sp,
-                fontWeight = FontWeight.SemiBold,
-            )
-            Text(
-                text = module.description,
-                color = StudioMuted,
-                fontSize = 11.sp,
-                lineHeight = 14.sp,
-            )
-        }
-    }
-}
-
-@Composable
 private fun EqRow(
     label: String,
     valueDb: Float,
@@ -2131,7 +2847,7 @@ private fun EqRow(
         Text(label, modifier = Modifier.weight(1f))
         TextButton(
             onClick = { onChange((valueDb - 1f).coerceIn(-12f, 12f)) },
-            modifier = Modifier.height(40.dp),
+            modifier = Modifier.heightIn(min = 44.dp),
         ) {
             Text("−")
         }
@@ -2142,7 +2858,7 @@ private fun EqRow(
         )
         TextButton(
             onClick = { onChange((valueDb + 1f).coerceIn(-12f, 12f)) },
-            modifier = Modifier.height(40.dp),
+            modifier = Modifier.heightIn(min = 44.dp),
         ) {
             Text("+")
         }

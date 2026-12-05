@@ -341,6 +341,7 @@ data class MediaAssetDescriptor(
     val durationUs: Long = 0L,
     val width: Int = 0,
     val height: Int = 0,
+    val rotationDegrees: Int = 0,
     val colorStandard: ColorStandard = ColorStandard.UNKNOWN,
     val colorTransfer: ColorTransfer = ColorTransfer.UNKNOWN,
     val colorRange: ColorRange = ColorRange.UNKNOWN,

@@ -5,6 +5,8 @@
 
 package com.kinetix3d.render
 
+import kotlin.math.abs
+
 /**
  * Decides when the decode thread must seek and when it should pace or drop
  * frames. Keeping this pure lets the JVM tests cover the 4K60 stutter bug
@@ -12,6 +14,7 @@ package com.kinetix3d.render
  */
 object PlaybackSeekPolicy {
     const val SEEK_THRESHOLD_US: Long = 1_000_000L
+    const val CONTINUOUS_LAG_SEEK_THRESHOLD_US: Long = 3_000_000L
     const val BACKWARD_SEEK_TOLERANCE_US: Long = 150_000L
     const val DROP_THRESHOLD_US: Long = 100_000L
     const val PLAYBACK_LEAD_US: Long = 33_000L
@@ -27,10 +30,31 @@ object PlaybackSeekPolicy {
         lastTargetUs: Long,
         playing: Boolean,
     ): Boolean {
+        if (targetUs < 0L) return false
+        if (!playing) return targetUs != lastTargetUs || decodedPtsUs < 0L
         if (decodedPtsUs < 0L) return false
-        if (!playing) return targetUs != lastTargetUs
         if (decodedPtsUs - targetUs > BACKWARD_SEEK_TOLERANCE_US) return true
-        return targetUs - decodedPtsUs > SEEK_THRESHOLD_US
+        val forwardLag = targetUs - decodedPtsUs
+        val discontinuousForwardJump =
+            lastTargetUs >= 0L && targetUs - lastTargetUs > SEEK_THRESHOLD_US
+        return if (discontinuousForwardJump) {
+            forwardLag > SEEK_THRESHOLD_US
+        } else {
+            forwardLag > CONTINUOUS_LAG_SEEK_THRESHOLD_US
+        }
+    }
+
+    fun shouldSuppressSeek(
+        targetUs: Long,
+        inFlightSeekTargetUs: Long,
+        playing: Boolean,
+    ): Boolean {
+        if (inFlightSeekTargetUs == Long.MIN_VALUE) return false
+        return if (playing) {
+            abs(targetUs - inFlightSeekTargetUs) <= SEEK_THRESHOLD_US
+        } else {
+            targetUs == inFlightSeekTargetUs
+        }
     }
 
     /** True when the decoder is too far ahead of the playback clock. */

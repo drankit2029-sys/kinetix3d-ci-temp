@@ -1,7 +1,6 @@
 package com.kinetix3d.render
 
 import kotlin.test.Test
-import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
@@ -91,8 +90,62 @@ class PlaybackSeekPolicyTest {
     }
 
     @Test
-    fun `negative decode pts never seeks`() {
-        assertFalse(PlaybackSeekPolicy.needsSeek(1L, -1L, 0L, true))
-        assertEquals(0L, PlaybackSeekPolicy.PLAYBACK_LEAD_US - 33_000L)
+    fun `boundaries and cold start and negative target`() {
+        // boundaries (backward: decoded ahead of target)
+        assertFalse(PlaybackSeekPolicy.needsSeek(1_000_000L, 1_150_000L, 1_000_000L, true)) // 150k edge
+        assertTrue(PlaybackSeekPolicy.needsSeek(1_000_000L, 1_150_001L, 1_000_000L, true))
+        // forward lag: only seek when target is > 1s ahead
+        assertFalse(PlaybackSeekPolicy.needsSeek(2_000_000L, 1_000_000L, 1_000_000L, true)) // exactly 1s
+        assertTrue(PlaybackSeekPolicy.needsSeek(2_000_001L, 1_000_000L, 1_000_000L, true))
+        assertFalse(PlaybackSeekPolicy.shouldDropFrame(900_000L, 1_000_000L)) // exactly 100k
+        assertTrue(PlaybackSeekPolicy.shouldDropFrame(899_999L, 1_000_000L))
+        assertTrue(PlaybackSeekPolicy.shouldWaitForClock(1_033_000L, 1_000_000L)) // exactly 33k
+        assertTrue(PlaybackSeekPolicy.shouldWaitForClock(1_033_001L, 1_000_000L))
+
+        // paused cold start
+        assertTrue(PlaybackSeekPolicy.needsSeek(0L, -1L, -1L, false))
+        // negative target
+        assertFalse(PlaybackSeekPolicy.needsSeek(-1L, -1L, -1L, true))
+        assertFalse(PlaybackSeekPolicy.needsSeek(-1L, 0L, 0L, false))
+    }
+
+    @Test
+    fun `shouldSuppressSeek respects playing and paused`() {
+        assertFalse(PlaybackSeekPolicy.shouldSuppressSeek(0L, Long.MIN_VALUE, true))
+        assertTrue(PlaybackSeekPolicy.shouldSuppressSeek(1_100_000L, 1_000_000L, true))
+        assertFalse(PlaybackSeekPolicy.shouldSuppressSeek(2_100_000L, 1_000_000L, true))
+        assertTrue(PlaybackSeekPolicy.shouldSuppressSeek(1_000_000L, 1_000_000L, false))
+        assertFalse(PlaybackSeekPolicy.shouldSuppressSeek(1_000_001L, 1_000_000L, false))
+    }
+
+    @Test
+    fun `continuous playback lag uses 3s threshold while discontinuous jump keeps 1s`() {
+        // Continuous playback lag of 1.5s: no seek (decoder can catch up by dropping).
+        assertFalse(
+            PlaybackSeekPolicy.needsSeek(
+                targetUs = 1_500_000L,
+                decodedPtsUs = 0L,
+                lastTargetUs = 1_484_000L,
+                playing = true,
+            ),
+        )
+        // Continuous playback lag > 3.0s: seek to recover.
+        assertTrue(
+            PlaybackSeekPolicy.needsSeek(
+                targetUs = 3_500_000L,
+                decodedPtsUs = 0L,
+                lastTargetUs = 3_484_000L,
+                playing = true,
+            ),
+        )
+        // Discontinuous forward jump of 1.5s (scrub/jump): seek.
+        assertTrue(
+            PlaybackSeekPolicy.needsSeek(
+                targetUs = 1_500_000L,
+                decodedPtsUs = 0L,
+                lastTargetUs = 0L,
+                playing = true,
+            ),
+        )
     }
 }

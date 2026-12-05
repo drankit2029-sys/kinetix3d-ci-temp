@@ -8,10 +8,13 @@
 package com.kinetix3d.studio
 
 import android.Manifest
+import android.content.Intent
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -22,28 +25,55 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
 import com.kinetix3d.platform.project.ProjectCatalog
 import com.kinetix3d.platform.project.ProjectStore
+import com.kinetix3d.ui.DebugAutomationConfig
 import com.kinetix3d.ui.KinetixStudioApp
 import com.kinetix3d.ui.demoMediaPath
 import com.kinetix3d.ui.demoProjectState
+import kotlinx.coroutines.flow.MutableStateFlow
 import java.io.File
 
 class MainActivity : ComponentActivity() {
+    private val debugAutomationState = MutableStateFlow<DebugAutomationConfig?>(null)
+    private val isDebuggable: Boolean
+        get() = (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+
+    override fun onResume() {
+        super.onResume()
+        (application as KinetixApplication).proxyPreemptionController.onForegroundResumed()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (isDebuggable) {
+            debugAutomationState.value = parseDebugAutomation(intent)
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge()
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+        )
+        if (isDebuggable) {
+            debugAutomationState.value = parseDebugAutomation(intent)
+        }
 
         val kinetix = application as KinetixApplication
         setContent {
             val deviceProfile by kinetix.deviceProfile.collectAsState()
             val renderGuard by kinetix.renderGuard.collectAsState()
             val exportState by ExportForegroundService.state.collectAsState()
+            val debugAutomation by debugAutomationState.collectAsState()
             val context = LocalContext.current
-            var activeProjectId by remember { mutableStateOf("demo") }
+            var activeProjectId by rememberSaveable { mutableStateOf("demo") }
             val projectStore =
                 remember(activeProjectId) {
                     ProjectStore.create(context.applicationContext, activeProjectId)
@@ -85,7 +115,35 @@ class MainActivity : ComponentActivity() {
                     projects = catalog.list()
                     activeProjectId = projectId
                 },
+                decoderPool = kinetix.decoderPool,
+                onRegisterRenderView = kinetix.proxyPreemptionController::registerRenderView,
+                onUnregisterRenderView = kinetix.proxyPreemptionController::unregisterRenderView,
+                onRegisterProxyWorker = kinetix.proxyPreemptionController::registerProxyWorker,
+                onUnregisterProxyWorker = kinetix.proxyPreemptionController::unregisterProxyWorker,
+                canStartProxy = kinetix.proxyPreemptionController::canStartProxy,
+                debugAutomation = debugAutomation,
             )
         }
+    }
+
+    private fun parseDebugAutomation(intent: Intent): DebugAutomationConfig? {
+        val importPath = intent.getStringExtra("kinetix_import_path")
+        val autoPlay = intent.getBooleanExtra("kinetix_autoplay", false)
+        val fullscreen = intent.getBooleanExtra("kinetix_fullscreen", false)
+        val exportInUs = intent.getLongExtra("kinetix_export_in_us", -1L)
+        val exportOutUs = intent.getLongExtra("kinetix_export_out_us", -1L)
+        val cancelAfterMs = intent.getLongExtra("kinetix_cancel_after_ms", -1L)
+        val hasAny =
+            importPath != null || autoPlay || fullscreen || exportInUs >= 0L || exportOutUs >= 0L || cancelAfterMs >= 0L
+        if (!hasAny) return null
+        return DebugAutomationConfig(
+            importPath = importPath,
+            autoPlay = autoPlay,
+            fullscreen = fullscreen,
+            exportInUs = exportInUs,
+            exportOutUs = exportOutUs,
+            cancelAfterMs = cancelAfterMs,
+            nonce = System.nanoTime(),
+        )
     }
 }

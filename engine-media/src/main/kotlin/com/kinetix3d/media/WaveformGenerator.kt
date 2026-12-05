@@ -10,7 +10,37 @@ import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.util.Log
+import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import kotlin.math.abs
+
+object PeaksCacheCodec {
+    private const val MAGIC = 0x4B504B31 // "KPK1"
+    private const val VERSION = 1
+
+    fun encode(peaks: FloatArray): ByteArray {
+        val buf = ByteBuffer.allocate(12 + peaks.size * 4).order(ByteOrder.BIG_ENDIAN)
+        buf.putInt(MAGIC)
+        buf.putInt(VERSION)
+        buf.putInt(peaks.size)
+        for (p in peaks) buf.putFloat(p)
+        return buf.array()
+    }
+
+    fun decode(bytes: ByteArray, expectedBuckets: Int): FloatArray? {
+        if (bytes.size < 12) return null
+        val buf = ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN)
+        val magic = buf.int
+        val version = buf.int
+        val count = buf.int
+        if (magic != MAGIC || version != VERSION || count != expectedBuckets) return null
+        if (bytes.size < 12 + count * 4) return null
+        val out = FloatArray(count)
+        for (i in 0 until count) out[i] = buf.float
+        return out
+    }
+}
 
 object WaveformGenerator {
     fun generate(
@@ -74,9 +104,15 @@ object WaveformGenerator {
                 val outputIndex = decoder.dequeueOutputBuffer(info, DEQUEUE_TIMEOUT_US)
                 if (outputIndex >= 0) {
                     val buffer = decoder.getOutputBuffer(outputIndex)
-                    if (buffer != null && info.size > 0) {
-                        val samples = ShortArray(info.size / 2)
-                        buffer.asShortBuffer().get(samples)
+                    val byteCount = (info.size / 2) * 2
+                    if (buffer != null && byteCount > 0) {
+                        val slice =
+                            buffer.duplicate().apply {
+                                position(info.offset)
+                                limit(info.offset + byteCount)
+                            }.slice().order(ByteOrder.nativeOrder())
+                        val samples = ShortArray(byteCount / 2)
+                        slice.asShortBuffer().get(samples)
                         val bucket =
                             ((info.presentationTimeUs.toDouble() / durationUs) * count)
                                 .toInt()
@@ -98,6 +134,33 @@ object WaveformGenerator {
             runCatching { codec?.stop() }
             runCatching { codec?.release() }
             runCatching { extractor?.release() }
+        }
+        return peaks
+    }
+
+    fun generateOrLoadCached(
+        path: String,
+        fastFingerprint: String?,
+        cacheDir: File,
+        buckets: Int,
+    ): FloatArray {
+        val count = buckets.coerceAtLeast(1)
+        runCatching { cacheDir.mkdirs() }
+        val key = (fastFingerprint?.takeIf { it.isNotBlank() } ?: path.hashCode().toString()) + "_${count}.peaks"
+        val file = File(cacheDir, key)
+        if (file.isFile) {
+            val decoded = runCatching { PeaksCacheCodec.decode(file.readBytes(), count) }.getOrNull()
+            if (decoded != null) return decoded
+        }
+        val peaks = generate(path, count)
+        runCatching {
+            val tmp = File(cacheDir, "$key.tmp")
+            tmp.writeBytes(PeaksCacheCodec.encode(peaks))
+            if (file.exists()) file.delete()
+            if (!tmp.renameTo(file)) {
+                file.writeBytes(PeaksCacheCodec.encode(peaks))
+                tmp.delete()
+            }
         }
         return peaks
     }

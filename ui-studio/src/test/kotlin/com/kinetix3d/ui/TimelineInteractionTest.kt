@@ -117,4 +117,64 @@ class TimelineInteractionTest {
         assertEquals(5_000_000L, xToUs(500f, widthPx, durationUs))
         assertEquals(10_000_000L, xToUs(1100f, widthPx, durationUs))
     }
+
+    @Test
+    fun `hit test works with rulerPx 0 for split tracks pane`() {
+        val multi =
+            TimelineProjectUi(
+                name = "Multi",
+                durationUs = 10_000_000L,
+                tracks =
+                    listOf(
+                        TimelineTrackUi("V1", "VIDEO", listOf(TimelineClipUi("a", "A", 0L, 2_000_000L, Color.Blue))),
+                        TimelineTrackUi(
+                            "V2",
+                            "VIDEO",
+                            listOf(TimelineClipUi("b", "B", 1_000_000L, 2_000_000L, Color.Red)),
+                        ),
+                    ),
+            )
+        // y=10 is inside first track when rulerPx=0 and trackPx=44
+        val hitA = hitTestClip(100f, 10f, multi, 1000f, 0f, 44f, 10_000_000L)
+        assertEquals("a", hitA?.id)
+        // y=50 is inside second track
+        val hitB = hitTestClip(150f, 50f, multi, 1000f, 0f, 44f, 10_000_000L)
+        assertEquals("b", hitB?.id)
+        // negative y is rejected cleanly
+        assertNull(hitTestClip(100f, -1f, multi, 1000f, 0f, 44f, 10_000_000L))
+        // edge hit works with rulerPx=0
+        val edge = hitTestClipEdge(100f, 50f, multi, 1000f, 0f, 44f, 10_000_000L, 24f)
+        assertEquals(ClipEdge.START, edge?.edge)
+        assertEquals("b", edge?.clip?.id)
+    }
+
+    @Test
+    fun `marker hit uses 16dp threshold`() {
+        val markers = listOf(TimelineMarker("m1", 2_000_000L))
+        // 15px away should hit with 16dp threshold
+        assertEquals("m1", hitTestMarker(215f, 10f, markers, widthPx, 28f, durationUs, MARKER_HIT_DP)?.markerId)
+        // 20px away should miss
+        assertNull(hitTestMarker(220f, 10f, markers, widthPx, 28f, durationUs, MARKER_HIT_DP))
+    }
+
+    @Test
+    fun `xToUs uses measured viewport width`() {
+        // measured viewport width = 800px representing 10s => 500px is 6.25s
+        assertEquals(6_250_000L, xToUs(500f, 800f, 10_000_000L))
+    }
+
+    @Test
+    fun `auto scroll target follows playhead with margin`() {
+        val viewportWidthPx = 1000f
+        val timelineWidthPx = 5000f
+        val durationUs = 10_000_000L
+        val playheadUs = 6_000_000L
+        val playheadPx = (playheadUs.toFloat() / durationUs) * timelineWidthPx
+        val margin = viewportWidthPx * 0.2f
+        val curScroll = 0
+        val shouldScroll = playheadPx < curScroll + margin || playheadPx > curScroll + viewportWidthPx - margin
+        assertTrue(shouldScroll)
+        val target = (playheadPx - viewportWidthPx / 2f).toInt().coerceAtLeast(0)
+        assertEquals(2500, target)
+    }
 }

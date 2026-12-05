@@ -15,10 +15,12 @@ import android.opengl.GLES11Ext
 import android.opengl.GLES20
 import android.util.Log
 import android.view.Surface
+import com.kinetix3d.media.DecoderPool
 import java.io.File
 
 class SynchronousVideoSource(
     private val path: String,
+    private val decoderPool: DecoderPool? = null,
 ) : SourceTexture {
     override var textureId = 0
         private set
@@ -29,6 +31,7 @@ class SynchronousVideoSource(
     private var surface: Surface? = null
     private var extractor: MediaExtractor? = null
     private var codec: MediaCodec? = null
+    private var lease: DecoderPool.Lease? = null
     private var inputDone = false
     private var outputDone = false
     private var currentPtsUs = -1L
@@ -71,6 +74,16 @@ class SynchronousVideoSource(
             val outputSurface = Surface(st)
             surface = outputSurface
             val mime = format.getString(MediaFormat.KEY_MIME) ?: return false
+            if (decoderPool != null) {
+                lease = decoderPool.acquire(path)
+                if (lease == null) {
+                    Log.w(TAG, "decoder pool exhausted for $path")
+                    mediaExtractor.release()
+                    outputSurface.release()
+                    st.release()
+                    return false
+                }
+            }
             val decoder = MediaCodec.createDecoderByType(mime)
             extractor = mediaExtractor
             codec = decoder
@@ -130,8 +143,11 @@ class SynchronousVideoSource(
                 val outputIndex = decoder.dequeueOutputBuffer(info, DEQUEUE_TIMEOUT_US)
                 when {
                     outputIndex >= 0 -> {
-                        decoder.releaseOutputBuffer(outputIndex, true)
-                        outputPts = info.presentationTimeUs
+                        val hasData = info.size > 0
+                        decoder.releaseOutputBuffer(outputIndex, hasData)
+                        if (hasData) {
+                            outputPts = info.presentationTimeUs
+                        }
                         if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) outputDone = true
                     }
 
@@ -162,6 +178,8 @@ class SynchronousVideoSource(
         runCatching { codec?.stop() }
         runCatching { codec?.release() }
         codec = null
+        lease?.let { decoderPool?.release(it) }
+        lease = null
         runCatching { surface?.release() }
         surface = null
         runCatching { surfaceTexture?.release() }
