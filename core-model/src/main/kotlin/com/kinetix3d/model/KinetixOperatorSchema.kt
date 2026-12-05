@@ -789,6 +789,24 @@ object KinetixOperatorCatalog {
             displayName = "Polygon",
             category = OperatorCategory.GEOMETRY,
             sockets = listOf(imageOut),
+            modes =
+                listOf(
+                    ModeSpec(
+                        "fill",
+                        "Fill",
+                        visibleParams = listOf("vertices", "feather", "cornerRadius", "booleanOp"),
+                    ),
+                    ModeSpec(
+                        "mask",
+                        "Mask",
+                        visibleParams = listOf("vertices", "feather", "cornerRadius", "booleanOp"),
+                    ),
+                    ModeSpec(
+                        "stroke",
+                        "Stroke",
+                        visibleParams = listOf("vertices", "feather", "cornerRadius", "strokeWidth", "booleanOp"),
+                    ),
+                ),
             params =
                 listOf(
                     ParamSpec.SplineVerticesParam("vertices", "Vertices", maxVertices = 256, closed = true),
@@ -810,9 +828,19 @@ object KinetixOperatorCatalog {
                         step = 0.001f,
                         unit = UnitType.COMP_HEIGHT_NORM,
                     ),
+                    ParamSpec.FloatParam(
+                        "strokeWidth",
+                        "Stroke Width",
+                        default = 0.01f,
+                        min = 0f,
+                        max = 0.12f,
+                        step = 0.001f,
+                        unit = UnitType.COMP_HEIGHT_NORM,
+                    ),
+                    ParamSpec.IntParam("booleanOp", "Boolean Op", default = 0, min = 0, max = 4),
                 ),
             tiling = TilingCapability.LocalNeighborhood(0.24f),
-            searchSynonyms = listOf("polygon", "mask", "shape", "bezier", "feather"),
+            searchSynonyms = listOf("polygon", "mask", "shape", "bezier", "feather", "boolean"),
         )
 
     val followPath =
@@ -821,15 +849,45 @@ object KinetixOperatorCatalog {
             displayName = "Follow Path",
             category = OperatorCategory.GEOMETRY,
             sockets = listOf(imageIn(), imageOut),
+            modes =
+                listOf(
+                    ModeSpec(
+                        "transform",
+                        "Transform",
+                        visibleParams = listOf("path", "progress", "loopMode", "orientToPath", "rotationOffset"),
+                    ),
+                    ModeSpec(
+                        "curve_deform",
+                        "Curve Deform",
+                        visibleParams = listOf("path", "progress", "loopMode", "deformStrength", "rotationOffset"),
+                    ),
+                ),
             params =
                 listOf(
                     ParamSpec.SplineVerticesParam("path", "Path", maxVertices = 256, closed = true),
                     ParamSpec.FloatParam("progress", "Progress", default = 0f, min = -10f, max = 10f, step = 0.001f),
                     ParamSpec.IntParam("loopMode", "Loop Mode", default = 0, min = 0, max = 3),
                     ParamSpec.BoolParam("orientToPath", "Orient to Path", default = true),
+                    ParamSpec.FloatParam(
+                        "deformStrength",
+                        "Deform Strength",
+                        default = 1f,
+                        min = 0f,
+                        max = 2f,
+                        step = 0.01f,
+                    ),
+                    ParamSpec.FloatParam(
+                        "rotationOffset",
+                        "Rotation Offset",
+                        default = 0f,
+                        min = -360f,
+                        max = 360f,
+                        step = 0.1f,
+                        unit = UnitType.DEGREES,
+                    ),
                 ),
             tiling = TilingCapability.CoordinateRemap,
-            searchSynonyms = listOf("follow path", "motion path", "orient", "spline"),
+            searchSynonyms = listOf("follow path", "motion path", "orient", "spline", "curve deform"),
         )
 
     val composite =

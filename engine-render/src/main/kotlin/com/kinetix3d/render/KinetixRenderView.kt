@@ -75,6 +75,22 @@ class KinetixRenderView
             if (ticketPosted) postDemoTicket()
         }
 
+        fun setTransientOverrides(overrides: TransientOverrideMap) {
+            renderThread.setTransientOverrides(overrides)
+        }
+
+        fun setOnionSkinConfig(config: OnionSkinConfig) {
+            renderThread.setOnionSkinConfig(config)
+        }
+
+        fun setLoupeSpec(spec: LoupeSpec) {
+            renderThread.setLoupeSpec(spec)
+        }
+
+        fun trimMemory() {
+            renderThread.trimTransientCaches()
+        }
+
         fun setProjectState(
             state: ProjectState,
             graph: NodeGraph,

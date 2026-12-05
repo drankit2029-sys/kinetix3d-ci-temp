@@ -80,6 +80,36 @@ class RenderThread(
         sharedDecoderPool = pool
     }
 
+    @Volatile private var transientOverrides: com.kinetix3d.model.TransientOverrideMap =
+        com.kinetix3d.model.TransientOverrideMap.EMPTY
+
+    @Volatile private var onionSkinConfig: OnionSkinConfig = OnionSkinConfig()
+
+    @Volatile private var loupeSpec: LoupeSpec = LoupeSpec()
+
+    fun setTransientOverrides(overrides: com.kinetix3d.model.TransientOverrideMap) {
+        transientOverrides = overrides
+        requestRender()
+    }
+
+    fun setOnionSkinConfig(config: OnionSkinConfig) {
+        onionSkinConfig = config
+        requestRender()
+    }
+
+    fun setLoupeSpec(spec: LoupeSpec) {
+        loupeSpec = spec
+        requestRender()
+    }
+
+    /** Releases transient Phase 4 caches (onion-skin rasters, etc.). Safe on render thread. */
+    fun trimTransientCaches() {
+        handler.post {
+            // Phase 4: onionSkinPass.trimCaches() + pool?.trim() when wired.
+            sharedDecoderPool?.trim()
+        }
+    }
+
     fun pauseForExport(timeoutMs: Long = 1_500L) {
         pausedForExport = true
         if (Thread.currentThread() === thread) {
