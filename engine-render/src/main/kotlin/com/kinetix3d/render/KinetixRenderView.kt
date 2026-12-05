@@ -40,6 +40,10 @@ class KinetixRenderView
         private var isPlaying = false
         private var previewScale = 0.25f
         private var overlayPtsUs = 0L
+        private var transientOverrides: TransientOverrideMap = TransientOverrideMap.EMPTY
+        private var onionSkinConfig: OnionSkinConfig = OnionSkinConfig()
+        private var loupeSpec: LoupeSpec = LoupeSpec()
+        private var polygons: Map<String, com.kinetix3d.model.PolygonShape> = emptyMap()
         private val released = AtomicBoolean(false)
 
         /** Preview telemetry callback, delivered on the UI thread. */
@@ -76,15 +80,26 @@ class KinetixRenderView
         }
 
         fun setTransientOverrides(overrides: TransientOverrideMap) {
+            transientOverrides = overrides
             renderThread.setTransientOverrides(overrides)
+            if (ticketPosted) postDemoTicket()
         }
 
         fun setOnionSkinConfig(config: OnionSkinConfig) {
+            onionSkinConfig = config
             renderThread.setOnionSkinConfig(config)
+            if (ticketPosted) postDemoTicket()
         }
 
         fun setLoupeSpec(spec: LoupeSpec) {
+            loupeSpec = spec
             renderThread.setLoupeSpec(spec)
+            if (ticketPosted) postDemoTicket()
+        }
+
+        fun setPolygons(polygons: Map<String, com.kinetix3d.model.PolygonShape>) {
+            this.polygons = polygons
+            if (ticketPosted) postDemoTicket()
         }
 
         fun trimMemory() {
@@ -177,13 +192,16 @@ class KinetixRenderView
             renderThread.setTicket(
                 RenderTicket(
                     state = state,
-                    overrides = TransientOverrideMap.EMPTY,
+                    overrides = transientOverrides,
                     ptsUs = playheadUs,
                     previewScale = previewScale,
                     generation = 1L,
                     graph = projectGraph ?: demoClipGraph(),
                     playing = isPlaying,
                     overlayPtsUs = overlayPtsUs,
+                    onionSkinConfig = onionSkinConfig,
+                    loupeSpec = loupeSpec,
+                    polygons = polygons,
                 ),
             )
         }

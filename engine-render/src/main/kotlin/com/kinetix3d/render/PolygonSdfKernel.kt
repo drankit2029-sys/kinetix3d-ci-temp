@@ -1,24 +1,192 @@
 package com.kinetix3d.render
 
-/** Phase 4 polygon SDF kernel (GPU CSG path). Minimal compile-safe skeleton. */
+import android.opengl.GLES20
+import android.opengl.GLES30
+import com.kinetix3d.model.PolygonShape
+import com.kinetix3d.model.PolygonVertex
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.FloatBuffer
+import kotlin.math.min
+
+/**
+ * Phase 4 polygon SDF kernel (GPU CSG path).
+ *
+ * Uploads flattened segments into a std140 UBO and renders via FullscreenQuadEs3.
+ */
 class PolygonSdfKernel {
     private val quad = FullscreenQuadEs3()
+    private var uboId: Int = 0
     var ready: Boolean = false
         private set
 
     fun ensureCreated(): Boolean {
         if (ready) return true
         ready = quad.create(Phase4Shaders.POLYGON_SDF_FRAG)
-        return ready
+        if (!ready) return false
+        val ids = IntArray(1)
+        GLES30.glGenBuffers(1, ids, 0)
+        uboId = ids[0]
+        val totalBytes = (MAX_SEGMENTS * 2) * 4 * 4 // 2 vec4 arrays * 256 * 16 bytes = 8192
+        GLES30.glBindBuffer(GLES30.GL_UNIFORM_BUFFER, uboId)
+        GLES30.glBufferData(GLES30.GL_UNIFORM_BUFFER, totalBytes, null, GLES20.GL_DYNAMIC_DRAW)
+        GLES30.glBindBuffer(GLES30.GL_UNIFORM_BUFFER, 0)
+        return true
     }
 
-    fun draw() {
+    fun draw(
+        shape: PolygonShape,
+        second: PolygonShape? = null,
+        width: Int = 1,
+        height: Int = 1,
+        outputFramebuffer: Int = 0,
+    ) {
         if (!ensureCreated()) return
+        val (segments, feathers) = flatten(shape)
+        val (segments2, feathers2) = if (second != null) flatten(second) else Pair(emptyList(), emptyList())
+        val segCount = min(MAX_SEGMENTS, segments.size)
+        val segCount2 = min(MAX_SEGMENTS - segCount, segments2.size)
+
+        val floats = FloatArray(MAX_SEGMENTS * 2 * 4) // segments vec4 + feathers vec4 packed as two blocks
+        // block 0: segments [0 .. MAX_SEGMENTS)
+        for (i in 0 until segCount) {
+            val s = segments[i]
+            val o = i * 4
+            floats[o + 0] = s[0]
+            floats[o + 1] = s[1]
+            floats[o + 2] = s[2]
+            floats[o + 3] = s[3]
+        }
+        val secondOffset = segCount
+        for (i in 0 until segCount2) {
+            val s = segments2[i]
+            val o = (secondOffset + i) * 4
+            floats[o + 0] = s[0]
+            floats[o + 1] = s[1]
+            floats[o + 2] = s[2]
+            floats[o + 3] = s[3]
+        }
+        // block 1: feathers [MAX_SEGMENTS .. 2*MAX_SEGMENTS)
+        val featherBase = MAX_SEGMENTS * 4
+        for (i in 0 until segCount) {
+            val f = feathers[i]
+            val o = featherBase + i * 4
+            floats[o + 0] = f[0]
+            floats[o + 1] = f[1]
+            floats[o + 2] = f[2]
+            floats[o + 3] = f[3]
+        }
+        for (i in 0 until segCount2) {
+            val f = feathers2[i]
+            val o = featherBase + (secondOffset + i) * 4
+            floats[o + 0] = f[0]
+            floats[o + 1] = f[1]
+            floats[o + 2] = f[2]
+            floats[o + 3] = f[3]
+        }
+
+        val buf: FloatBuffer =
+            ByteBuffer
+                .allocateDirect(floats.size * 4)
+                .order(ByteOrder.nativeOrder())
+                .asFloatBuffer()
+                .apply {
+                    put(floats)
+                    position(0)
+                }
+
+        GLES30.glBindBuffer(GLES30.GL_UNIFORM_BUFFER, uboId)
+        GLES30.glBufferSubData(GLES30.GL_UNIFORM_BUFFER, 0, floats.size * 4, buf)
+        val blockIndex = GLES30.glGetUniformBlockIndex(quad.programId, "PolygonData")
+        if (blockIndex >= 0) {
+            GLES30.glUniformBlockBinding(quad.programId, blockIndex, 0)
+            GLES30.glBindBufferBase(GLES30.GL_UNIFORM_BUFFER, 0, uboId)
+        }
+
+        GLES20.glUseProgram(quad.programId)
+        GLES20.glUniform1i(GLES20.glGetUniformLocation(quad.programId, "uSegmentCount"), segCount)
+        GLES20.glUniform1i(GLES20.glGetUniformLocation(quad.programId, "uSegmentCount2"), segCount2)
+        GLES20.glUniform4f(
+            GLES20.glGetUniformLocation(quad.programId, "uColor"),
+            1f,
+            1f,
+            1f,
+            shape.opacity.coerceIn(0f, 1f),
+        )
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(quad.programId, "uFeather"), shape.feather.coerceAtLeast(0f))
+        GLES20.glUniform1i(GLES20.glGetUniformLocation(quad.programId, "uMode"), 0) // fill default
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(quad.programId, "uStrokeWidth"), 0.01f)
+        GLES20.glUniform1i(GLES20.glGetUniformLocation(quad.programId, "uUseSecond"), if (segCount2 > 0) 1 else 0)
+        GLES20.glUniform1i(GLES20.glGetUniformLocation(quad.programId, "uCsgOp"), shape.booleanOp.ordinal)
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, outputFramebuffer)
+        GLES20.glViewport(0, 0, width, height)
         quad.draw()
+        GLES30.glBindBufferBase(GLES30.GL_UNIFORM_BUFFER, 0, 0)
+        GLES30.glBindBuffer(GLES30.GL_UNIFORM_BUFFER, 0)
     }
 
     fun release() {
+        if (uboId != 0) {
+            GLES30.glDeleteBuffers(1, intArrayOf(uboId), 0)
+            uboId = 0
+        }
         quad.release()
         ready = false
+    }
+
+    private fun flatten(shape: PolygonShape): Pair<List<FloatArray>, List<FloatArray>> {
+        val verts = shape.vertices
+        if (verts.size < 2) return Pair(emptyList(), emptyList())
+        val segs = ArrayList<FloatArray>(verts.size * 4)
+        val feathers = ArrayList<FloatArray>(verts.size * 4)
+        val count = verts.size
+        val last = if (shape.closed) count else count - 1
+        for (i in 0 until last) {
+            val a = verts[i]
+            val b = verts[(i + 1) % count]
+            appendSegment(segs, feathers, a, b, shape.feather)
+        }
+        return Pair(segs.take(MAX_SEGMENTS), feathers.take(MAX_SEGMENTS))
+    }
+
+    private fun appendSegment(
+        segs: MutableList<FloatArray>,
+        feathers: MutableList<FloatArray>,
+        a: PolygonVertex,
+        b: PolygonVertex,
+        defaultFeather: Float,
+    ) {
+        val hasCurve = (a.outX != 0f || a.outY != 0f || b.inX != 0f || b.inY != 0f)
+        if (!hasCurve) {
+            segs += floatArrayOf(a.x, a.y, b.x, b.y)
+            val fa = defaultFeather
+            val fb = defaultFeather
+            feathers += floatArrayOf(fa, fb, 0f, 0f)
+        } else {
+            val steps = 8
+            var px = a.x
+            var py = a.y
+            val c1x = a.x + a.outX
+            val c1y = a.y + a.outY
+            val c2x = b.x + b.inX
+            val c2y = b.y + b.inY
+            val fa = defaultFeather
+            val fb = defaultFeather
+            for (s in 1..steps) {
+                val t = s.toFloat() / steps
+                val mt = 1f - t
+                val x = mt * mt * mt * a.x + 3 * mt * mt * t * c1x + 3 * mt * t * t * c2x + t * t * t * b.x
+                val y = mt * mt * mt * a.y + 3 * mt * mt * t * c1y + 3 * mt * t * t * c2y + t * t * t * b.y
+                val t0 = (s - 1).toFloat() / steps
+                segs += floatArrayOf(px, py, x, y)
+                feathers += floatArrayOf(fa + (fb - fa) * t0, fa + (fb - fa) * t, 0f, 0f)
+                px = x
+                py = y
+            }
+        }
+    }
+
+    companion object {
+        const val MAX_SEGMENTS = 256
     }
 }
