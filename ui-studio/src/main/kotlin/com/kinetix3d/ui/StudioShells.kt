@@ -6,11 +6,10 @@
 package com.kinetix3d.ui
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
@@ -26,6 +25,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
+import com.kinetix3d.ui.theme.ObsidianHairline
 
 @Composable
 fun StudioShellRouter(
@@ -87,6 +87,16 @@ fun StudioShellRouter(
 }
 
 @Composable
+private fun VDivider(modifier: Modifier = Modifier) {
+    Box(modifier.fillMaxHeight().width(1.dp).background(ObsidianHairline))
+}
+
+@Composable
+private fun HDivider(modifier: Modifier = Modifier) {
+    Box(modifier.fillMaxWidth().height(1.dp).background(ObsidianHairline))
+}
+
+@Composable
 fun CompactLandscapeShell(
     focusMode: StudioFocusMode,
     compactChrome: Boolean,
@@ -112,12 +122,14 @@ fun CompactLandscapeShell(
                     .weight(0.52f)
                     .fillMaxHeight(),
             )
+            VDivider()
             sidePanelSlot(
                 Modifier
                     .weight(0.48f)
                     .fillMaxHeight(),
             )
         }
+        HDivider()
         timelineSlot(
             Modifier
                 .fillMaxWidth()
@@ -143,11 +155,13 @@ fun CompactPortraitShell(
                 .fillMaxWidth()
                 .height(44.dp),
         )
+        HDivider()
         previewSlot(
             Modifier
                 .fillMaxWidth()
                 .weight(previewWeight),
         )
+        HDivider()
         telemetrySlot(Modifier.fillMaxWidth())
         timelineSlot(
             Modifier
@@ -167,6 +181,7 @@ fun MediumFoldableShell(
 ) {
     Column(modifier = Modifier.fillMaxSize()) {
         topBarSlot(Modifier.fillMaxWidth().height(44.dp))
+        HDivider()
         Row(
             modifier =
                 Modifier
@@ -178,12 +193,17 @@ fun MediumFoldableShell(
                     .weight(0.58f)
                     .fillMaxHeight(),
             )
+            // Static 16.dp center spacer (zero androidx.window dep) + 1.dp hairline dividers on both panes.
+            VDivider()
+            Spacer(Modifier.width(16.dp).fillMaxHeight().background(Color(0xFF0D1016)))
+            VDivider()
             sidePanelSlot(
                 Modifier
                     .weight(0.42f)
                     .fillMaxHeight(),
             )
         }
+        HDivider()
         timelineSlot(
             Modifier
                 .fillMaxWidth()
@@ -202,6 +222,7 @@ fun ExpandedDesktopShell(
 ) {
     Column(modifier = Modifier.fillMaxSize()) {
         topBarSlot(Modifier.fillMaxWidth().height(44.dp))
+        HDivider()
         Row(
             modifier =
                 Modifier
@@ -213,17 +234,20 @@ fun ExpandedDesktopShell(
                     .width(240.dp)
                     .fillMaxHeight(),
             )
+            VDivider()
             previewSlot(
                 Modifier
                     .weight(1f)
                     .fillMaxHeight(),
             )
+            VDivider()
             sidePanelSlot(
                 Modifier
                     .width(280.dp)
                     .fillMaxHeight(),
             )
         }
+        HDivider()
         timelineSlot(
             Modifier
                 .fillMaxWidth()

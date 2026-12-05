@@ -62,6 +62,7 @@ class RenderThread(
     private var emaFrameNanos = 0.0
     private var emaFps = 0.0
     private var lastStatsPostNanos = 0L
+    private var totalRenderedFrames = 0L
 
     @Volatile
     private var statsListener: ((RenderStats) -> Unit)? = null
@@ -364,6 +365,7 @@ class RenderThread(
     ) {
         val now = System.nanoTime()
         val frameNanos = (now - startNanos).coerceAtLeast(0L)
+        totalRenderedFrames++
         emaFrameNanos =
             if (emaFrameNanos == 0.0) {
                 frameNanos.toDouble()
@@ -378,6 +380,12 @@ class RenderThread(
         lastRenderNanos = now
         if (now - lastStatsPostNanos < STATS_INTERVAL_NANOS) return
         lastStatsPostNanos = now
+        Log.d(
+            "KinetixRenderStats",
+            "frames=$totalRenderedFrames fps=${String.format(java.util.Locale.US, "%.1f", emaFps)} " +
+                "frameMs=${String.format(java.util.Locale.US, "%.2f", emaFrameNanos / 1_000_000.0)} " +
+                "tiles=${plan?.tiles?.size ?: 0}",
+        )
         statsListener?.invoke(
             RenderStats(
                 fps = emaFps.toFloat(),

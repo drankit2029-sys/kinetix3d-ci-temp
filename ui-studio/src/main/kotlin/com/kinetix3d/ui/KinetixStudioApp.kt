@@ -30,8 +30,10 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.absoluteOffset
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -47,9 +49,7 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -133,6 +133,22 @@ import com.kinetix3d.render.demoClipGraph
 import com.kinetix3d.render.demoCompositeGraph
 import com.kinetix3d.render.demoEffectsGraph
 import com.kinetix3d.render.demoKernelGraph
+import com.kinetix3d.ui.theme.InkPrimary
+import com.kinetix3d.ui.theme.InkSecondary
+import com.kinetix3d.ui.theme.KinetixAmber
+import com.kinetix3d.ui.theme.KinetixCyan
+import com.kinetix3d.ui.theme.KinetixOnCyan
+import com.kinetix3d.ui.theme.KinetixTheme
+import com.kinetix3d.ui.theme.ObsidianCanvas
+import com.kinetix3d.ui.theme.ObsidianCard
+import com.kinetix3d.ui.theme.ObsidianDialog
+import com.kinetix3d.ui.theme.ObsidianHairline
+import com.kinetix3d.ui.theme.ObsidianIconButton
+import com.kinetix3d.ui.theme.ObsidianPanel
+import com.kinetix3d.ui.theme.ObsidianPillBadge
+import com.kinetix3d.ui.theme.ObsidianSegmentedBar
+import com.kinetix3d.ui.theme.PreviewTelemetryPill
+import com.kinetix3d.ui.theme.StudioIcons
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -140,6 +156,7 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Locale
 import kotlin.math.roundToInt
+import androidx.compose.foundation.shape.RoundedCornerShape as RShape
 import com.kinetix3d.ai.ModuleInfo as EngineAi
 import com.kinetix3d.evaluator.ModuleInfo as CoreEvaluator
 import com.kinetix3d.media.ModuleInfo as EngineMedia
@@ -147,11 +164,11 @@ import com.kinetix3d.model.ModuleInfo as CoreModel
 import com.kinetix3d.platform.ModuleInfo as CorePlatformApi
 import com.kinetix3d.render.ModuleInfo as EngineRender
 
-internal val StudioBackground = Color(0xFF10141B)
-internal val StudioAccent = Color(0xFF38E1C6)
-internal val StudioMuted = Color(0xFF8A94A3)
-internal val StudioText = Color(0xFFE7ECF3)
-private val StudioWarning = Color(0xFFFFB454)
+internal val StudioBackground = ObsidianCanvas
+internal val StudioAccent = KinetixCyan
+internal val StudioMuted = InkSecondary
+internal val StudioText = InkPrimary
+private val StudioWarning = KinetixAmber
 
 private const val EXPORT_DEMO_US = 3_000_000L
 private const val KEY_SEEK_STEP_US = 500_000L
@@ -1528,7 +1545,7 @@ fun KinetixStudioApp(
         }
     }
 
-    MaterialTheme {
+    KinetixTheme {
         Scaffold(
             modifier = Modifier.fillMaxSize(),
             containerColor = StudioBackground,
@@ -1671,46 +1688,92 @@ fun KinetixStudioApp(
                     }
                     val topBar: @Composable (Modifier) -> Unit = { mod ->
                         Row(
-                            modifier = mod.fillMaxWidth(),
+                            modifier = mod.fillMaxWidth().padding(horizontal = 10.dp),
                             verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            Text(
-                                text = "Kinetix3D",
-                                color = StudioText,
-                                fontSize = 20.sp,
-                                fontWeight = FontWeight.Bold,
+                            Row(
                                 modifier = Modifier.weight(1f),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Text(
+                                    text = "Kinetix3D",
+                                    color = KinetixCyan,
+                                    fontSize = 18.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                )
+                                Box(
+                                    modifier =
+                                        Modifier
+                                            .background(ObsidianCard, RoundedCornerShape(999.dp))
+                                            .border(1.dp, ObsidianHairline, RoundedCornerShape(999.dp))
+                                            .clickable { showProjects = true }
+                                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                                ) {
+                                    Text(
+                                        text = "${demoState.activeComposition().name} ▾",
+                                        color = InkPrimary,
+                                        fontSize = 11.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                            ObsidianIconButton(
+                                icon = StudioIcons.Undo,
+                                contentDescription = "Undo",
+                                onClick = { undo() },
+                                minTouchTarget = minTouchTarget,
+                                enabled = undoStack.isNotEmpty(),
+                                tint = InkSecondary,
                             )
-                            Text(
-                                text = demoState.activeComposition().name,
-                                color = StudioAccent,
-                                fontSize = 12.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
+                            ObsidianIconButton(
+                                icon = StudioIcons.Redo,
+                                contentDescription = "Redo",
+                                onClick = { redo() },
+                                minTouchTarget = minTouchTarget,
+                                enabled = redoStack.isNotEmpty(),
+                                tint = InkSecondary,
                             )
-                            TextButton(
-                                onClick = { showPortraitSheet = true },
-                                modifier = Modifier.heightIn(min = minTouchTarget),
-                            ) {
-                                Text("Inspector", fontSize = 11.sp)
-                            }
-                            TextButton(
-                                onClick = { previewFullscreen = true },
-                                modifier = Modifier.heightIn(min = minTouchTarget),
-                            ) {
-                                Text("Full", fontSize = 11.sp)
-                            }
-                            TextButton(
-                                onClick = { showProjects = true },
-                                modifier = Modifier.heightIn(min = minTouchTarget),
-                            ) {
-                                Text("Projects", fontSize = 11.sp)
-                            }
-                            TextButton(
+                            ObsidianIconButton(
+                                icon = StudioIcons.Settings,
+                                contentDescription = "Settings",
                                 onClick = { showSettings = true },
-                                modifier = Modifier.heightIn(min = minTouchTarget),
+                                minTouchTarget = minTouchTarget,
+                                tint = InkSecondary,
+                            )
+                            if (studioLayoutMode == StudioLayoutMode.COMPACT_PORTRAIT) {
+                                ObsidianIconButton(
+                                    icon = StudioIcons.Sliders,
+                                    contentDescription = "Inspector",
+                                    onClick = { showPortraitSheet = true },
+                                    minTouchTarget = minTouchTarget,
+                                    tint = InkSecondary,
+                                )
+                            }
+                            Box(
+                                modifier =
+                                    Modifier
+                                        .defaultMinSize(minHeight = minTouchTarget)
+                                        .background(KinetixCyan, RoundedCornerShape(999.dp))
+                                        .clickable {
+                                            sidePanelTab = 2
+                                            if (studioLayoutMode ==
+                                                StudioLayoutMode.COMPACT_PORTRAIT
+                                            ) {
+                                                showPortraitSheet = true
+                                            }
+                                        }.padding(horizontal = 14.dp, vertical = 8.dp),
+                                contentAlignment = Alignment.Center,
                             ) {
-                                Text("Settings", fontSize = 11.sp)
+                                Text(
+                                    "Export",
+                                    color = KinetixOnCyan,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
                             }
                         }
                     }
@@ -1736,32 +1799,30 @@ fun KinetixStudioApp(
                     }
 
                     val telemetry: @Composable (Modifier) -> Unit = { mod ->
-                        Row(mod.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                            RenderStatsBadge(statsProvider = { renderStatsState.value })
-                            Text(
-                                text =
-                                    "source: ${activeSourcePath?.let { File(it).name } ?: "procedural"}" +
-                                        if (proxyBuilding) {
-                                            " · proxy building"
-                                        } else if (activeSourcePath !=
-                                            originalSourcePath
-                                        ) {
-                                            " · PROXY"
-                                        } else {
-                                            ""
-                                        },
-                                color = StudioMuted,
-                                fontSize = 11.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f).padding(horizontal = 8.dp),
+                        Row(
+                            mod.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            // Leaf read of renderStatsState to keep KinetixRecomp == 0 at root.
+                            PreviewTelemetryPill(
+                                statsProvider = { renderStatsState.value },
+                                displayName =
+                                    activeSourcePath?.let { File(it).name.substringBeforeLast('.') } ?: "Procedural",
+                                isProxy = activeSourcePath != null && activeSourcePath != originalSourcePath,
+                                onClick = {
+                                    sidePanelTab = 3
+                                    showPortraitSheet = true
+                                },
+                                modifier = Modifier.weight(1f, fill = false),
                             )
-                            TextButton(
+                            Spacer(Modifier.weight(1f))
+                            ObsidianIconButton(
+                                icon = StudioIcons.Fullscreen,
+                                contentDescription = "Fullscreen",
                                 onClick = { previewFullscreen = true },
-                                modifier = Modifier.heightIn(min = minTouchTarget),
-                            ) {
-                                Text("Full", fontSize = 11.sp)
-                            }
+                                minTouchTarget = minTouchTarget,
+                            )
                         }
                     }
 
@@ -1771,15 +1832,13 @@ fun KinetixStudioApp(
                             mod.fillMaxSize().verticalScroll(rememberScrollState()),
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                tabTitles.forEachIndexed { index, title ->
-                                    FilterChip(
-                                        selected = sidePanelTab == index,
-                                        onClick = { sidePanelTab = index },
-                                        label = { Text(title, fontSize = 11.sp) },
-                                    )
-                                }
-                            }
+                            ObsidianSegmentedBar(
+                                items = tabTitles,
+                                selectedIndex = sidePanelTab,
+                                onSelect = { sidePanelTab = it },
+                                minTouchTarget = minTouchTarget,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
                             when (sidePanelTab) {
                                 0 -> {
                                     FxRackPanel(
@@ -2059,11 +2118,55 @@ fun KinetixStudioApp(
                         bottomSheetSlot = bottomSheet,
                         mediaPoolSlot = { mod ->
                             Column(mod.padding(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                StudioSectionTitle("Media Pool")
-                                TextButton(
-                                    onClick = { importLauncher.launch(arrayOf("video/*", "image/*")) },
-                                ) { Text("Import") }
-                                TextButton(onClick = { showMedia = true }) { Text("Open Media") }
+                                ObsidianCard {
+                                    Row(
+                                        Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        StudioSectionTitle("Media Pool", modifier = Modifier.weight(1f))
+                                        ObsidianIconButton(
+                                            icon = StudioIcons.Add,
+                                            contentDescription = "Import media",
+                                            onClick = { importLauncher.launch(arrayOf("video/*", "image/*")) },
+                                            minTouchTarget = minTouchTarget,
+                                            tint = KinetixCyan,
+                                        )
+                                        ObsidianIconButton(
+                                            icon = StudioIcons.Filmstrip,
+                                            contentDescription = "Open media pool",
+                                            onClick = { showMedia = true },
+                                            minTouchTarget = minTouchTarget,
+                                        )
+                                    }
+                                    val poolItems =
+                                        demoState.mediaPool.values
+                                            .take(8)
+                                            .toList()
+                                    if (poolItems.isEmpty()) {
+                                        Text("No media imported", color = InkSecondary, fontSize = 12.sp)
+                                    } else {
+                                        poolItems.forEach { asset ->
+                                            Row(
+                                                Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            ) {
+                                                Text(
+                                                    text = asset.displayName().substringBeforeLast('.'),
+                                                    color = InkPrimary,
+                                                    fontSize = 12.sp,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    modifier = Modifier.weight(1f),
+                                                )
+                                                ObsidianPillBadge(
+                                                    text = asset.kind.name.lowercase(Locale.US),
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         },
                     )
@@ -2092,7 +2195,7 @@ fun KinetixStudioApp(
                                 layout(w, h) {
                                     if (w > 0 && h > 0) p.place(0, 0)
                                 }
-                            },
+                            }.background(ObsidianCanvas),
                 ) {
                     AndroidView(
                         factory = { ctx ->
@@ -2106,6 +2209,7 @@ fun KinetixStudioApp(
                             }
                         },
                         update = {},
+                        // CRITICAL: never clip this SurfaceView below API 33.
                         modifier = Modifier.fillMaxSize(),
                     )
                     if (!previewFullscreen) {
@@ -2113,7 +2217,7 @@ fun KinetixStudioApp(
                             modifier =
                                 Modifier
                                     .matchParentSize()
-                                    .border(1.dp, Color(0xFF2A3442)),
+                                    .border(1.dp, ObsidianHairline),
                         )
                     }
                 }
@@ -2123,7 +2227,7 @@ fun KinetixStudioApp(
                     FullscreenExitOverlay(onExit = { previewFullscreen = false })
                 }
                 if (showShortcuts) {
-                    AlertDialog(
+                    ObsidianDialog(
                         onDismissRequest = { showShortcuts = false },
                         title = { Text("Keyboard shortcuts") },
                         text = {
@@ -2155,7 +2259,7 @@ fun KinetixStudioApp(
                     )
                 }
                 if (showMarkers) {
-                    AlertDialog(
+                    ObsidianDialog(
                         onDismissRequest = { showMarkers = false },
                         title = { Text("Markers") },
                         text = {
@@ -2190,7 +2294,7 @@ fun KinetixStudioApp(
                     )
                 }
                 if (showMedia) {
-                    AlertDialog(
+                    ObsidianDialog(
                         onDismissRequest = { showMedia = false },
                         title = { Text("Media pool") },
                         text = {
@@ -2326,7 +2430,7 @@ fun KinetixStudioApp(
                 }
                 val tagAsset = tagAssetId?.let { demoState.mediaPool[it] }
                 if (tagAsset != null) {
-                    AlertDialog(
+                    ObsidianDialog(
                         onDismissRequest = { tagAssetId = null },
                         title = { Text("Tags · ${tagAsset.kind}") },
                         text = {
@@ -2402,7 +2506,7 @@ fun KinetixStudioApp(
                     )
                 }
                 if (showProjects) {
-                    AlertDialog(
+                    ObsidianDialog(
                         onDismissRequest = { showProjects = false },
                         title = { Text("Projects") },
                         text = {
@@ -2452,7 +2556,7 @@ fun KinetixStudioApp(
                     )
                 }
                 if (showEq) {
-                    AlertDialog(
+                    ObsidianDialog(
                         onDismissRequest = { showEq = false },
                         title = { Text("Audio EQ") },
                         text = {
@@ -2479,7 +2583,7 @@ fun KinetixStudioApp(
                     )
                 }
                 if (showSettings) {
-                    AlertDialog(
+                    ObsidianDialog(
                         onDismissRequest = { showSettings = false },
                         title = { Text("Project settings") },
                         text = {
