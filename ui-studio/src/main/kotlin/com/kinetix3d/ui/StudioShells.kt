@@ -26,6 +26,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import com.kinetix3d.ui.theme.ObsidianHairline
+import com.kinetix3d.ui.theme.ObsidianPanel
+
+internal const val COMPACT_PORTRAIT_DOCK_ACTION_COUNT = 5
 
 @Composable
 fun StudioShellRouter(
@@ -40,6 +43,7 @@ fun StudioShellRouter(
     telemetrySlot: @Composable (Modifier) -> Unit = {},
     bottomSheetSlot: @Composable () -> Unit = {},
     mediaPoolSlot: @Composable (Modifier) -> Unit = {},
+    bottomDockSlot: (@Composable (Modifier) -> Unit)? = null,
 ) {
     val compactChrome = useCompactTimelineChrome(layoutMode, heightDp)
     when (layoutMode) {
@@ -62,6 +66,7 @@ fun StudioShellRouter(
                 topBarSlot = topBarSlot,
                 telemetrySlot = telemetrySlot,
                 bottomSheetSlot = bottomSheetSlot,
+                bottomDockSlot = bottomDockSlot,
             )
         }
 
@@ -147,6 +152,7 @@ fun CompactPortraitShell(
     topBarSlot: @Composable (Modifier) -> Unit,
     telemetrySlot: @Composable (Modifier) -> Unit,
     bottomSheetSlot: @Composable () -> Unit,
+    bottomDockSlot: (@Composable (Modifier) -> Unit)? = null,
 ) {
     val previewWeight = if (focusMode == StudioFocusMode.FOCUS_PREVIEW) 0.48f else 0.36f
     Column(modifier = Modifier.fillMaxSize()) {
@@ -168,6 +174,15 @@ fun CompactPortraitShell(
                 .fillMaxWidth()
                 .weight(1f - previewWeight),
         )
+        bottomDockSlot?.let { dock ->
+            HDivider()
+            dock(
+                Modifier
+                    .fillMaxWidth()
+                    .background(ObsidianPanel)
+                    .height(52.dp),
+            )
+        }
     }
     bottomSheetSlot()
 }

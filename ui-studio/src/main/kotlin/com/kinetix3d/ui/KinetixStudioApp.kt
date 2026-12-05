@@ -50,6 +50,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
+import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -149,6 +150,7 @@ import com.kinetix3d.ui.theme.ObsidianPillBadge
 import com.kinetix3d.ui.theme.ObsidianSegmentedBar
 import com.kinetix3d.ui.theme.PreviewTelemetryPill
 import com.kinetix3d.ui.theme.StudioIcons
+import com.kinetix3d.ui.theme.sanitizeTelemetryDisplayName
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -1805,11 +1807,21 @@ fun KinetixStudioApp(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             // Leaf read of renderStatsState to keep KinetixRecomp == 0 at root.
+                            val matchedAsset =
+                                demoState.mediaPool.values.firstOrNull {
+                                    (originalSourcePath != null && it.uri == originalSourcePath) ||
+                                        (activeSourcePath != null && it.proxyUri == activeSourcePath)
+                                }
+                            val rawName =
+                                matchedAsset?.displayName()
+                                    ?: originalSourcePath?.let { File(it).name }
+                                    ?: "Procedural"
+                            val cleanDisplayName = sanitizeTelemetryDisplayName(rawName)
+                            val isProxy = activeSourcePath != null && activeSourcePath != originalSourcePath
                             PreviewTelemetryPill(
                                 statsProvider = { renderStatsState.value },
-                                displayName =
-                                    activeSourcePath?.let { File(it).name.substringBeforeLast('.') } ?: "Procedural",
-                                isProxy = activeSourcePath != null && activeSourcePath != originalSourcePath,
+                                displayName = cleanDisplayName,
+                                isProxy = isProxy,
                                 onClick = {
                                     sidePanelTab = 3
                                     showPortraitSheet = true
@@ -2116,6 +2128,63 @@ fun KinetixStudioApp(
                         sidePanelSlot = sidePanel,
                         telemetrySlot = telemetry,
                         bottomSheetSlot = bottomSheet,
+                        bottomDockSlot = { mod ->
+                            Row(
+                                modifier = mod,
+                                horizontalArrangement = Arrangement.SpaceEvenly,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                @Composable
+                                fun DockAction(
+                                    label: String,
+                                    icon: androidx.compose.ui.graphics.vector.ImageVector,
+                                    onClick: () -> Unit,
+                                ) {
+                                    Column(
+                                        modifier =
+                                            Modifier
+                                                .defaultMinSize(minWidth = 44.dp, minHeight = 44.dp)
+                                                .clickable(onClick = onClick)
+                                                .padding(horizontal = 6.dp, vertical = 4.dp),
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.Center,
+                                    ) {
+                                        Icon(
+                                            imageVector = icon,
+                                            contentDescription = label,
+                                            tint = InkSecondary,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                        Text(
+                                            text = label,
+                                            color = InkSecondary,
+                                            fontSize = 9.sp,
+                                            maxLines = 1,
+                                        )
+                                    }
+                                }
+
+                                DockAction("Add", StudioIcons.Filmstrip) {
+                                    sidePanelTab = 1
+                                    showPortraitSheet = true
+                                }
+                                DockAction("Split", StudioIcons.Scissors) {
+                                    selectedClipId?.let(splitClip)
+                                        ?: activeClip?.clipId?.let(splitClip)
+                                        ?: splitAll()
+                                }
+                                DockAction("Marker", StudioIcons.MarkerFlag) {
+                                    addMarker()
+                                }
+                                DockAction("FX", StudioIcons.Sliders) {
+                                    sidePanelTab = 0
+                                    showPortraitSheet = true
+                                }
+                                DockAction("Audio", StudioIcons.DetachAudio) {
+                                    showEq = true
+                                }
+                            }
+                        },
                         mediaPoolSlot = { mod ->
                             Column(mod.padding(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                 ObsidianCard {

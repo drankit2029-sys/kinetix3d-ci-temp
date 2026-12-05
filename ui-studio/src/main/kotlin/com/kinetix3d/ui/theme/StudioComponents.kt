@@ -170,6 +170,16 @@ fun ObsidianPillBadge(
     }
 }
 
+internal fun sanitizeTelemetryDisplayName(rawName: String): String {
+    val stem = rawName.substringBeforeLast('.').trim()
+    if (stem.isEmpty()) return "Clip"
+    val hexPrefix = stem.substringBefore('_')
+    val isHashLike =
+        hexPrefix.length >= 24 &&
+            hexPrefix.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
+    return if (isHashLike) "Clip" else stem
+}
+
 @Composable
 fun PreviewTelemetryPill(
     statsProvider: () -> RenderStats,
@@ -181,8 +191,8 @@ fun PreviewTelemetryPill(
     // Read stats strictly in this leaf scope so 4Hz updates don't recompose the app root.
     val stats = statsProvider()
     val fps = stats.fps.toInt().coerceAtLeast(0)
-    val quality = if (isProxy) "PROXY" else "SRC"
-    val label = "${displayName.take(28)} · $quality · ${fps}fps"
+    val quality = if (isProxy) "PROXY" else "LIVE"
+    val label = "${displayName.take(22)} · $fps fps · $quality"
     ObsidianPillBadge(
         text = label,
         statusColor =

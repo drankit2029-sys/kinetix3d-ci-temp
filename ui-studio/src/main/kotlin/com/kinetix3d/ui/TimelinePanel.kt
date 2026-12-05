@@ -356,7 +356,6 @@ fun TimelinePanel(
                         maxLines = 1,
                         modifier = Modifier.weight(1f),
                     )
-                    TimecodeBadge(playheadUsProvider = playheadUsProvider)
                 }
             }
             Row(
@@ -641,6 +640,7 @@ fun TimelinePanel(
                         durationUs = durationUs,
                         timelineWidthPx = timelineWidthPx,
                         scrollPxProvider = { 0f },
+                        drawCap = true,
                         modifier = Modifier.matchParentSize(),
                     )
                 }
@@ -731,6 +731,8 @@ fun TimelinePanel(
                     durationUs = durationUs,
                     timelineWidthPx = timelineWidthPx,
                     scrollPxProvider = { 0f },
+                    drawCap = false,
+                    maxHeightPx = with(density) { (trackHeight * project.tracks.size).toPx() },
                     modifier = Modifier.matchParentSize(),
                 )
             }
@@ -1167,6 +1169,8 @@ private fun TimelinePlayheadOverlay(
     durationUs: Long,
     timelineWidthPx: Float,
     scrollPxProvider: () -> Float,
+    drawCap: Boolean = true,
+    maxHeightPx: Float? = null,
     modifier: Modifier = Modifier,
 ) {
     androidx.compose.foundation.layout.Spacer(
@@ -1175,26 +1179,29 @@ private fun TimelinePlayheadOverlay(
                 val px =
                     (playheadUsProvider().toFloat() / durationUs.coerceAtLeast(1L)) * timelineWidthPx -
                         scrollPxProvider()
+                val needleEndY = (maxHeightPx ?: size.height).coerceAtMost(size.height)
                 // Cyan hairline needle
                 drawLine(
                     color = KinetixCyan,
                     start = Offset(px, 0f),
-                    end = Offset(px, size.height),
+                    end = Offset(px, needleEndY),
                     strokeWidth = 1.5.dp.toPx(),
                 )
-                // Scrubber cap
-                val capW = 10.dp.toPx()
-                val capH = 12.dp.toPx()
-                val path =
-                    androidx.compose.ui.graphics.Path().apply {
-                        moveTo(px - capW / 2f, 0f)
-                        lineTo(px + capW / 2f, 0f)
-                        lineTo(px + capW / 2f, capH * 0.65f)
-                        lineTo(px, capH)
-                        lineTo(px - capW / 2f, capH * 0.65f)
-                        close()
-                    }
-                drawPath(path, color = KinetixCyan)
+                if (drawCap) {
+                    // Scrubber cap
+                    val capW = 10.dp.toPx()
+                    val capH = 12.dp.toPx()
+                    val path =
+                        androidx.compose.ui.graphics.Path().apply {
+                            moveTo(px - capW / 2f, 0f)
+                            lineTo(px + capW / 2f, 0f)
+                            lineTo(px + capW / 2f, capH * 0.65f)
+                            lineTo(px, capH)
+                            lineTo(px - capW / 2f, capH * 0.65f)
+                            close()
+                        }
+                    drawPath(path, color = KinetixCyan)
+                }
             },
     )
 }

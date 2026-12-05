@@ -15,6 +15,7 @@ import com.kinetix3d.ui.theme.ObsidianElevated
 import com.kinetix3d.ui.theme.ObsidianHairline
 import com.kinetix3d.ui.theme.ObsidianPanel
 import com.kinetix3d.ui.theme.StudioIcons
+import com.kinetix3d.ui.theme.sanitizeTelemetryDisplayName
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -99,5 +100,23 @@ class KinetixThemeAndIconsTest {
         // compact landscape is the only 32dp mode
         val compact = studioLayoutMetrics(StudioLayoutMode.COMPACT_LANDSCAPE, 360)
         assertTrue(compact.minTouchTarget.value >= 32f)
+    }
+
+    @Test
+    fun `sanitizeTelemetryDisplayName strips raw sha256 hash and preserves human names`() {
+        assertEquals(
+            "Clip",
+            sanitizeTelemetryDisplayName("b600de9382b873f506abcdef1234567890abcd_720p_30fps.mp4"),
+        )
+        assertEquals("4k30_cfr", sanitizeTelemetryDisplayName("4k30_cfr.mp4"))
+        assertEquals("Procedural", sanitizeTelemetryDisplayName("Procedural"))
+        assertEquals("Clip", sanitizeTelemetryDisplayName("   .mp4  "))
+    }
+
+    @Test
+    fun `compact portrait bottom dock has 5 actions and 44dp touch target floor`() {
+        assertEquals(5, COMPACT_PORTRAIT_DOCK_ACTION_COUNT)
+        val portrait = studioLayoutMetrics(StudioLayoutMode.COMPACT_PORTRAIT, 800)
+        assertTrue(portrait.minTouchTarget.value >= 44f)
     }
 }
