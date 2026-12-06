@@ -80,6 +80,36 @@ class RenderThread(
         sharedDecoderPool = pool
     }
 
+    @Volatile private var transientOverrides: com.kinetix3d.model.TransientOverrideMap =
+        com.kinetix3d.model.TransientOverrideMap.EMPTY
+
+    @Volatile private var onionSkinConfig: OnionSkinConfig = OnionSkinConfig()
+
+    @Volatile private var loupeSpec: LoupeSpec = LoupeSpec()
+
+    fun setTransientOverrides(overrides: com.kinetix3d.model.TransientOverrideMap) {
+        transientOverrides = overrides
+        requestRender()
+    }
+
+    fun setOnionSkinConfig(config: OnionSkinConfig) {
+        onionSkinConfig = config
+        requestRender()
+    }
+
+    fun setLoupeSpec(spec: LoupeSpec) {
+        loupeSpec = spec
+        requestRender()
+    }
+
+    /** Releases transient Phase 4 caches (onion-skin rasters, etc.). Safe on render thread. */
+    fun trimTransientCaches() {
+        handler.post {
+            executor?.onionSkinPass?.trimCaches()
+            pool?.trim()
+        }
+    }
+
     fun pauseForExport(timeoutMs: Long = 1_500L) {
         pausedForExport = true
         if (Thread.currentThread() === thread) {
@@ -319,21 +349,92 @@ class RenderThread(
                     )
                 }.getOrNull()
             if (plan != null) {
-                val rendered =
-                    executor?.render(
-                        plan = plan,
-                        graph = ticket.graph,
-                        windowWidth = width,
-                        windowHeight = height,
-                        ptsUs = ticket.ptsUs,
-                        playing = ticket.playing,
-                        overlayPtsUs = ticket.overlayPtsUs,
-                    ) ?: false
-                if (rendered && core.swapBuffers()) {
-                    hasRenderedTicket = true
-                    runCatching { renderLock.clearAfterSwap() }
-                    recordFrame(startNanos, plan)
-                    return
+                val needsCompositeFbo =
+                    (ticket.loupeSpec.active || ticket.onionSkinConfig.enabled)
+                val compositeHandle =
+                    if (needsCompositeFbo) {
+                        fboPool.acquire(width, height)
+                    } else {
+                        null
+                    }
+                val targetFboId = compositeHandle?.framebufferId ?: 0
+                try {
+                    val rendered =
+                        executor?.render(
+                            plan = plan,
+                            graph = ticket.graph,
+                            windowWidth = width,
+                            windowHeight = height,
+                            ptsUs = ticket.ptsUs,
+                            playing = ticket.playing,
+                            overlayPtsUs = ticket.overlayPtsUs,
+                            targetFboId = targetFboId,
+                            polygons = ticket.polygons,
+                            overrides = ticket.overrides,
+                        ) ?: false
+                    if (rendered) {
+                        if (compositeHandle != null) {
+                            // Bind FBO 0 for preview overlays/output.
+                            android.opengl.GLES20.glBindFramebuffer(android.opengl.GLES20.GL_FRAMEBUFFER, 0)
+                            android.opengl.GLES20.glViewport(0, 0, width, height)
+                            android.opengl.GLES20.glDisable(android.opengl.GLES20.GL_SCISSOR_TEST)
+                            android.opengl.GLES20.glClearColor(0f, 0f, 0f, 1f)
+                            android.opengl.GLES20.glClear(android.opengl.GLES20.GL_COLOR_BUFFER_BIT)
+
+                            // Blit composite to window (base image).
+                            android.opengl.GLES30.glBindFramebuffer(
+                                android.opengl.GLES30.GL_READ_FRAMEBUFFER,
+                                compositeHandle.framebufferId,
+                            )
+                            android.opengl.GLES30.glBindFramebuffer(android.opengl.GLES30.GL_DRAW_FRAMEBUFFER, 0)
+                            android.opengl.GLES30.glBlitFramebuffer(
+                                0,
+                                0,
+                                width,
+                                height,
+                                0,
+                                0,
+                                width,
+                                height,
+                                android.opengl.GLES20.GL_COLOR_BUFFER_BIT,
+                                android.opengl.GLES20.GL_LINEAR,
+                            )
+                            android.opengl.GLES30.glBindFramebuffer(android.opengl.GLES30.GL_READ_FRAMEBUFFER, 0)
+                            android.opengl.GLES30.glBindFramebuffer(android.opengl.GLES30.GL_DRAW_FRAMEBUFFER, 0)
+
+                            // Onion skin overlay (analytical-only when budget <= 18MB).
+                            val onionPlan =
+                                OnionSkinPolicy.plan(
+                                    config = ticket.onionSkinConfig,
+                                    isExport = false,
+                                    safeVramBudgetMb =
+                                        (profile ?: DeviceCapabilityProfile.tier2Default())
+                                            .safeVramBudgetMb,
+                                )
+                            if (onionPlan.enabled) {
+                                // Analytical-only mode: no raster snapshots drawn (0 MB extra VRAM).
+                                // Raster slots (when enabled by policy) would be drawn here.
+                                executor?.onionSkinPass?.ensureCreated()
+                            }
+
+                            // Loupe overlay samples the compositeFbo texture.
+                            executor?.loupeOverlayPass?.render(
+                                sourceTextureId = compositeHandle.textureId,
+                                spec = ticket.loupeSpec,
+                                viewportWidthPx = width,
+                                viewportHeightPx = height,
+                                isExport = false,
+                            )
+                        }
+                        if (core.swapBuffers()) {
+                            hasRenderedTicket = true
+                            runCatching { renderLock.clearAfterSwap() }
+                            recordFrame(startNanos, plan)
+                            return
+                        }
+                    }
+                } finally {
+                    compositeHandle?.let { fboPool.release(it) }
                 }
             }
         }

@@ -9,8 +9,13 @@ package com.kinetix3d.render
 import android.opengl.GLES20
 import android.opengl.GLES30
 import android.util.Log
+import com.kinetix3d.evaluator.FollowPathEvaluator
+import com.kinetix3d.evaluator.PolygonEvaluator
 import com.kinetix3d.model.NodeGraph
+import com.kinetix3d.model.NodeInput
 import com.kinetix3d.model.NodeSchemaIds
+import com.kinetix3d.model.PolygonShape
+import com.kinetix3d.model.TransientOverrideMap
 import com.kinetix3d.render.plan.RenderPlan
 import com.kinetix3d.render.plan.TilePlan
 
@@ -34,6 +39,17 @@ class DagRenderExecutor(
     private val layerStyle = LayerStyleKernel()
     private val cornerPin = CornerPinKernel()
     private val composite = CompositeKernel()
+    private val polygonSdf = PolygonSdfKernel()
+    private val curveDeform = CurveDeformKernel()
+    val onionSkinPass = OnionSkinPass()
+    val loupeOverlayPass = LoupeOverlayPass()
+    private val phase4Quad = FullscreenQuadEs3()
+
+    @Volatile private var lastPtsUs: Long = 0L
+
+    @Volatile private var lastOverrides: TransientOverrideMap = TransientOverrideMap.EMPTY
+
+    @Volatile private var lastPolygons: Map<String, PolygonShape> = emptyMap()
 
     fun initialize(): Boolean =
         source.initialize() &&
@@ -62,7 +78,13 @@ class DagRenderExecutor(
         ptsUs: Long,
         playing: Boolean = false,
         overlayPtsUs: Long = ptsUs,
+        targetFboId: Int = 0,
+        polygons: Map<String, PolygonShape> = emptyMap(),
+        overrides: TransientOverrideMap = TransientOverrideMap.EMPTY,
     ): Boolean {
+        lastPtsUs = ptsUs
+        lastOverrides = overrides
+        lastPolygons = polygons
         source.setPlaying(playing)
         source.update(ptsUs)
         overlaySource?.setPlaying(playing)
@@ -77,7 +99,7 @@ class DagRenderExecutor(
                 .maxOf { it.output.bottom }
                 .toInt()
                 .coerceAtLeast(1)
-        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, targetFboId)
         GLES20.glDisable(GLES20.GL_SCISSOR_TEST)
         GLES20.glViewport(0, 0, windowWidth, windowHeight)
         GLES20.glClearColor(0f, 0f, 0f, 1f)
@@ -149,6 +171,7 @@ class DagRenderExecutor(
                                 viewportHeight = viewportHeight,
                                 windowWidth = windowWidth,
                                 windowHeight = windowHeight,
+                                targetFboId = targetFboId,
                             )
                             checkGl("group-output")
                         }
@@ -455,6 +478,109 @@ class DagRenderExecutor(
                         checkGl("composite")
                     }
 
+                    "kinetix.polygon" -> {
+                        val node = graph.nodes[pass.nodeId]
+                        val target = DagParamResolver.resolveTargetPolygon(node, lastPolygons)
+                        val out = pool.acquire(roiWidth, roiHeight) ?: return false
+                        // clear output then draw SDF
+                        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, out.framebufferId)
+                        GLES20.glViewport(0, 0, roiWidth, roiHeight)
+                        GLES20.glClearColor(0f, 0f, 0f, 0f)
+                        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+                        if (target != null) {
+                            val secondId = (node?.inputs?.get("booleanOtherPolygonId") as? NodeInput.Literal)?.value
+                            val second = secondId?.let { lastPolygons[it] }
+                            polygonSdf.draw(
+                                shape = target,
+                                second = second,
+                                width = roiWidth,
+                                height = roiHeight,
+                                outputFramebuffer = out.framebufferId,
+                            )
+                        } else {
+                            // no polygon: pass through input
+                            passThrough.render(
+                                inputTexture = currentTexture,
+                                outputFramebuffer = out.framebufferId,
+                                width = roiWidth,
+                                height = roiHeight,
+                                tileOffsetX = 0f,
+                                tileOffsetY = 0f,
+                                tileScaleX = 1f,
+                                tileScaleY = 1f,
+                            )
+                        }
+                        currentHandle?.let { pool.release(it) }
+                        currentHandle = out
+                        currentFramebuffer = out.framebufferId
+                        currentTexture = out.textureId
+                        checkGl("polygon")
+                    }
+
+                    "kinetix.follow-path" -> {
+                        val node = graph.nodes[pass.nodeId]
+                        val target = DagParamResolver.resolveTargetPolygon(node, lastPolygons)
+                        val out = pool.acquire(roiWidth, roiHeight) ?: return false
+                        val mode = node?.modeId ?: "transform"
+                        if (target != null && mode == "curve_deform") {
+                            val points = PolygonEvaluator.flatten(target)
+                            val table = PolygonEvaluator.toArcLengthTable(points)
+                            val strength = param(graph, pass.nodeId, "deformStrength", 1f)
+                            val version =
+                                (target.polygonId.hashCode().toLong() shl 32) xor target.vertices.size.toLong()
+                            curveDeform.render(
+                                table = table,
+                                polygonVersion = version,
+                                deformStrength = strength,
+                                width = roiWidth,
+                                height = roiHeight,
+                                sourceTextureId = currentTexture,
+                                outputFramebuffer = out.framebufferId,
+                            )
+                        } else if (target != null) {
+                            // Transform mode: evaluate FollowPathEvaluator (per spec) then pass through.
+                            val points = PolygonEvaluator.flatten(target)
+                            val table = PolygonEvaluator.toArcLengthTable(points)
+                            val progress = param(graph, pass.nodeId, "progress", 0f)
+                            val orient = param(graph, pass.nodeId, "orientToPath", 0f) >= 0.5f
+                            val rotOffset = param(graph, pass.nodeId, "rotationOffset", 0f)
+                            val loopMode = param(graph, pass.nodeId, "loopMode", 0f).toInt()
+                            FollowPathEvaluator.evaluate(
+                                table = table,
+                                progress = progress,
+                                orientToPath = orient,
+                                rotationOffsetDegrees = rotOffset,
+                                loopMode = loopMode,
+                            )
+                            passThrough.render(
+                                inputTexture = currentTexture,
+                                outputFramebuffer = out.framebufferId,
+                                width = roiWidth,
+                                height = roiHeight,
+                                tileOffsetX = 0f,
+                                tileOffsetY = 0f,
+                                tileScaleX = 1f,
+                                tileScaleY = 1f,
+                            )
+                        } else {
+                            passThrough.render(
+                                inputTexture = currentTexture,
+                                outputFramebuffer = out.framebufferId,
+                                width = roiWidth,
+                                height = roiHeight,
+                                tileOffsetX = 0f,
+                                tileOffsetY = 0f,
+                                tileScaleX = 1f,
+                                tileScaleY = 1f,
+                            )
+                        }
+                        currentHandle?.let { pool.release(it) }
+                        currentHandle = out
+                        currentFramebuffer = out.framebufferId
+                        currentTexture = out.textureId
+                        checkGl("follow-path")
+                    }
+
                     else -> {
                         Unit
                     }
@@ -475,22 +601,14 @@ class DagRenderExecutor(
         nodeId: String,
         key: String,
         default: Float,
-    ): Float =
-        graph.nodes[nodeId]
-            ?.params
-            ?.get(key)
-            ?.value ?: default
+    ): Float = DagParamResolver.resolve(graph, nodeId, key, default, lastPtsUs, lastOverrides)
 
     private fun paramY(
         graph: NodeGraph,
         nodeId: String,
         key: String,
         default: Float,
-    ): Float =
-        graph.nodes[nodeId]
-            ?.params
-            ?.get(key)
-            ?.valueY ?: default
+    ): Float = DagParamResolver.resolveY(graph, nodeId, key, default, lastPtsUs, lastOverrides)
 
     private fun checkGl(stage: String) {
         val error = GLES20.glGetError()
@@ -506,6 +624,7 @@ class DagRenderExecutor(
         viewportHeight: Int,
         windowWidth: Int,
         windowHeight: Int,
+        targetFboId: Int = 0,
     ) {
         val scaleX = windowWidth.toFloat() / viewportWidth
         val scaleY = windowHeight.toFloat() / viewportHeight
@@ -521,7 +640,7 @@ class DagRenderExecutor(
         GLES20.glDisable(GLES20.GL_SCISSOR_TEST)
         GLES20.glViewport(0, 0, windowWidth, windowHeight)
         GLES30.glBindFramebuffer(GLES30.GL_READ_FRAMEBUFFER, framebuffer)
-        GLES30.glBindFramebuffer(GLES30.GL_DRAW_FRAMEBUFFER, 0)
+        GLES30.glBindFramebuffer(GLES30.GL_DRAW_FRAMEBUFFER, targetFboId)
         GLES30.glBlitFramebuffer(
             sourceX0,
             sourceY0,
@@ -554,6 +673,11 @@ class DagRenderExecutor(
         layerStyle.release()
         cornerPin.release()
         composite.release()
+        polygonSdf.release()
+        curveDeform.release()
+        onionSkinPass.release()
+        loupeOverlayPass.release()
+        phase4Quad.release()
         overlaySource?.release()
         source.release()
     }

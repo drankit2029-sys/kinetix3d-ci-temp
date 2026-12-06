@@ -78,6 +78,32 @@ class ProjectFileCodecTest {
     }
 
     @Test
+    fun roundTripsCompositionPolygons_backwardCompatDefault() {
+        val polygon =
+            PolygonShape(
+                polygonId = "poly-1",
+                name = "Mask",
+                vertices =
+                    listOf(
+                        PolygonVertex(0.1f, 0.1f),
+                        PolygonVertex(0.9f, 0.1f),
+                        PolygonVertex(0.5f, 0.9f),
+                    ),
+                feather = 0.01f,
+            )
+        val base = sampleState()
+        val comp = base.activeComposition().copy(polygons = persistentMapOf(polygon.polygonId to polygon))
+        val state = base.copy(compositions = persistentMapOf(comp.compositionId to comp))
+        val decoded = ProjectFileCodec.decode(ProjectFileCodec.encode(state))
+        assertEquals(1, decoded.activeComposition().polygons.size)
+        assertEquals(polygon, decoded.activeComposition().polygons["poly-1"])
+
+        // Backward compat: state without polygons decodes with empty default.
+        val oldDecoded = ProjectFileCodec.decode(ProjectFileCodec.encode(sampleState()))
+        assertTrue(oldDecoded.activeComposition().polygons.isEmpty())
+    }
+
+    @Test
     fun rejectsBadMagic() {
         val bytes = ProjectFileCodec.encode(sampleState())
         bytes[0] = 0
