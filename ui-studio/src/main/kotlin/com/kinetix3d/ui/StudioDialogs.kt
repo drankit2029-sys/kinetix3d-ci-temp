@@ -1,0 +1,1885 @@
+/*
+ * Kinetix3D Studio — :ui-studio
+ * Extracted Obsidian sheets/panels/dialogs from KinetixStudioApp.kt: side panel,
+ * portrait bottom sheet, timeline deck, compact bottom dock, media-pool column,
+ * and every modal dialog (shortcuts, markers, media, tags, projects, EQ, settings).
+ */
+
+package com.kinetix3d.ui
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.isShiftPressed
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.kinetix3d.media.ProxyDecisionPolicy
+import com.kinetix3d.media.ScheduledClip
+import com.kinetix3d.model.ClipNode
+import com.kinetix3d.model.DeviceCapabilityProfile
+import com.kinetix3d.model.DirtyRenderLock
+import com.kinetix3d.model.GraphNode
+import com.kinetix3d.model.HardwareTier
+import com.kinetix3d.model.MediaAssetDescriptor
+import com.kinetix3d.model.NodeGraph
+import com.kinetix3d.model.NodeInput
+import com.kinetix3d.model.NodeSchemaIds
+import com.kinetix3d.model.ProjectEditor
+import com.kinetix3d.model.ProjectState
+import com.kinetix3d.model.Stage3DAndSimSchemas
+import com.kinetix3d.model.displayName
+import com.kinetix3d.platform.project.ProjectSummary
+import com.kinetix3d.render.KinetixRenderView
+import com.kinetix3d.render.LoupeSpec
+import com.kinetix3d.render.RenderStats
+import com.kinetix3d.ui.state.NodeGraphCoordinator
+import com.kinetix3d.ui.state.StudioStateHolder
+import com.kinetix3d.ui.theme.InkPrimary
+import com.kinetix3d.ui.theme.InkSecondary
+import com.kinetix3d.ui.theme.KinetixAmber
+import com.kinetix3d.ui.theme.KinetixCyan
+import com.kinetix3d.ui.theme.ObsidianCard
+import com.kinetix3d.ui.theme.ObsidianDialog
+import com.kinetix3d.ui.theme.ObsidianHairline
+import com.kinetix3d.ui.theme.ObsidianIconButton
+import com.kinetix3d.ui.theme.ObsidianPanel
+import com.kinetix3d.ui.theme.ObsidianPillBadge
+import com.kinetix3d.ui.theme.ObsidianSegmentedBar
+import com.kinetix3d.ui.theme.StudioIcons
+import kotlinx.collections.immutable.persistentMapOf
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
+import java.io.File
+import java.util.Locale
+
+private fun probeRustAbi(): String =
+    try {
+        "abi v${com.kinetix3d.media.KinetixAudioNative.abiVersion()}"
+    } catch (t: Throwable) {
+        "unavailable (${t.javaClass.simpleName})"
+    }
+
+internal val studioModules =
+    listOf(
+        StudioModule(com.kinetix3d.platform.ModuleInfo.NAME, "Version-adaptive OS APIs · first-boot profiler"),
+        StudioModule(com.kinetix3d.model.ModuleInfo.NAME, "ProjectState · NodeGraph · SQLite WAL"),
+        StudioModule(com.kinetix3d.evaluator.ModuleInfo.NAME, "Bezier/spring solvers · ArcLengthLUT · expressions"),
+        StudioModule(
+            com.kinetix3d.media.ModuleInfo.NAME,
+            "Decoder pool · All-I proxy worker · Rust audio (cpal/AAudio)",
+        ),
+        StudioModule(com.kinetix3d.render.ModuleInfo.NAME, "GLES 3.2 DAG · DoD FBO pool · tile-bucket render"),
+        StudioModule(com.kinetix3d.ai.ModuleInfo.NAME, "Offline NPU AI: SAM 2 · DepthAnything · Whisper"),
+        StudioModule(ModuleInfo.NAME, "Adaptive studio UI · timeline · OmniTrackpad"),
+    )
+
+// ---------------------------------------------------------------------------
+// Small shared UI atoms
+// ---------------------------------------------------------------------------
+
+@Composable
+internal fun SectionLabel(
+    text: String,
+    modifier: Modifier = Modifier,
+) {
+    Text(
+        text = text,
+        color = StudioMuted,
+        fontSize = 11.sp,
+        modifier = modifier,
+    )
+}
+
+@Composable
+internal fun StatusLine(
+    text: String,
+    color: Color,
+) {
+    Text(
+        text = text,
+        color = color,
+        fontSize = 12.sp,
+        lineHeight = 16.sp,
+    )
+}
+
+internal data class StudioModule(
+    val name: String,
+    val description: String,
+)
+
+internal fun HardwareTier.displayName(): String =
+    when (this) {
+        HardwareTier.TIER_1 -> "TIER 1 · flagship"
+        HardwareTier.TIER_2 -> "TIER 2 · mainstream"
+        HardwareTier.TIER_3 -> "TIER 3 · low-RAM"
+    }
+
+internal fun DeviceCapabilityProfile.capabilityLine(): String =
+    buildString {
+        append(maxHwDecoders)
+        append(" hw decoders · ")
+        append(if (supportsRgba16f) "RGBA16F" else "RGBA8 only")
+        append(if (supportsAhbZeroCopy) " · AHB zero-copy" else " · FBO-copy fallback")
+        append(" · max ")
+        append(maxTextureSize)
+        append("px")
+    }
+
+@Composable
+internal fun ModuleRow(module: StudioModule) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Box(
+            modifier =
+                Modifier
+                    .size(10.dp)
+                    .clip(CircleShape)
+                    .background(StudioAccent),
+        )
+        Column {
+            Text(
+                text = module.name,
+                color = StudioText,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+            Text(
+                text = module.description,
+                color = StudioMuted,
+                fontSize = 11.sp,
+                lineHeight = 14.sp,
+            )
+        }
+    }
+}
+
+@Composable
+internal fun EqRow(
+    label: String,
+    valueDb: Float,
+    onChange: (Float) -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(label, modifier = Modifier.weight(1f))
+        TextButton(
+            onClick = { onChange((valueDb - 1f).coerceIn(-12f, 12f)) },
+            modifier = Modifier.heightIn(min = 44.dp),
+        ) {
+            Text("−")
+        }
+        Text(
+            text = if (valueDb > 0f) "+${valueDb.toInt()} dB" else "${valueDb.toInt()} dB",
+            modifier = Modifier.width(64.dp),
+            textAlign = TextAlign.Center,
+        )
+        TextButton(
+            onClick = { onChange((valueDb + 1f).coerceIn(-12f, 12f)) },
+            modifier = Modifier.heightIn(min = 44.dp),
+        ) {
+            Text("+")
+        }
+    }
+}
+
+@Composable
+internal fun ProfileSummary(profile: DeviceCapabilityProfile?) {
+    if (profile == null) {
+        StatusLine("probing hardware…", StudioMuted)
+        return
+    }
+    StatusLine(
+        "${profile.tier.displayName()} · ${profile.safeVramBudgetMb} MB VRAM",
+        StudioAccent,
+    )
+    StatusLine(profile.capabilityLine(), StudioText)
+    profile.glRenderer?.let { renderer -> StatusLine("GL: $renderer", StudioMuted) }
+    if (profile.approximate) {
+        StatusLine("conservative estimate — first-boot probe not finalized", StudioWarning)
+    }
+}
+
+@Composable
+internal fun RecoverySummary(inspection: DirtyRenderLock.Inspection?) {
+    if (inspection == null) {
+        StatusLine("checking render guard…", StudioMuted)
+        return
+    }
+    when (inspection.state) {
+        DirtyRenderLock.State.MISSING -> {
+            StatusLine("render guard pristine (no frame written yet)", StudioMuted)
+        }
+
+        DirtyRenderLock.State.CLEAN -> {
+            StatusLine("render guard clean · last swap completed", StudioAccent)
+        }
+
+        DirtyRenderLock.State.CORRUPT -> {
+            StatusLine("torn guard record ignored · normal boot", StudioMuted)
+        }
+
+        DirtyRenderLock.State.ACTIVE_RECORD -> {
+            StatusLine(
+                "SAFE RECOVERY ARMED · interrupted frame ${inspection.generation} " +
+                    "(node ${inspection.nodeIdHash.toString(16)})",
+                StudioWarning,
+            )
+        }
+    }
+}
+
+/**
+ * Phase 6D export action leaf: collects [exportStateFlow] here so progress ticks
+ * never recompose the studio root.
+ */
+@Composable
+internal fun ExportActionLeaf(
+    exportStateFlow: StateFlow<ExportState>,
+    minTouchTarget: Dp,
+    exportLabel: String,
+    onExport: () -> Unit,
+    onImport: () -> Unit,
+    onCancelExport: () -> Unit,
+    onOpenExport: (String) -> Unit,
+) {
+    val state by exportStateFlow.collectAsState()
+    val running = state is ExportState.Running
+    val progress =
+        when (state) {
+            is ExportState.Running -> (state as ExportState.Running).progress
+            is ExportState.Success -> 1f
+            else -> 0f
+        }
+    val status =
+        when (state) {
+            ExportState.Idle -> null
+            is ExportState.Running -> "exporting…"
+            is ExportState.Success -> "exported ${(state as ExportState.Success).frames} frames"
+            is ExportState.Failure -> "export failed: ${(state as ExportState.Failure).message}"
+            ExportState.Cancelled -> "export cancelled"
+        }
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Button(
+                onClick = onExport,
+                enabled = !running,
+                modifier = Modifier.heightIn(min = minTouchTarget),
+            ) {
+                Text(if (running) "Exporting…" else exportLabel)
+            }
+            TextButton(
+                onClick = onImport,
+                modifier = Modifier.heightIn(min = minTouchTarget),
+            ) { Text("Import") }
+            val successUri = (state as? ExportState.Success)?.uri
+            if (successUri != null) {
+                TextButton(onClick = { onOpenExport(successUri) }) { Text("Open") }
+            }
+            if (running) {
+                TextButton(onClick = onCancelExport) { Text("Cancel") }
+            }
+        }
+        if (status != null) {
+            Text(status, color = StudioMuted, fontSize = 11.sp)
+        }
+        if (running) {
+            LinearProgressIndicator(
+                progress = { progress },
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shell slots
+// ---------------------------------------------------------------------------
+
+// side-panel tabs (FX | Media | Export | Device | Trackpad | Curve)
+internal const val TRACKPAD_TAB = 4
+internal const val CURVE_TAB = 5
+
+// COMPACT_PORTRAIT lower deck (Timeline | Trackpad | Curve)
+internal const val LOWER_DECK_TIMELINE = 0
+internal const val LOWER_DECK_TRACKPAD = 1
+internal const val LOWER_DECK_CURVE = 2
+
+internal const val KEY_SEEK_STEP_US = 500_000L
+
+internal val MEDIA_BINS = listOf("default", "b-roll", "music", "titles")
+internal val COMPOSITE_BLEND_MODES = listOf("Normal", "Screen", "Multiply", "Add")
+internal val KERNEL_EFFECTS =
+    listOf("warp", "glitch", "vectorify", "keyer", "oscillate", "optics", "style", "corner")
+
+@Composable
+internal fun StudioBottomSheetHost(
+    holder: StudioStateHolder,
+    content: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit,
+) {
+    PortraitBottomSheetHost(
+        show = holder.showPortraitSheetState.value,
+        onDismiss = { holder.showPortraitSheetState.value = false },
+        title = "Inspector / FX / Media / Export / Device",
+        content = content,
+    )
+}
+
+@Composable
+internal fun StudioSidePanel(
+    modifier: Modifier,
+    showDeckTabs: Boolean,
+    holder: StudioStateHolder,
+    layoutMode: StudioLayoutMode,
+    deviceProfile: DeviceCapabilityProfile?,
+    renderGuard: DirtyRenderLock.Inspection?,
+    exportStateFlow: StateFlow<ExportState>,
+    minTouchTarget: Dp,
+    activeClipProvider: () -> ScheduledClip?,
+    rangeStartUs: Long,
+    rangeEndUs: Long,
+    rangeDurationUs: Long,
+    originalSourcePath: String?,
+    activeSourcePath: String?,
+    overlaySourcePath: String?,
+    overlayClip: TimelineClipUi?,
+) {
+    val timeline = holder.timeline
+    val nodeGraph = holder.nodeGraph
+    val export = holder.export
+    val media = holder.mediaImport
+    val renderView = holder.renderViewState.value
+    val selectedEffects = nodeGraph.selectedEffectsState.value
+    val tabTitles =
+        if (showDeckTabs) {
+            listOf("FX", "Media", "Export", "Device", "Trackpad", "Curve")
+        } else {
+            listOf("FX", "Media", "Export", "Device")
+        }
+    val effectiveTab = holder.sidePanelTabState.intValue.coerceIn(0, tabTitles.lastIndex)
+    Column(
+        modifier.fillMaxSize(),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        ObsidianSegmentedBar(
+            items = tabTitles,
+            selectedIndex = effectiveTab,
+            onSelect = { holder.sidePanelTabState.intValue = it },
+            minTouchTarget = minTouchTarget,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        if (effectiveTab <= 3) {
+            // .verticalScroll applied inside ONLY tabs 0..3 (FX, Media, Export, Device)
+            Column(
+                Modifier.weight(1f).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                when (effectiveTab) {
+                    0 -> {
+                        FxRackPanel(
+                            selectedEffects = selectedEffects,
+                            minTouchTarget = minTouchTarget,
+                            onSelectEffects = { effects -> nodeGraph.onSelectEffects(effects) },
+                            onClearFx = { nodeGraph.clearEffects() },
+                            compositeBlendMode = nodeGraph.compositeBlendModeState.intValue,
+                            onSelectBlendMode = { nodeGraph.compositeBlendModeState.intValue = it },
+                            kernelEffects = KERNEL_EFFECTS,
+                            compositeBlendModes = COMPOSITE_BLEND_MODES,
+                        )
+                        // Phase 6D: 3D stage + physics inspectors (host already scrolls).
+                        Stage3DInspectorPanel(
+                            layoutMode = layoutMode,
+                            isTier3 = deviceProfile?.tier == HardwareTier.TIER_3,
+                            onImportGlb = { media.launchGlbImport() },
+                        )
+                        media.importedGlbUriState.value?.let { glb ->
+                            Text(
+                                "GLB: ${glb.substringAfterLast('/')}",
+                                color = StudioAccent,
+                                fontSize = 11.sp,
+                            )
+                        }
+                        Particles3DPhysicsPanel(
+                            layoutMode = layoutMode,
+                            isTier3 = deviceProfile?.tier == HardwareTier.TIER_3,
+                        )
+                    }
+
+                    1 -> {
+                        MediaPoolPanel(
+                            assets =
+                                timeline.demoState.mediaPool.values
+                                    .toList(),
+                        )
+                        TextButton(onClick = { media.launchImport() }) { Text("Import") }
+                        TextButton(onClick = { holder.showMediaState.value = true }) { Text("Open Media Pool") }
+                    }
+
+                    2 -> {
+                        ExportSettingsPanel(minTouchTarget = minTouchTarget)
+                        Text(
+                            "hardware H.264 · " +
+                                "${export.exportWidthState.intValue}×${export.exportHeightState.intValue}" +
+                                " · ${export.exportBitRateState.intValue / 1_000_000} Mbps",
+                            color = StudioMuted,
+                            fontSize = 11.sp,
+                        )
+                        val startQuickExport: () -> Unit = {
+                            val path =
+                                ProxyDecisionPolicy.exportSource(
+                                    originalSourcePath.orEmpty(),
+                                    activeSourcePath,
+                                )
+                            val isImage =
+                                path.endsWith(".png", true) ||
+                                    path.endsWith(".jpg", true) ||
+                                    path.endsWith(".jpeg", true)
+                            if (path.isNotBlank() && !isImage) {
+                                export.dispatchExport(
+                                    export.buildExportRequest(
+                                        sourcePath = path,
+                                        startUs = rangeStartUs,
+                                        durationUs = rangeEndUs - rangeStartUs,
+                                        width = export.exportWidthState.intValue,
+                                        height = export.exportHeightState.intValue,
+                                        fps = timeline.demoState.settings.fps,
+                                        effects = selectedEffects,
+                                        overlayPath =
+                                            if (selectedEffects == listOf("composite")) {
+                                                overlaySourcePath
+                                            } else {
+                                                null
+                                            },
+                                        overlayPtsOffsetUs =
+                                            if (selectedEffects == listOf("composite")) {
+                                                overlayClip?.let { it.sourceInUs - it.startUs } ?: 0L
+                                            } else {
+                                                0L
+                                            },
+                                        bitRate = export.exportBitRateState.intValue,
+                                    ),
+                                )
+                            }
+                        }
+                        ExportActionLeaf(
+                            exportStateFlow = exportStateFlow,
+                            minTouchTarget = minTouchTarget,
+                            exportLabel =
+                                "Export ${String.format(
+                                    Locale.US,
+                                    "%.1fs",
+                                    rangeDurationUs / 1_000_000.0,
+                                )}",
+                            onExport = startQuickExport,
+                            onImport = { media.launchImport() },
+                            onCancelExport = { export.onCancelExport() },
+                            onOpenExport = { uri -> export.onOpenExport(uri) },
+                        )
+                        TextButton(onClick = { export.showExportSheetState.value = true }) {
+                            Text("Open Export Studio", fontSize = 11.sp)
+                        }
+                    }
+
+                    3 -> {
+                        DeviceRecoveryPanel {
+                            ProfileSummary(profile = deviceProfile)
+                            RecoverySummary(inspection = renderGuard)
+                            studioModules.forEach { module ->
+                                Text(
+                                    "${module.name}: ${module.description}",
+                                    color = StudioMuted,
+                                    fontSize = 11.sp,
+                                )
+                            }
+                        }
+                        Text(
+                            "rust audio core: ${remember { probeRustAbi() }}",
+                            color = StudioAccent,
+                            fontSize = 12.sp,
+                        )
+                        Text(
+                            "minSdk 26 · targetSdk 37 · compileSdk 37 · RGBA16F pipeline",
+                            color = StudioMuted,
+                            fontSize = 11.sp,
+                        )
+                    }
+                }
+                StudioSectionTitle("Tools")
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    TextButton(
+                        onClick = { timeline.addMarker(holder.playheadUsState.longValue) },
+                    ) { Text("Add Marker", fontSize = 11.sp) }
+                    TextButton(
+                        onClick = { holder.showMarkersState.value = true },
+                    ) { Text("Markers", fontSize = 11.sp) }
+                    TextButton(
+                        onClick = { holder.showShortcutsState.value = true },
+                    ) { Text("Keys", fontSize = 11.sp) }
+                    TextButton(
+                        onClick = { holder.showEqState.value = true },
+                    ) { Text("EQ", fontSize = 11.sp) }
+                    TextButton(
+                        onClick = {
+                            timeline.addOverlay(
+                                holder.playheadUsState.longValue,
+                                media.activeMediaPathState.value,
+                            )
+                        },
+                    ) { Text("Add Overlay", fontSize = 11.sp) }
+                    TextButton(
+                        onClick = { holder.inPointUsState.longValue = holder.playheadUsState.longValue },
+                    ) { Text("Set In", fontSize = 11.sp) }
+                    TextButton(
+                        onClick = { holder.outPointUsState.longValue = holder.playheadUsState.longValue },
+                    ) { Text("Set Out", fontSize = 11.sp) }
+                    TextButton(
+                        onClick = { timeline.splitAll(holder.playheadUsState.longValue) },
+                    ) { Text("Split All", fontSize = 11.sp) }
+                    TextButton(
+                        onClick = { timeline.undo() },
+                        enabled = timeline.canUndo,
+                    ) { Text("Undo", fontSize = 11.sp) }
+                    TextButton(
+                        onClick = { timeline.redo() },
+                        enabled = timeline.canRedo,
+                    ) { Text("Redo", fontSize = 11.sp) }
+                }
+            }
+        } else {
+            // Trackpad / Curve: non-scrollable, weight(1f); never inside a modal bottom sheet
+            when (effectiveTab) {
+                TRACKPAD_TAB -> {
+                    OmniTrackpadDeck(
+                        modifier = Modifier.weight(1f),
+                        targetId = holder.selectedClipIdState.value ?: activeClipProvider()?.clipId ?: "",
+                        transientMutationManager = nodeGraph.transientMutationManager,
+                        onTransientOverridesChanged = {
+                            renderView?.setTransientOverrides(
+                                nodeGraph.transientMutationManager.snapshot(),
+                            )
+                        },
+                        onAxisLockChanged = { holder.previewAxisLockState.value = it },
+                        onTextInputOrModalActiveChange = { holder.precisionPillActiveState.value = it },
+                    )
+                }
+
+                CURVE_TAB -> {
+                    DualModeGraphEditor(
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+
+                else -> {}
+            }
+        }
+    }
+}
+
+@Composable
+internal fun StudioTimelineDeck(
+    modifier: Modifier,
+    holder: StudioStateHolder,
+    minTouchTarget: Dp,
+    activeClipProvider: () -> ScheduledClip?,
+    timelinePanel: @Composable (Modifier) -> Unit,
+) {
+    // swappable Timeline | Trackpad | Curve lower deck inside timelineSlot;
+    // PlaybackClock hoisted, so swapping never halts playback; 52.dp bottomDockSlot preserved.
+    Column(modifier = modifier) {
+        ObsidianSegmentedBar(
+            items = listOf("Timeline", "Trackpad", "Curve"),
+            selectedIndex = holder.lowerDeckTabState.intValue,
+            onSelect = { holder.lowerDeckTabState.intValue = it },
+            minTouchTarget = minTouchTarget,
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
+        )
+        when (holder.lowerDeckTabState.intValue) {
+            LOWER_DECK_TIMELINE -> {
+                timelinePanel(Modifier.weight(1f).clip(RoundedCornerShape(12.dp)))
+            }
+
+            LOWER_DECK_TRACKPAD -> {
+                OmniTrackpadDeck(
+                    modifier = Modifier.weight(1f).padding(8.dp),
+                    targetId = holder.selectedClipIdState.value ?: activeClipProvider()?.clipId ?: "",
+                    transientMutationManager = holder.nodeGraph.transientMutationManager,
+                    onTransientOverridesChanged = {
+                        holder.renderViewState.value?.setTransientOverrides(
+                            holder.nodeGraph.transientMutationManager.snapshot(),
+                        )
+                    },
+                    onAxisLockChanged = { holder.previewAxisLockState.value = it },
+                    onTextInputOrModalActiveChange = { holder.precisionPillActiveState.value = it },
+                )
+            }
+
+            else -> {
+                DualModeGraphEditor(
+                    modifier = Modifier.weight(1f).padding(8.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+internal fun StudioTimelinePanel(
+    modifier: Modifier,
+    holder: StudioStateHolder,
+    project: TimelineProjectUi,
+    thumbnails: Map<String, ImageBitmap>,
+    waveforms: Map<String, FloatArray>,
+    compactChrome: Boolean,
+    minTouchTarget: Dp,
+    focusMode: StudioFocusMode,
+    onToggleFocusMode: () -> Unit,
+    playheadUsProvider: () -> Long,
+    audioPositionUsProvider: () -> Long?,
+) {
+    val timeline = holder.timeline
+    TimelinePanel(
+        project = project,
+        playheadUsProvider = playheadUsProvider,
+        inPointUs = holder.inPointUsState.longValue,
+        outPointUs = holder.outPointUsState.longValue,
+        onPlayheadChange = { pts -> holder.playback.onPlayheadChange(pts) },
+        isPlaying = holder.playback.isPlayingState.value,
+        onPlayingChange = { holder.playback.isPlayingState.value = it },
+        muted = holder.playback.mutedState.value,
+        onMutedChange = { holder.playback.mutedState.value = it },
+        audioPositionUs = audioPositionUsProvider,
+        selectedClipId = holder.selectedClipIdState.value,
+        onSelectClip = { holder.selectedClipIdState.value = it },
+        onTrimClip = { id, start, end ->
+            timeline.demoState = timeline.demoState.trimClip(id, start, end)
+        },
+        onTrimStart = { timeline.trimBefore = timeline.demoState },
+        onTrimEnd = {
+            timeline.commitGesture(timeline.trimBefore, timeline.demoState, null)
+            timeline.trimBefore = null
+        },
+        onRippleTrimClip = { id, _ -> timeline.rippleTrim(id, KEY_SEEK_STEP_US) },
+        onSlipClip = { id, delta -> timeline.slipClip(id, delta) },
+        onSlideClip = { id, delta -> timeline.slideClip(id, delta) },
+        onSplitClip = { id -> timeline.splitClip(id, holder.playheadUsState.longValue) },
+        onDeleteClip = { id -> timeline.deleteClip(id) },
+        onDetachAudio = { id -> timeline.detachAudio(id) },
+        onMoveClipStart = { timeline.moveBefore = timeline.demoState },
+        onMoveClip = { id, startUs ->
+            timeline.demoState = ProjectEditor.moveClip(timeline.demoState, id, startUs)
+        },
+        onMoveClipEnd = { id, startUs ->
+            val before = timeline.moveBefore
+            val updated = ProjectEditor.moveClip(timeline.demoState, id, startUs)
+            timeline.commitGesture(before, updated, "moved")
+            timeline.moveBefore = null
+        },
+        thumbnails = thumbnails,
+        waveforms = waveforms,
+        markers = timeline.demoState.markers,
+        compactChrome = compactChrome,
+        minTouchTarget = minTouchTarget,
+        focusMode = focusMode,
+        onToggleFocusMode = onToggleFocusMode,
+        modifier = modifier.clip(RoundedCornerShape(12.dp)),
+    )
+}
+
+@Composable
+internal fun StudioBottomDock(
+    modifier: Modifier,
+    holder: StudioStateHolder,
+    activeClipProvider: () -> ScheduledClip?,
+) {
+    val timeline = holder.timeline
+    Row(
+        modifier = modifier,
+        horizontalArrangement = Arrangement.SpaceEvenly,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        @Composable
+        fun DockAction(
+            label: String,
+            icon: androidx.compose.ui.graphics.vector.ImageVector,
+            onClick: () -> Unit,
+        ) {
+            Column(
+                modifier =
+                    Modifier
+                        .defaultMinSize(minWidth = 44.dp, minHeight = 44.dp)
+                        .clickable(onClick = onClick)
+                        .padding(horizontal = 6.dp, vertical = 4.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center,
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = label,
+                    tint = InkSecondary,
+                    modifier = Modifier.size(18.dp),
+                )
+                Text(
+                    text = label,
+                    color = InkSecondary,
+                    fontSize = 9.sp,
+                    maxLines = 1,
+                )
+            }
+        }
+
+        DockAction("Add", StudioIcons.Filmstrip) {
+            holder.sidePanelTabState.intValue = 1
+            holder.showPortraitSheetState.value = true
+        }
+        DockAction("Split", StudioIcons.Scissors) {
+            holder.selectedClipIdState.value?.let { timeline.splitClip(it, holder.playheadUsState.longValue) }
+                ?: activeClipProvider()?.clipId?.let { timeline.splitClip(it, holder.playheadUsState.longValue) }
+                ?: timeline.splitAll(holder.playheadUsState.longValue)
+        }
+        DockAction("Marker", StudioIcons.MarkerFlag) {
+            timeline.addMarker(holder.playheadUsState.longValue)
+        }
+        DockAction("FX", StudioIcons.Sliders) {
+            holder.sidePanelTabState.intValue = 0
+            holder.showPortraitSheetState.value = true
+        }
+        DockAction("Audio", StudioIcons.DetachAudio) {
+            holder.showEqState.value = true
+        }
+    }
+}
+
+@Composable
+internal fun StudioMediaPoolSlot(
+    modifier: Modifier,
+    holder: StudioStateHolder,
+    minTouchTarget: Dp,
+) {
+    val media = holder.mediaImport
+    Column(modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        com.kinetix3d.ui.theme.ObsidianCard {
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                StudioSectionTitle("Media Pool", modifier = Modifier.weight(1f))
+                ObsidianIconButton(
+                    icon = StudioIcons.Add,
+                    contentDescription = "Import media",
+                    onClick = { media.launchImport() },
+                    minTouchTarget = minTouchTarget,
+                    tint = KinetixCyan,
+                )
+                ObsidianIconButton(
+                    icon = StudioIcons.Filmstrip,
+                    contentDescription = "Open media pool",
+                    onClick = { holder.showMediaState.value = true },
+                    minTouchTarget = minTouchTarget,
+                )
+            }
+            val poolItems =
+                holder.timeline.demoState.mediaPool.values
+                    .take(8)
+                    .toList()
+            if (poolItems.isEmpty()) {
+                Text("No media imported", color = InkSecondary, fontSize = 12.sp)
+            } else {
+                poolItems.forEach { asset ->
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                media.selectAssetForPreview(
+                                    asset,
+                                    persistToPrefs = true,
+                                    persistToStore = true,
+                                )
+                            }.padding(vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = asset.displayName().substringBeforeLast('.'),
+                            color = InkPrimary,
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        ObsidianPillBadge(
+                            text = asset.kind.name.lowercase(Locale.US),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dialog host
+// ---------------------------------------------------------------------------
+
+@Composable
+internal fun StudioDialogHost(
+    holder: StudioStateHolder,
+    projects: List<ProjectSummary>,
+    exportStateFlow: StateFlow<ExportState>,
+    layoutMode: StudioLayoutMode,
+    activeSourcePath: String?,
+    rangeDurationUs: Long,
+    effectiveNodeGraph: NodeGraph,
+    deviceProfile: DeviceCapabilityProfile?,
+    onShareDiagnostics: () -> Unit = {},
+) {
+    val timeline = holder.timeline
+    val export = holder.export
+    val media = holder.mediaImport
+    val nodeGraph = holder.nodeGraph
+    val settings = timeline.demoState.settings
+
+    holder.showShortcutsState.value.let { show ->
+        if (show) {
+            ObsidianDialog(
+                onDismissRequest = { holder.showShortcutsState.value = false },
+                title = { Text("Keyboard shortcuts") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf(
+                            "Space — play / pause",
+                            "Home / ← / → — seek 0.5s",
+                            "C — cycle selected clip",
+                            "S — split selected clip",
+                            "Shift+S — split all tracks",
+                            "Del / Backspace — delete clip",
+                            "R — ripple trim out 0.5s",
+                            "D — detach audio",
+                            ", / . — slip source −/+0.5s",
+                            "; / ' — slide clip −/+0.5s",
+                            "Shift+← / → — move clip 0.5s",
+                            "I / O — set in / out point",
+                            "Ctrl+Z / Ctrl+Shift+Z — undo / redo",
+                        ).forEach { line ->
+                            Text(line, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = { holder.showShortcutsState.value = false }) {
+                        Text("Close")
+                    }
+                },
+            )
+        }
+    }
+    if (holder.showMarkersState.value) {
+        ObsidianDialog(
+            onDismissRequest = { holder.showMarkersState.value = false },
+            title = { Text("Markers") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (timeline.demoState.markers.isEmpty()) {
+                        Text(
+                            "No markers yet. Use Add Marker at the playhead.",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    timeline.demoState.markers.forEach { marker ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                "${formatSeconds(marker.ptsUs)} ${marker.label}".trim(),
+                                modifier = Modifier.weight(1f),
+                            )
+                            TextButton(onClick = { timeline.removeMarker(marker.markerId) }) {
+                                Text("Delete")
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { holder.showMarkersState.value = false }) {
+                    Text("Close")
+                }
+            },
+        )
+    }
+    if (holder.showMediaState.value) {
+        ObsidianDialog(
+            onDismissRequest = { holder.showMediaState.value = false },
+            title = { Text("Media pool") },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (timeline.demoState.mediaPool.isEmpty()) {
+                        Text(
+                            "Import a video or image to add it to the pool.",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    timeline.demoState.mediaPool.values
+                        .groupBy { it.binId }
+                        .toSortedMap()
+                        .forEach { (bin, assets) ->
+                            Text(
+                                bin.uppercase(),
+                                color = MaterialTheme.colorScheme.primary,
+                                fontSize = 11.sp,
+                            )
+                            assets.forEach { asset ->
+                                Column(
+                                    modifier =
+                                        Modifier
+                                            .fillMaxWidth()
+                                            .clickable {
+                                                media.selectAssetForPreview(
+                                                    asset,
+                                                    persistToPrefs = true,
+                                                    persistToStore = true,
+                                                )
+                                                holder.showMediaState.value = false
+                                            },
+                                ) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(asset.displayName(), maxLines = 1)
+                                            Text(
+                                                "${asset.kind} · ${asset.width}×${asset.height}",
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                fontSize = 11.sp,
+                                            )
+                                        }
+                                        Text(
+                                            "${asset.sizeBytes / 1024} KB",
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            fontSize = 11.sp,
+                                        )
+                                        TextButton(onClick = { timeline.removeAsset(asset.assetId) }) {
+                                            Text("Delete")
+                                        }
+                                    }
+                                    Row(
+                                        modifier =
+                                            Modifier
+                                                .fillMaxWidth()
+                                                .horizontalScroll(rememberScrollState()),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
+                                        TextButton(
+                                            onClick = {
+                                                timeline.addAssetToTimeline(
+                                                    asset,
+                                                    holder.playheadUsState.longValue,
+                                                )
+                                            },
+                                        ) {
+                                            Text("Add")
+                                        }
+                                        TextButton(
+                                            onClick = {
+                                                val next =
+                                                    MEDIA_BINS[
+                                                        (MEDIA_BINS.indexOf(asset.binId) + 1)
+                                                            .mod(MEDIA_BINS.size),
+                                                    ]
+                                                val updated =
+                                                    ProjectEditor.setAssetBin(
+                                                        timeline.demoState,
+                                                        asset.assetId,
+                                                        next,
+                                                    )
+                                                if (updated != timeline.demoState) {
+                                                    timeline.applyEdit(updated)
+                                                    timeline.onPersist(updated, "bin updated")
+                                                }
+                                            },
+                                        ) {
+                                            Text("Bin: ${asset.binId}")
+                                        }
+                                        TextButton(
+                                            onClick = {
+                                                holder.tagAssetIdState.value = asset.assetId
+                                                holder.tagTextState.value = ""
+                                            },
+                                        ) {
+                                            Text("Tag")
+                                        }
+                                        asset.tags.forEach { tag ->
+                                            Text(
+                                                "#$tag",
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                fontSize = 11.sp,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        media.launchImport()
+                        holder.showMediaState.value = false
+                    },
+                ) {
+                    Text("Import")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { holder.showMediaState.value = false }) {
+                    Text("Close")
+                }
+            },
+        )
+    }
+    val tagAsset = holder.tagAssetIdState.value?.let { timeline.demoState.mediaPool[it] }
+    if (tagAsset != null) {
+        ObsidianDialog(
+            onDismissRequest = { holder.tagAssetIdState.value = null },
+            title = { Text("Tags · ${tagAsset.kind}") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = holder.tagTextState.value,
+                        onValueChange = { holder.tagTextState.value = it },
+                        label = { Text("New tag") },
+                        singleLine = true,
+                        modifier =
+                            Modifier.onFocusChanged {
+                                holder.textInputFocusedRawState.value = it.isFocused
+                            },
+                    )
+                    tagAsset.tags.forEach { tag ->
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text("#$tag", modifier = Modifier.weight(1f))
+                            TextButton(
+                                onClick = {
+                                    val updated =
+                                        ProjectEditor.removeAssetTag(
+                                            timeline.demoState,
+                                            tagAsset.assetId,
+                                            tag,
+                                        )
+                                    if (updated != timeline.demoState) {
+                                        timeline.applyEdit(updated)
+                                        timeline.onPersist(updated, "tag removed")
+                                    }
+                                },
+                            ) {
+                                Text("Remove")
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val updated =
+                            ProjectEditor.addAssetTag(
+                                timeline.demoState,
+                                tagAsset.assetId,
+                                holder.tagTextState.value,
+                            )
+                        if (updated != timeline.demoState) {
+                            timeline.applyEdit(updated)
+                            timeline.onPersist(updated, "tag added")
+                        }
+                        holder.tagTextState.value = ""
+                    },
+                ) {
+                    Text("Add")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { holder.tagAssetIdState.value = null }) {
+                    Text("Close")
+                }
+            },
+        )
+    }
+    if (holder.showProjectsState.value) {
+        ObsidianDialog(
+            onDismissRequest = { holder.showProjectsState.value = false },
+            title = { Text("Projects") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (projects.isEmpty()) {
+                        Text(
+                            "No saved projects yet.",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    projects.forEach { project ->
+                        Row(
+                            modifier =
+                                Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        holder.onOpenProject(project.projectId)
+                                        holder.showProjectsState.value = false
+                                    },
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(project.displayName, modifier = Modifier.weight(1f))
+                            Text(
+                                "${project.sizeBytes / 1024} KB",
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                fontSize = 11.sp,
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        holder.onNewProject()
+                        holder.showProjectsState.value = false
+                    },
+                ) {
+                    Text("New Project")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { holder.showProjectsState.value = false }) {
+                    Text("Close")
+                }
+            },
+        )
+    }
+    if (holder.showEqState.value) {
+        ObsidianDialog(
+            onDismissRequest = { holder.showEqState.value = false },
+            title = { Text("Audio EQ") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    EqRow("Low 200 Hz", holder.eqLowDbState.value) { holder.eqLowDbState.value = it }
+                    EqRow("Mid 1 kHz", holder.eqMidDbState.value) { holder.eqMidDbState.value = it }
+                    EqRow("High 4 kHz", holder.eqHighDbState.value) { holder.eqHighDbState.value = it }
+                    TextButton(
+                        onClick = {
+                            holder.eqLowDbState.value = 0f
+                            holder.eqMidDbState.value = 0f
+                            holder.eqHighDbState.value = 0f
+                        },
+                    ) {
+                        Text("Reset")
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { holder.showEqState.value = false }) {
+                    Text("Close")
+                }
+            },
+        )
+    }
+    if (holder.showSettingsState.value) {
+        ObsidianDialog(
+            onDismissRequest = { holder.showSettingsState.value = false },
+            title = { Text("Project settings") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Resolution",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontSize = 11.sp,
+                    )
+                    listOf(1920 to 1080, 3840 to 2160).forEach { (width, height) ->
+                        Row(
+                            modifier =
+                                Modifier
+                                    .fillMaxWidth()
+                                    .selectable(
+                                        selected = settings.width == width && settings.height == height,
+                                        onClick = { timeline.applySettings(width, height, settings.fps) },
+                                        role = Role.RadioButton,
+                                    ),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            RadioButton(
+                                selected = settings.width == width && settings.height == height,
+                                onClick = null,
+                            )
+                            Text("$width×$height")
+                        }
+                    }
+                    Text(
+                        "Frame rate",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontSize = 11.sp,
+                    )
+                    listOf(30.0, 60.0).forEach { fps ->
+                        Row(
+                            modifier =
+                                Modifier
+                                    .fillMaxWidth()
+                                    .selectable(
+                                        selected = settings.fps == fps,
+                                        onClick = { timeline.applySettings(settings.width, settings.height, fps) },
+                                        role = Role.RadioButton,
+                                    ),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            RadioButton(
+                                selected = settings.fps == fps,
+                                onClick = null,
+                            )
+                            Text("${fps.toInt()} fps")
+                        }
+                    }
+                    Text(
+                        "Export resolution",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontSize = 11.sp,
+                    )
+                    listOf(1920 to 1080, 3840 to 2160).forEach { (width, height) ->
+                        val supported = width < 3840 || holder.canExport4k
+                        Row(
+                            modifier =
+                                Modifier
+                                    .fillMaxWidth()
+                                    .selectable(
+                                        selected =
+                                            export.exportWidthState.intValue == width &&
+                                                export.exportHeightState.intValue == height,
+                                        enabled = supported,
+                                        onClick = {
+                                            export.exportWidthState.intValue = width
+                                            export.exportHeightState.intValue = height
+                                        },
+                                        role = Role.RadioButton,
+                                    ),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            RadioButton(
+                                selected =
+                                    export.exportWidthState.intValue == width &&
+                                        export.exportHeightState.intValue == height,
+                                onClick = null,
+                                enabled = supported,
+                            )
+                            Text(
+                                "$width×$height",
+                                color =
+                                    if (supported) {
+                                        MaterialTheme.colorScheme.onSurface
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                            )
+                        }
+                    }
+                    if (!holder.canExport4k) {
+                        Text(
+                            "4K encoding is not supported on this device; 1080p is selected.",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            fontSize = 11.sp,
+                        )
+                    }
+                    Text(
+                        "Export bitrate",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontSize = 11.sp,
+                    )
+                    listOf(6_000_000, 12_000_000, 24_000_000).forEach { rate ->
+                        Row(
+                            modifier =
+                                Modifier
+                                    .fillMaxWidth()
+                                    .selectable(
+                                        selected = export.exportBitRateState.intValue == rate,
+                                        onClick = { export.exportBitRateState.intValue = rate },
+                                        role = Role.RadioButton,
+                                    ),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            RadioButton(
+                                selected = export.exportBitRateState.intValue == rate,
+                                onClick = null,
+                            )
+                            Text("${rate / 1_000_000} Mbps")
+                        }
+                    }
+                    Button(
+                        onClick = { onShareDiagnostics() },
+                        modifier =
+                            Modifier
+                                .fillMaxWidth()
+                                .defaultMinSize(minHeight = 44.dp),
+                        colors =
+                            ButtonDefaults.buttonColors(
+                                containerColor = ObsidianCard,
+                                contentColor = KinetixCyan,
+                            ),
+                    ) {
+                        Text("Share Diagnostics")
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { holder.showSettingsState.value = false }) {
+                    Text("Done")
+                }
+            },
+        )
+    }
+    // Non-destructive corrupt-project recovery banner.
+    holder.export.corruptProjectNoticeState.value?.let { notice ->
+        Row(
+            modifier =
+                Modifier
+                    .fillMaxWidth()
+                    .padding(top = 56.dp, start = 12.dp, end = 12.dp)
+                    .background(ObsidianCard, RoundedCornerShape(10.dp))
+                    .border(1.dp, KinetixAmber, RoundedCornerShape(10.dp))
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                notice,
+                color = InkPrimary,
+                fontSize = 11.sp,
+                modifier = Modifier.weight(1f),
+            )
+            TextButton(onClick = { holder.export.corruptProjectNoticeState.value = null }) { Text("Dismiss") }
+        }
+    }
+    // Phase 5D preset manager: KPRS .kpreset SAF import/export + all 8 BuiltInTransitions.all.
+    if (nodeGraph.showPresetManagerState.value) {
+        Box(
+            modifier =
+                Modifier
+                    .fillMaxSize()
+                    .background(ObsidianPanel),
+        ) {
+            Column(modifier = Modifier.fillMaxSize().padding(12.dp)) {
+                PresetPackageManager(
+                    modifier = Modifier.fillMaxWidth().weight(1f),
+                    builtInPresets = com.kinetix3d.model.BuiltInTransitions.all,
+                    pendingImportBytes = nodeGraph.pendingKpresetImportBytesState.value,
+                    onApplyPreset = { bundle -> nodeGraph.applyPreset(bundle.graph) },
+                    onExportPresetBytes = { bundle, bytes ->
+                        nodeGraph.kpresetExportBytesState.value = bytes
+                        nodeGraph.kpresetExportNameState.value = "${bundle.name}.kpreset"
+                        media.launchKpresetExport(nodeGraph.kpresetExportNameState.value)
+                    },
+                    onRequestImportBytes = { media.launchKpresetImport() },
+                )
+                ObsidianIconButton(
+                    icon = StudioIcons.Close,
+                    contentDescription = "Close presets",
+                    onClick = { nodeGraph.showPresetManagerState.value = false },
+                    minTouchTarget = 48.dp,
+                    tint = InkSecondary,
+                )
+            }
+        }
+    }
+    StudioOverlaySheets(
+        holder = holder,
+        exportStateFlow = exportStateFlow,
+        layoutMode = layoutMode,
+        activeSourcePath = activeSourcePath,
+        rangeDurationUs = rangeDurationUs,
+        effectiveNodeGraph = effectiveNodeGraph,
+        deviceProfile = deviceProfile,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Overlay sheets hosted above the shell
+// ---------------------------------------------------------------------------
+
+@Composable
+internal fun StudioOverlaySheets(
+    holder: StudioStateHolder,
+    exportStateFlow: StateFlow<ExportState>,
+    layoutMode: StudioLayoutMode,
+    activeSourcePath: String?,
+    rangeDurationUs: Long,
+    effectiveNodeGraph: NodeGraph,
+    deviceProfile: DeviceCapabilityProfile?,
+) {
+    val timeline = holder.timeline
+    val nodeGraph = holder.nodeGraph
+    val export = holder.export
+    val media = holder.mediaImport
+
+    // Phase 5D Layer-1 sheet: operator deep search (onTextInputOrModalActiveChange ->
+    // hasModalDialog + isTextInputFocused so hardware Space/J/K/L never fire while searching).
+    OperatorDeepSearchSheet(
+        searchIndex = nodeGraph.operatorSearchIndex,
+        visible = holder.showOperatorSearchState.value,
+        onInsertOperator = { schemaId, modeId ->
+            nodeGraph.insertOperatorNode(effectiveNodeGraph, schemaId, modeId)
+            holder.showOperatorSearchState.value = false
+        },
+        onDismiss = { holder.showOperatorSearchState.value = false },
+        onTextInputOrModalActiveChange = { active ->
+            holder.operatorSearchActiveState.value = active
+        },
+    )
+
+    // Phase 6D: Export Studio sheet (collects exportStateFlow only in its leaves).
+    ExportStudioSheet(
+        exportStateFlow = exportStateFlow,
+        onExport = { request ->
+            export.showExportSheetState.value = false
+            if (request.lowRamMode) export.lowRamDirectExportActiveState.value = true
+            export.onExport(request)
+        },
+        onCancel = { export.onCancelExport() },
+        onOpen = { uri -> export.onOpenExport(uri) },
+        onShare = { uri -> export.onShareExport(uri) },
+        onDismiss = { export.showExportSheetState.value = false },
+        visible = export.showExportSheetState.value,
+        layoutMode = layoutMode,
+        projectId = timeline.demoState.projectId,
+        sourcePath = activeSourcePath.orEmpty(),
+        effects = nodeGraph.selectedEffectsState.value,
+        durationUs = rangeDurationUs,
+        width = export.exportWidthState.intValue,
+        height = export.exportHeightState.intValue,
+        fps = timeline.demoState.settings.fps,
+        bitRate = export.exportBitRateState.intValue,
+        isTier3 = deviceProfile?.tier == HardwareTier.TIER_3,
+    )
+
+    // Phase 6D: live GLSL editor sheet.
+    LiveGlslEditorSheet(
+        source = nodeGraph.glslDraftState.value,
+        onSourceChange = { nodeGraph.glslDraftState.value = it },
+        onApply = { source -> nodeGraph.applyGlslSource(effectiveNodeGraph, source) },
+        onReset = { nodeGraph.glslDraftState.value = NodeGraphCoordinator.DEFAULT_GLSL_SNIPPET },
+        onDismiss = { nodeGraph.showGlslEditorState.value = false },
+        onTextInputOrModalActiveChange = { nodeGraph.glslEditorActiveState.value = it },
+        visible = nodeGraph.showGlslEditorState.value,
+        compileError = nodeGraph.glslCompileErrorState.value,
+        layoutMode = layoutMode,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Debug automation (FLAG_DEBUGGABLE-gated test harness)
+// ---------------------------------------------------------------------------
+
+@Composable
+internal fun StudioDebugAutomationEffect(
+    holder: StudioStateHolder,
+    debugAutomation: DebugAutomationConfig?,
+    effectiveNodeGraph: NodeGraph,
+    overlayClipProvider: () -> TimelineClipUi?,
+    overlaySourcePathProvider: () -> String?,
+) {
+    val timeline = holder.timeline
+    val media = holder.mediaImport
+    val nodeGraph = holder.nodeGraph
+    val export = holder.export
+    LaunchedEffect(debugAutomation) {
+        val cfg = debugAutomation ?: return@LaunchedEffect
+        val importedAsset =
+            cfg.importPath?.let { path ->
+                media.importMediaFile(File(path), persistToPrefs = false)?.also { asset ->
+                    // Automated runs never pollute kinetix.xml or projects/demo.
+                    media.selectAssetForPreview(asset, persistToPrefs = false, persistToStore = false)
+                }
+            }
+        if (cfg.fullscreen) {
+            holder.previewFullscreenState.value = true
+        }
+        if (cfg.autoPlay) {
+            holder.playback.isPlayingState.value = true
+        }
+        if (cfg.openTrackpad) {
+            holder.sidePanelTabState.intValue = TRACKPAD_TAB
+            holder.lowerDeckTabState.intValue = LOWER_DECK_TRACKPAD
+        }
+        if (cfg.openGraphEditor) {
+            holder.sidePanelTabState.intValue = CURVE_TAB
+            holder.lowerDeckTabState.intValue = LOWER_DECK_CURVE
+        }
+        if (cfg.enableOnionSkin) {
+            holder.onionSkinEnabledState.value = true
+        }
+        if (cfg.enablePolygonPen) {
+            holder.viewportOverlayModeState.value = ViewportOverlayMode.POLYGON_PEN
+        }
+        // Phase 5D Node Studio workspace (clock stays hoisted across the swap)
+        if (cfg.openNodeStudio) {
+            holder.workspaceModeState.value = StudioWorkspaceMode.NODE_STUDIO
+        }
+        // Phase 5D operator deep search sheet
+        if (cfg.openOperatorSearch) {
+            holder.showOperatorSearchState.value = true
+        }
+        // Phase 5D A/B viewer split: switch workspace back to TIMELINE, show preview,
+        // close any open modal/search sheet BEFORE enabling split so it is never occluded.
+        if (cfg.enableViewerSplit) {
+            holder.workspaceModeState.value = StudioWorkspaceMode.TIMELINE
+            holder.previewVisibleState.value = true
+            holder.previewFullscreenState.value = false
+            holder.showOperatorSearchState.value = false
+            holder.operatorSearchActiveState.value = false
+            nodeGraph.showPresetManagerState.value = false
+            holder.showShortcutsState.value = false
+            holder.showSettingsState.value = false
+            holder.showProjectsState.value = false
+            holder.showMediaState.value = false
+            holder.showMarkersState.value = false
+            holder.showEqState.value = false
+            holder.showPortraitSheetState.value = false
+            holder.tagAssetIdState.value = null
+            holder.precisionPillActiveState.value = false
+            // mutually exclusive with pen/loupe
+            if (holder.viewportOverlayModeState.value == ViewportOverlayMode.POLYGON_PEN) {
+                holder.viewportOverlayModeState.value = ViewportOverlayMode.NONE
+            }
+            holder.loupeActiveState.value = false
+            holder.renderViewState.value?.setLoupeSpec(LoupeSpec())
+            holder.compareNodeIdState.value =
+                holder.compareNodeIdState.value
+                    ?: effectiveNodeGraph.nodes.keys.firstOrNull { it != effectiveNodeGraph.outputNodeId }
+            holder.viewportOverlayModeState.value = ViewportOverlayMode.VIEWER_SPLIT
+            holder.renderViewState.value?.setViewerSplit(
+                compareNodeId =
+                    holder.compareNodeIdState.value ?: effectiveNodeGraph.nodes.keys.firstOrNull {
+                        it != effectiveNodeGraph.outputNodeId
+                    },
+                splitFraction = holder.splitFractionState.floatValue,
+            )
+        }
+        // Phase 6D: export studio sheet
+        if (cfg.openExportSheet) {
+            export.showExportSheetState.value = true
+        }
+        // Phase 6D: 3D stage preview must never be occluded by a modal/workspace swap.
+        if (cfg.openStage3D) {
+            export.showExportSheetState.value = false
+            nodeGraph.showGlslEditorState.value = false
+            holder.workspaceModeState.value = StudioWorkspaceMode.TIMELINE
+            holder.previewVisibleState.value = true
+            val g = effectiveNodeGraph
+            if (g.nodes.values.none { it.schemaId == Stage3DAndSimSchemas.STAGE3D_ID }) {
+                val stageId = "stage3d-preview"
+                val inputId = g.nodes[NodeSchemaIds.GROUP_INPUT]?.nodeId
+                val outputId = g.nodes[NodeSchemaIds.GROUP_OUTPUT]?.nodeId
+                var nodes =
+                    g.nodes.put(
+                        stageId,
+                        GraphNode(
+                            nodeId = stageId,
+                            schemaId = Stage3DAndSimSchemas.STAGE3D_ID,
+                            inputs =
+                                if (inputId != null) {
+                                    persistentMapOf("clipSource" to NodeInput.FromNode(inputId))
+                                } else {
+                                    persistentMapOf()
+                                },
+                        ),
+                    )
+                if (outputId != null) {
+                    val outNode = nodes.getValue(outputId)
+                    nodes =
+                        nodes.put(
+                            outputId,
+                            outNode.copy(inputs = outNode.inputs.put("clipSource", NodeInput.FromNode(stageId))),
+                        )
+                }
+                nodeGraph.nodeStudioGraphState.value = g.copy(nodes = nodes)
+            }
+            holder.viewportOverlayModeState.value = ViewportOverlayMode.STAGE_3D_CAMERA
+        }
+        // Phase 6D: live GLSL editor (export sheet closes first).
+        if (cfg.openGlslEditor) {
+            export.showExportSheetState.value = false
+            nodeGraph.showGlslEditorState.value = true
+        }
+        // TASK-006F: deterministic paused-frame debug extras (Gate B). Forced last
+        // so it always wins over autoplay: exact pts + exact FX selection.
+        if (cfg.debugFx != null || cfg.seekUs >= 0L) {
+            holder.playback.isPlayingState.value = false
+            holder.playback.onPlayheadChange(cfg.seekUs.takeIf { it >= 0L } ?: 2_000_000L)
+            cfg.debugFx?.let { fx ->
+                nodeGraph.nodeStudioGraphState.value = null
+                nodeGraph.selectedEffectsState.value =
+                    if (fx == "clean") {
+                        emptyList()
+                    } else {
+                        fx.split(",").map { it.trim() }.filter { it.isNotEmpty() }
+                    }
+            }
+        }
+        if (cfg.exportInUs >= 0L && cfg.exportOutUs > cfg.exportInUs) {
+            holder.inPointUsState.longValue = cfg.exportInUs
+            holder.outPointUsState.longValue = cfg.exportOutUs
+            val sourceUri = importedAsset?.uri ?: media.activeMediaPathState.value
+            if (sourceUri != null) {
+                export.dispatchExport(
+                    export.buildExportRequest(
+                        sourcePath = sourceUri,
+                        startUs = cfg.exportInUs,
+                        durationUs = cfg.exportOutUs - cfg.exportInUs,
+                        width = export.exportWidthState.intValue,
+                        height = export.exportHeightState.intValue,
+                        fps = timeline.demoState.settings.fps,
+                        effects = nodeGraph.selectedEffectsState.value,
+                        overlayPath =
+                            if (nodeGraph.selectedEffectsState.value == listOf("composite")) {
+                                overlaySourcePathProvider()
+                            } else {
+                                null
+                            },
+                        overlayPtsOffsetUs =
+                            if (nodeGraph.selectedEffectsState.value == listOf("composite")) {
+                                overlayClipProvider()?.let { it.sourceInUs - it.startUs } ?: 0L
+                            } else {
+                                0L
+                            },
+                        bitRate = export.exportBitRateState.intValue,
+                        format =
+                            cfg.exportFormat
+                                ?.let { name -> runCatching { ExportFormat.valueOf(name) }.getOrNull() }
+                                ?: ExportFormat.MP4_H264,
+                    ),
+                )
+                if (cfg.cancelAfterMs > 0L) {
+                    delay(cfg.cancelAfterMs)
+                    export.onCancelExport()
+                }
+            }
+        }
+    }
+}
+
+/** Hardware keyboard shortcuts for the studio shell (extracted from the root). */
+internal fun Modifier.studioKeyboardShortcuts(
+    holder: StudioStateHolder,
+    isTextInputFocused: Boolean,
+    durationUsProvider: () -> Long,
+): Modifier {
+    val timeline = holder.timeline
+    return onPreviewKeyEvent { event ->
+        if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+        val hasModalDialog =
+            holder.tagAssetIdState.value != null ||
+                holder.showSettingsState.value ||
+                holder.showProjectsState.value ||
+                holder.showMediaState.value ||
+                holder.showMarkersState.value ||
+                holder.showShortcutsState.value ||
+                holder.showEqState.value ||
+                holder.showPortraitSheetState.value ||
+                holder.precisionPillActiveState.value ||
+                // Phase 5D: operator search sheet + preset manager suppress hw keys
+                holder.showOperatorSearchState.value ||
+                holder.operatorSearchActiveState.value ||
+                holder.nodeGraph.showPresetManagerState.value ||
+                // Phase 6D: export studio + live GLSL editor
+                holder.export.showExportSheetState.value ||
+                holder.nodeGraph.showGlslEditorState.value
+        if (isTextInputFocused || hasModalDialog) {
+            return@onPreviewKeyEvent false
+        }
+        if (event.isCtrlPressed && event.key == Key.Z) {
+            if (event.isShiftPressed) timeline.redo() else timeline.undo()
+            return@onPreviewKeyEvent true
+        }
+        when (event.key) {
+            Key.C -> {
+                timeline.cycleClip()
+                true
+            }
+
+            Key.S -> {
+                if (event.isShiftPressed) {
+                    timeline.splitAll(holder.playheadUsState.longValue)
+                } else {
+                    holder.selectedClipIdState.value?.let {
+                        timeline.splitClip(it, holder.playheadUsState.longValue)
+                    }
+                }
+                true
+            }
+
+            Key.R -> {
+                holder.selectedClipIdState.value?.let {
+                    timeline.rippleTrim(
+                        it,
+                        KEY_SEEK_STEP_US,
+                    )
+                }
+                true
+            }
+
+            Key.D -> {
+                holder.selectedClipIdState.value?.let { timeline.detachAudio(it) }
+                true
+            }
+
+            Key.Comma -> {
+                holder.selectedClipIdState.value?.let {
+                    timeline.slipClip(
+                        it,
+                        -KEY_SEEK_STEP_US,
+                    )
+                }
+                true
+            }
+
+            Key.Period -> {
+                holder.selectedClipIdState.value?.let {
+                    timeline.slipClip(
+                        it,
+                        KEY_SEEK_STEP_US,
+                    )
+                }
+                true
+            }
+
+            Key.Semicolon -> {
+                holder.selectedClipIdState.value?.let {
+                    timeline.slideClip(
+                        it,
+                        -KEY_SEEK_STEP_US,
+                    )
+                }
+                true
+            }
+
+            Key.Apostrophe -> {
+                holder.selectedClipIdState.value?.let {
+                    timeline.slideClip(
+                        it,
+                        KEY_SEEK_STEP_US,
+                    )
+                }
+                true
+            }
+
+            Key.I -> {
+                holder.inPointUsState.longValue = holder.playheadUsState.longValue
+                true
+            }
+
+            Key.O -> {
+                holder.outPointUsState.longValue = holder.playheadUsState.longValue
+                true
+            }
+
+            Key.Delete, Key.Backspace -> {
+                holder.selectedClipIdState.value?.let { timeline.deleteClip(it) }
+                true
+            }
+
+            Key.Spacebar -> {
+                holder.playback.isPlayingState.value = !holder.playback.isPlayingState.value
+                true
+            }
+
+            Key.MoveHome -> {
+                holder.playback.onPlayheadChange(0L)
+                true
+            }
+
+            Key.DirectionLeft -> {
+                if (event.isShiftPressed) {
+                    timeline.moveSelected(-KEY_SEEK_STEP_US)
+                } else {
+                    holder.playback.onPlayheadChange(
+                        (holder.playheadUsState.longValue - KEY_SEEK_STEP_US).coerceAtLeast(0L),
+                    )
+                }
+                true
+            }
+
+            Key.DirectionRight -> {
+                if (event.isShiftPressed) {
+                    timeline.moveSelected(KEY_SEEK_STEP_US)
+                } else {
+                    holder.playback.onPlayheadChange(
+                        (holder.playheadUsState.longValue + KEY_SEEK_STEP_US)
+                            .coerceAtMost(durationUsProvider()),
+                    )
+                }
+                true
+            }
+
+            else -> {
+                false
+            }
+        }
+    }
+}

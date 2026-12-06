@@ -11,8 +11,10 @@ import android.Manifest
 import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -30,9 +32,11 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
+import com.kinetix3d.platform.ops.DiagnosticReportBuilder
 import com.kinetix3d.platform.project.ProjectCatalog
 import com.kinetix3d.platform.project.ProjectStore
 import com.kinetix3d.ui.DebugAutomationConfig
+import com.kinetix3d.ui.ExportRequest
 import com.kinetix3d.ui.KinetixStudioApp
 import com.kinetix3d.ui.demoMediaPath
 import com.kinetix3d.ui.demoProjectState
@@ -74,6 +78,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             val deviceProfile by kinetix.deviceProfile.collectAsState()
             val renderGuard by kinetix.renderGuard.collectAsState()
+            val quirks by kinetix.quirks.collectAsState()
             val debugAutomation by debugAutomationState.collectAsState()
             val context = LocalContext.current
             val ioScope = rememberCoroutineScope()
@@ -88,20 +93,37 @@ class MainActivity : ComponentActivity() {
             LaunchedEffect(catalog) {
                 projects = withContext(Dispatchers.IO) { catalog.list() }
             }
+            // Just-in-time permission requests: the export request is held only while
+            // the system dialog is up, then started from the launcher callback.
+            var pendingExportRequest by remember { mutableStateOf<ExportRequest?>(null) }
             val notificationPermission =
-                rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
+                rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+                    pendingExportRequest?.let { pending ->
+                        pendingExportRequest = null
+                        // A denied notification permission must never block the export.
+                        ExportForegroundService.start(context, pending)
+                    }
+                }
+            val storagePermission =
+                rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+                    val pending = pendingExportRequest
+                    pendingExportRequest = null
+                    if (pending != null) {
+                        if (granted) {
+                            ExportForegroundService.start(context, pending)
+                        } else {
+                            val deniedToast =
+                                Toast.makeText(
+                                    context,
+                                    "Storage permission denied; export not started",
+                                    Toast.LENGTH_LONG,
+                                )
+                            deniedToast.show()
+                        }
+                    }
+                }
             DisposableEffect(projectStore) {
                 onDispose { projectStore.close() }
-            }
-            LaunchedEffect(Unit) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                    ContextCompat.checkSelfPermission(
-                        context,
-                        Manifest.permission.POST_NOTIFICATIONS,
-                    ) != PackageManager.PERMISSION_GRANTED
-                ) {
-                    notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
-                }
             }
             KinetixStudioApp(
                 deviceProfile = deviceProfile,
@@ -110,9 +132,81 @@ class MainActivity : ComponentActivity() {
                 platformApi = kinetix.platformApi,
                 mediaPath = demoMediaPath(context),
                 exportStateFlow = ExportForegroundService.state,
-                onExport = { request -> ExportForegroundService.start(context, request) },
+                onExport = { request ->
+                    when {
+                        Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                            ContextCompat.checkSelfPermission(
+                                context,
+                                Manifest.permission.POST_NOTIFICATIONS,
+                            ) != PackageManager.PERMISSION_GRANTED -> {
+                            pendingExportRequest = request
+                            notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+                        }
+
+                        Build.VERSION.SDK_INT <= Build.VERSION_CODES.P &&
+                            ContextCompat.checkSelfPermission(
+                                context,
+                                Manifest.permission.WRITE_EXTERNAL_STORAGE,
+                            ) != PackageManager.PERMISSION_GRANTED -> {
+                            pendingExportRequest = request
+                            storagePermission.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                        }
+
+                        else -> {
+                            ExportForegroundService.start(context, request)
+                        }
+                    }
+                },
                 onCancelExport = { ExportForegroundService.cancel(context) },
+                onOpenExport = { uri ->
+                    runCatching { context.startActivity(ExportUriHelper.buildViewIntent(context, uri)) }
+                },
+                onShareExport = { uri ->
+                    runCatching {
+                        context.startActivity(
+                            Intent.createChooser(ExportUriHelper.buildShareIntent(context, uri), "Share export"),
+                        )
+                    }
+                },
                 projects = projects,
+                onShareDiagnostics = {
+                    ioScope.launch {
+                        val zipFile =
+                            withContext(Dispatchers.IO) {
+                                val packageInfo = context.packageManager.getPackageInfo(context.packageName, 0)
+
+                                @Suppress("DEPRECATION")
+                                val versionName = packageInfo.versionName ?: "unknown"
+                                val versionCode =
+                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                                        packageInfo.longVersionCode.toInt()
+                                    } else {
+                                        @Suppress("DEPRECATION")
+                                        packageInfo.versionCode
+                                    }
+                                DiagnosticReportBuilder.buildZip(
+                                    outputFile =
+                                        File(
+                                            context.filesDir,
+                                            "exports/kinetix-diag-${System.currentTimeMillis()}.zip",
+                                        ),
+                                    profile = deviceProfile,
+                                    quirks = quirks,
+                                    remoteConfig = kinetix.remoteConfigStore.config.value,
+                                    renderGuard = renderGuard,
+                                    events = kinetix.diagnosticRingBuffer.snapshot(),
+                                    appVersionName = versionName,
+                                    appVersionCode = versionCode,
+                                )
+                            }
+                        context.startActivity(
+                            Intent.createChooser(
+                                ExportUriHelper.buildShareIntent(context, Uri.fromFile(zipFile).toString()),
+                                "Share Diagnostics",
+                            ),
+                        )
+                    }
+                },
                 onOpenProject = { projectId ->
                     activeProjectId = projectId
                     ioScope.launch {
@@ -139,6 +233,7 @@ class MainActivity : ComponentActivity() {
                 onUnregisterProxyWorker = kinetix.proxyPreemptionController::unregisterProxyWorker,
                 canStartProxy = kinetix.proxyPreemptionController::canStartProxy,
                 debugAutomation = debugAutomation,
+                quirks = quirks,
             )
         }
     }

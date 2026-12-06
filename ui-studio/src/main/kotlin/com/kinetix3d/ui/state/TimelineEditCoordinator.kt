@@ -1,0 +1,298 @@
+/*
+ * Kinetix3D Studio — :ui-studio
+ * Timeline edit owner: ProjectState plus bounded undo/redo and the TASK-006F
+ * V1 rebinding policy.
+ */
+
+package com.kinetix3d.ui.state
+
+import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.Stable
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import com.kinetix3d.model.ClipNode
+import com.kinetix3d.model.MediaAssetDescriptor
+import com.kinetix3d.model.ProjectEditor
+import com.kinetix3d.model.ProjectState
+import com.kinetix3d.model.TrackType
+
+@Stable
+class TimelineEditCoordinator(
+    initialProject: ProjectState,
+    /** Shared with [StudioStateHolder] so selection survives coordinator calls. */
+    val selectedClipIdState: MutableState<String?> = mutableStateOf(null),
+) {
+    val demoStateState = mutableStateOf(initialProject)
+
+    /** Convenience accessor over [demoStateState]. */
+    var demoState: ProjectState
+        get() = demoStateState.value
+        set(value) {
+            demoStateState.value = value
+        }
+
+    val undoStack = mutableStateListOf<ProjectState>()
+    val redoStack = mutableStateListOf<ProjectState>()
+
+    /** Persistence hook installed by the composition ((state, status message) -> Unit). */
+    var onPersist: (ProjectState, String) -> Unit = { _, _ -> }
+
+    /** Persistence hook for gestures whose original code only reported failures. */
+    var onPersistQuiet: (ProjectState) -> Unit = {}
+
+    /** Clip-split persistence hook (ProjectStore.recordClipSplit). */
+    var onClipSplit: (ProjectState, ClipNode, ClipNode) -> Unit = { _, _, _ -> }
+
+    /** Clip-delete persistence hook (ProjectStore.recordClipDelete). */
+    var onClipDelete: (ProjectState, String) -> Unit = { _, _ -> }
+
+    /** In-progress gesture snapshots. */
+    var trimBefore: ProjectState? = null
+    var moveBefore: ProjectState? = null
+
+    val canUndo: Boolean get() = undoStack.isNotEmpty()
+    val canRedo: Boolean get() = redoStack.isNotEmpty()
+
+    /** Records one edit with the 50-entry undo ceiling; no-op for identical state. */
+    fun applyEdit(updated: ProjectState) {
+        if (updated != demoState) {
+            undoStack.add(demoState)
+            if (undoStack.size > UNDO_LIMIT) undoStack.removeAt(0)
+            redoStack.clear()
+            demoState = updated
+        }
+    }
+
+    /** Records an in-progress gesture (trim/move) before it commits. */
+    fun pushUndo(before: ProjectState) {
+        undoStack.add(before)
+        if (undoStack.size > UNDO_LIMIT) undoStack.removeAt(0)
+        redoStack.clear()
+    }
+
+    fun undo() {
+        val previous = undoStack.removeLastOrNull() ?: return
+        redoStack.add(demoState)
+        demoState = previous
+        selectedClipIdState.value = null
+        onPersist(previous, "undo saved")
+    }
+
+    fun redo() {
+        val next = redoStack.removeLastOrNull() ?: return
+        undoStack.add(demoState)
+        demoState = next
+        selectedClipIdState.value = null
+        onPersist(next, "redo saved")
+    }
+
+    /** TASK-006F: rebind the active/first V1 clip to [asset]; returns (state, playhead). */
+    fun rebindV1ClipForAsset(
+        asset: MediaAssetDescriptor,
+        playheadUs: Long,
+    ): Pair<ProjectState, Long> = com.kinetix3d.ui.rebindV1ClipForAsset(demoState, asset, playheadUs)
+
+    /** Commit a trim/move gesture: records undo, applies and persists once. */
+    fun commitGesture(
+        before: ProjectState?,
+        updated: ProjectState,
+        status: String?,
+    ) {
+        if (before == null || updated == before) return
+        pushUndo(before)
+        demoState = updated
+        if (status != null) onPersist(updated, status) else onPersistQuiet(updated)
+    }
+
+    fun splitClip(
+        id: String,
+        playheadUs: Long,
+    ) {
+        val before = demoState
+        val updated = ProjectEditor.splitClip(before, id, playheadUs)
+        if (updated == before) return
+        val newId =
+            updated
+                .activeComposition()
+                .clips.keys
+                .firstOrNull { it !in before.activeComposition().clips }
+        val left = updated.activeComposition().clips[id]
+        val right = newId?.let { updated.activeComposition().clips[it] }
+        applyEdit(updated)
+        selectedClipIdState.value = newId ?: id
+        if (left != null && right != null) onClipSplit(updated, left, right)
+    }
+
+    fun splitAll(playheadUs: Long) {
+        val updated = ProjectEditor.splitAll(demoState, playheadUs)
+        if (updated == demoState) return
+        applyEdit(updated)
+        selectedClipIdState.value = null
+        onPersist(updated, "split all saved")
+    }
+
+    fun rippleTrim(
+        id: String,
+        stepUs: Long,
+    ) {
+        val clip = demoState.activeComposition().clips[id] ?: return
+        val updated = ProjectEditor.rippleTrimOut(demoState, id, clip.timelineOutUs - stepUs)
+        if (updated == demoState) return
+        applyEdit(updated)
+        onPersist(updated, "ripple saved")
+    }
+
+    fun moveSelected(deltaUs: Long) {
+        val id = selectedClipIdState.value ?: return
+        val clip = demoState.activeComposition().clips[id] ?: return
+        val updated = ProjectEditor.moveClip(demoState, id, (clip.timelineInUs + deltaUs).coerceAtLeast(0L))
+        if (updated == demoState) return
+        applyEdit(updated)
+        onPersist(updated, "moved")
+    }
+
+    fun slipClip(
+        id: String,
+        deltaUs: Long,
+    ) {
+        val updated = ProjectEditor.slipClip(demoState, id, deltaUs)
+        if (updated == demoState) return
+        applyEdit(updated)
+        onPersist(updated, "slipped")
+    }
+
+    fun slideClip(
+        id: String,
+        deltaUs: Long,
+    ) {
+        val updated = ProjectEditor.slideClip(demoState, id, deltaUs)
+        if (updated == demoState) return
+        applyEdit(updated)
+        onPersist(updated, "slid")
+    }
+
+    fun detachAudio(id: String) {
+        val updated = ProjectEditor.detachAudio(demoState, id)
+        if (updated == demoState) return
+        applyEdit(updated)
+        onPersist(updated, "audio detached")
+    }
+
+    fun deleteClip(id: String) {
+        val updated = ProjectEditor.removeClip(demoState, id)
+        if (updated == demoState) return
+        applyEdit(updated)
+        selectedClipIdState.value = null
+        onClipDelete(updated, id)
+    }
+
+    /** Cycles the selected clip through the composition's clip order. */
+    fun cycleClip() {
+        val composition = demoState.activeComposition()
+        val ids =
+            composition.tracks.flatMap { track ->
+                composition.clips.values
+                    .filter { it.trackId == track.trackId }
+                    .sortedBy { it.timelineInUs }
+                    .map { it.clipId }
+            }
+        if (ids.isEmpty()) return
+        val index = ids.indexOf(selectedClipIdState.value)
+        selectedClipIdState.value = ids[(index + 1) % ids.size]
+    }
+
+    /** Adds a marker at [playheadUs]. */
+    fun addMarker(playheadUs: Long) {
+        val updated = ProjectEditor.addMarker(demoState, playheadUs)
+        if (updated == demoState) return
+        applyEdit(updated)
+        onPersist(updated, "marker added")
+    }
+
+    fun removeMarker(markerId: String) {
+        val updated = ProjectEditor.removeMarker(demoState, markerId)
+        if (updated == demoState) return
+        applyEdit(updated)
+        onPersist(updated, "marker removed")
+    }
+
+    fun removeAsset(assetId: String) {
+        val updated = demoState.copy(mediaPool = demoState.mediaPool.remove(assetId))
+        if (updated == demoState) return
+        applyEdit(updated)
+        onPersist(updated, "asset removed")
+    }
+
+    fun addAssetToTimeline(
+        asset: MediaAssetDescriptor,
+        playheadUs: Long,
+    ) {
+        val composition = demoState.activeComposition()
+        val track =
+            composition.tracks.firstOrNull { it.trackId == "V1" && it.type == TrackType.VIDEO }
+                ?: composition.tracks.firstOrNull { it.type == TrackType.VIDEO }
+                ?: return
+        val duration = if (asset.durationUs > 0L) minOf(asset.durationUs, 5_000_000L) else 3_000_000L
+        val updated =
+            ProjectEditor.addClip(
+                state = demoState,
+                trackId = track.trackId,
+                startUs = playheadUs,
+                durationUs = duration,
+                sourceInUs = 0L,
+                assetId = asset.assetId,
+            )
+        if (updated == demoState) return
+        applyEdit(updated)
+        onPersist(updated, "asset added")
+    }
+
+    fun addOverlay(
+        playheadUs: Long,
+        activeMediaPath: String?,
+    ) {
+        val composition = demoState.activeComposition()
+        val track =
+            composition.tracks.firstOrNull { it.trackId == "V2" && it.type == TrackType.VIDEO }
+                ?: composition.tracks.firstOrNull { it.type == TrackType.VIDEO }
+                ?: return
+        val path = activeMediaPath ?: return
+        val assetId =
+            demoState.mediaPool.values
+                .firstOrNull { it.uri == path }
+                ?.assetId ?: path
+        val updated =
+            ProjectEditor.addClip(
+                state = demoState,
+                trackId = track.trackId,
+                startUs = playheadUs,
+                durationUs = 3_000_000L,
+                sourceInUs = 500_000L,
+                assetId = assetId,
+            )
+        if (updated == demoState) return
+        applyEdit(updated)
+        onPersist(updated, "overlay added")
+    }
+
+    /** Applies composition settings (resolution/fps) through the undo stack. */
+    fun applySettings(
+        width: Int,
+        height: Int,
+        fps: Double,
+    ) {
+        val newSettings = demoState.settings.copy(width = width, height = height, fps = fps)
+        val composition = demoState.activeComposition().copy(settings = newSettings)
+        val updated =
+            demoState.copy(
+                settings = newSettings,
+                compositions = demoState.compositions.putting(composition.compositionId, composition),
+            )
+        applyEdit(updated)
+        onPersist(updated, "settings saved")
+    }
+
+    companion object {
+        const val UNDO_LIMIT = 50
+    }
+}

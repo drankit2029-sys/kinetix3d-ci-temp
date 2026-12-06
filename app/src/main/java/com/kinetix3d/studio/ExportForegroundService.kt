@@ -17,6 +17,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.media.MediaMetadataRetriever
 import android.os.Build
@@ -78,6 +79,9 @@ class ExportForegroundService : Service() {
     @Volatile
     private var cancelRequested = false
 
+    @Volatile
+    private var timedOut = false
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(
@@ -107,9 +111,29 @@ class ExportForegroundService : Service() {
                 "lowRam=${request.lowRamMode} project=${request.projectId} src=${request.sourcePath}",
         )
         createChannel()
-        startForeground(NOTIFICATION_ID, notification(0f, "Preparing export…"))
+        val prepNotification = notification(0f, "Preparing export…")
+        // API 35+ requires the explicit mediaProcessing type; ServiceCompat masks it
+        // off below API 35's bitmask and the platform then rejects the start with
+        // type none (targetSdk 37). Call the platform directly with the right type
+        // for each API level instead (zero NewApi lint errors on minSdk 26).
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+            startForeground(
+                NOTIFICATION_ID,
+                prepNotification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROCESSING,
+            )
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(
+                NOTIFICATION_ID,
+                prepNotification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MANIFEST,
+            )
+        } else {
+            startForeground(NOTIFICATION_ID, prepNotification)
+        }
         mutableState.value = ExportState.Running(0f)
         cancelRequested = false
+        timedOut = false
         job?.cancel()
         job =
             scope.launch {
@@ -152,7 +176,12 @@ class ExportForegroundService : Service() {
                 } catch (throwable: Throwable) {
                     if (throwable is CancellationException || cancelRequested) {
                         android.util.Log.d("KinetixExport", "cancelled")
-                        mutableState.value = ExportState.Cancelled
+                        mutableState.value =
+                            if (timedOut) {
+                                ExportState.Failure("Export time limit reached")
+                            } else {
+                                ExportState.Cancelled
+                            }
                     } else {
                         android.util.Log.e("KinetixExport", "export failed", throwable)
                         mutableState.value = ExportState.Failure(throwable.message ?: "Export failed")
@@ -170,6 +199,22 @@ class ExportForegroundService : Service() {
                 }
             }
         return START_NOT_STICKY
+    }
+
+    /**
+     * Android 15+ foreground-service timeout callback. mediaProcessing services
+     * have a limited runtime budget; record the timeout and stop cleanly so the
+     * platform never raises RemoteServiceException.
+     */
+    override fun onTimeout(
+        startId: Int,
+        fgsType: Int,
+    ) {
+        timedOut = true
+        cancelRequested = true
+        mutableState.value = ExportState.Failure("Export time limit reached")
+        job?.cancel()
+        stopSelf(startId)
     }
 
     // ------------------------------------------------------------------
@@ -468,9 +513,7 @@ class ExportForegroundService : Service() {
         uri: String,
         frames: Int,
     ) {
-        val viewIntent =
-            Intent(Intent.ACTION_VIEW, android.net.Uri.parse(uri))
-                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        val viewIntent = ExportUriHelper.buildViewIntent(this, uri)
         val pending =
             PendingIntent.getActivity(
                 this,

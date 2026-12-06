@@ -3,13 +3,15 @@
  * Phase 6B pure-Kotlin GLSL sandbox validator. No android.*, no GL. JVM-testable.
  *
  * Safety pipeline (ORDER MATTERS):
- *   1. strip block comments and `//` line comments FIRST
- *   2. block `#define` macros
- *   3. block banned `#extension`s
- *   4. reject unbounded `while` / `do` loops
- *   5. cap nested `for` iteration product (<= 512, nesting depth <= 2)
- *   6. parse `@slider` / `@color` / `@point2d` params
- *   7. wrap user fragment snippet into the `#version 300 es` FullscreenQuadEs3
+ *   0. bounded preprocessing ([SafeGlslPreprocessor]): <= 32 KB source, <= 64
+ *      constant `#define`s, expansion depth <= 2, <= 64 KB expanded output;
+ *      rejects `#include`, `##` token pasting and banned `#extension`s
+ *   1. strip block comments and `//` line comments
+ *   2. block banned `#extension`s
+ *   3. reject unbounded `while` / `do` loops
+ *   4. cap nested `for` iteration product (<= 256, nesting depth <= 2)
+ *   5. parse `@slider` / `@color` / `@point2d` params
+ *   6. wrap user fragment snippet into the `#version 300 es` FullscreenQuadEs3
  *      contract (`in vec2 vUv; out vec4 fragColor;`)
  *
  * Structured errors are line-numbered. Nothing here ever runs user code.
@@ -68,47 +70,14 @@ object GlslSandboxValidator {
     const val CONTRACT_OUTPUT: String = "out vec4 fragColor;"
 
     /** Max total nested-for iteration product. */
-    const val MAX_LOOP_ITERATION_PRODUCT: Long = 512L
+    const val MAX_LOOP_ITERATION_PRODUCT: Long = 256L
 
     /** Max nested `for` depth. */
     const val MAX_LOOP_DEPTH: Int = 2
 
     /** Extensions that are never permitted in the sandbox. */
-    val BANNED_EXTENSIONS: Set<String> =
-        setOf(
-            "all",
-            "GL_OES_standard_derivatives",
-            "GL_OES_EGL_image_external",
-            "GL_OES_EGL_image_external_essl3",
-            "GL_EXT_frag_depth",
-            "GL_EXT_draw_buffers",
-            "GL_EXT_shader_framebuffer_fetch",
-            "GL_EXT_shader_texture_lod",
-            "GL_EXT_gpu_shader5",
-            "GL_EXT_geometry_shader",
-            "GL_EXT_tessellation_shader",
-            "GL_EXT_multi_draw_arrays",
-            "GL_EXT_shader_io_blocks",
-            "GL_EXT_separate_shader_objects",
-            "GL_EXT_texture_buffer",
-            "GL_EXT_texture_cube_map_array",
-            "GL_ANDROID_extension_pack_es31a",
-            "GL_KHR_blend_equation_advanced",
-            "GL_KHR_robustness",
-            "GL_NV_",
-            "GL_ARB_",
-            "GL_AMD_",
-            "GL_APPLE_",
-            "GL_WEBGL_",
-            "GL_MESA_",
-            "GL_QCOM_",
-            "GL_SAMSUNG_",
-            "GL_HUAWEI_",
-            "GL_IMG_",
-            "GL_VIVANTE_",
-            "GL_OES_",
-            "GL_EXT_",
-        )
+    val BANNED_EXTENSIONS: Set<String>
+        get() = SafeGlslPreprocessor.BANNED_EXTENSIONS
 
     private val annotationRegex =
         Regex("""@(slider|color|point2d)\s*\(([^)]*)\)""", RegexOption.IGNORE_CASE)
@@ -153,20 +122,28 @@ object GlslSandboxValidator {
         userUniforms: String = "",
     ): GlslValidationResult {
         val errors = ArrayList<GlslError>()
-        val original = source
 
-        // 1. Strip comments FIRST (annotations parsed from both raw + stripped).
+        // 0. Bounded preprocessing: #define expansion, #include/##/extension bans,
+        //    32 KB source / 64 defines / depth 2 / 64 KB expanded ceilings.
+        val preprocessed = SafeGlslPreprocessor.preprocess(source)
+        if (preprocessed is SafeGlslPreprocessResult.Error) {
+            val noComments = stripComments(source)
+            val params = mergeParams(extractAnnotations(noComments) + extractAnnotations(source))
+            return GlslValidationResult.Invalid(
+                errors = preprocessed.errors.sortedBy { it.line },
+                wrappedSource = wrap(sanitizeBody(noComments), params, userUniforms),
+            )
+        }
+        val original = (preprocessed as SafeGlslPreprocessResult.Ok).source
+        val rawSource = source
+
+        // 1. Strip comments (annotations parsed from both raw + stripped).
         val noComments = stripComments(original)
-        val annotationsFromRaw = extractAnnotations(original)
+        val annotationsFromRaw = extractAnnotations(rawSource)
         val annotationsFromStripped = extractAnnotations(noComments)
 
-        // 2. Block #define macros.
+        // 2. Block banned extensions.
         scanLines(noComments) { lineNo, line ->
-            val trimmed = line.trim()
-            if (trimmed.startsWith("#define") || Regex("""^\s*#\s*define\b""").containsMatchIn(line)) {
-                errors.add(GlslError(lineNo, "`#define` macros are blocked in the GLSL sandbox", line.trim()))
-            }
-            // 3. Block banned extensions.
             val extMatch = Regex("""^\s*#\s*extension\s+(\S+)\s*:\s*(\S+)""").find(line)
             if (extMatch != null) {
                 val name = extMatch.groupValues[1].trim()
@@ -179,7 +156,7 @@ object GlslSandboxValidator {
             }
         }
 
-        // 4/5. Loop analysis on comment-stripped source.
+        // 3/4. Loop analysis on comment-stripped source.
         val loopIssues = analyzeLoops(noComments)
         errors.addAll(loopIssues)
 
@@ -355,7 +332,7 @@ object GlslSandboxValidator {
     // Loop analysis
     // ------------------------------------------------------------------
 
-    /** Rejects unbounded while/do; caps nested-for product <= 512 & depth <= 2. */
+    /** Rejects unbounded while/do; caps nested-for product <= 256 & depth <= 2. */
     fun analyzeLoops(noComments: String): List<GlslError> {
         val errors = ArrayList<GlslError>()
         val lines = noComments.lines()
@@ -545,11 +522,7 @@ object GlslSandboxValidator {
     // Helpers
     // ------------------------------------------------------------------
 
-    private fun isBannedExtension(name: String): Boolean {
-        if (name in BANNED_EXTENSIONS) return true
-        // Prefix entries (e.g. "GL_EXT_") match any extension with that prefix.
-        return BANNED_EXTENSIONS.any { it.endsWith("_") && name.startsWith(it) }
-    }
+    private fun isBannedExtension(name: String): Boolean = SafeGlslPreprocessor.isBannedExtension(name)
 
     private fun scanLines(
         text: String,

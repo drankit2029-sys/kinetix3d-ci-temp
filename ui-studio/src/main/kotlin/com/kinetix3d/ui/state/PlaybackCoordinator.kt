@@ -1,0 +1,144 @@
+/*
+ * Kinetix3D Studio — :ui-studio
+ * Playback owner: hoisted PlaybackClock, transport flags, audio lifecycle and
+ * the per-frame tick advance. The playhead lives in a non-delegated
+ * MutableLongState owned by [StudioStateHolder] so root recomposition stays 0.
+ */
+
+package com.kinetix3d.ui.state
+
+import androidx.compose.runtime.MutableLongState
+import androidx.compose.runtime.Stable
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import com.kinetix3d.media.AudioPlayback
+import com.kinetix3d.render.playback.PlaybackClock
+
+@Stable
+class PlaybackCoordinator(
+    /** Non-delegated hot playhead state (only read in leaf scopes). */
+    val playheadUsState: MutableLongState = mutableLongStateOf(0L),
+    durationUs: Long = 1L,
+    frameRate: Double = 60.0,
+) {
+    /** Hoisted monotonic clock: survives Timeline <-> Trackpad <-> Curve <-> Node Studio swaps. */
+    val clock: PlaybackClock = PlaybackClock(durationUs, frameRate)
+
+    val isPlayingState = mutableStateOf(false)
+    val mutedState = mutableStateOf(false)
+    val audioPlaybackState = mutableStateOf<AudioPlayback?>(null)
+
+    /** Keep the clock bounds in sync with the edited timeline. */
+    fun updateTimeline(
+        durationUs: Long,
+        fps: Double,
+    ) {
+        clock.durationUs = durationUs
+        clock.frameRate = fps
+    }
+
+    /** User scrub / keyboard seek only: this is the ONLY path that re-anchors the clock. */
+    fun onPlayheadChange(ptsUs: Long) {
+        playheadUsState.longValue = ptsUs
+        clock.seekTo(ptsUs, System.nanoTime())
+    }
+
+    /** Audio-master position (absolute timeline us) or null when silent. */
+    fun audioPositionUs(audioPlayback: AudioPlayback?): Long? =
+        if (audioPlayback != null && audioPlayback.isActive()) {
+            audioPlayback.positionUsOrNull()?.let { audioPlayback.startPtsUs() + it }
+        } else {
+            null
+        }
+
+    /**
+     * One frame of the playback loop. Audio is the master clock and re-syncs the
+     * wall clock; otherwise the monotonic wall clock is read via
+     * [PlaybackClock.framePtsUsAt] and NEVER seekTo/reset.
+     */
+    fun advanceFrame(
+        frameNanos: Long,
+        audioPositionUs: Long?,
+    ): Long {
+        val nextPts =
+            if (audioPositionUs != null) {
+                clock.seekTo(audioPositionUs, frameNanos)
+                audioPositionUs
+            } else {
+                clock.framePtsUsAt(frameNanos)
+            }
+        playheadUsState.longValue = nextPts
+        return nextPts
+    }
+
+    fun play(nowNanos: Long = System.nanoTime()) {
+        clock.play(nowNanos)
+    }
+
+    fun pause(nowNanos: Long = System.nanoTime()) {
+        clock.pause(nowNanos)
+    }
+
+    /** Opens the audio source (original clip, never the video-only proxy). */
+    fun openAudioSource(sourcePath: String?): AudioPlayback? {
+        val playback = sourcePath?.let { AudioPlayback(it) }
+        audioPlaybackState.value = playback
+        return playback
+    }
+
+    /** Closes the active audio source (idempotent). */
+    fun closeAudioSource() {
+        audioPlaybackState.value?.close()
+        audioPlaybackState.value = null
+    }
+
+    /** Applies the 3-band EQ to the active audio source. */
+    fun applyEq(
+        lowDb: Float,
+        midDb: Float,
+        highDb: Float,
+    ) {
+        audioPlaybackState.value?.setEq(lowDb, midDb, highDb)
+    }
+
+    /** Starts/stops audio transport in lockstep with video playback. */
+    fun syncAudioTransport(
+        playing: Boolean,
+        muted: Boolean,
+        playheadUs: Long,
+    ) {
+        val playback = audioPlaybackState.value
+        if (playing) {
+            playback?.start(playheadUs)
+            playback?.setVolume(if (muted) 0f else 1f)
+        } else {
+            playback?.stop()
+        }
+    }
+
+    /**
+     * Playback tick loop: audio is the master clock when present; otherwise the
+     * wall clock advances monotonically (no seekTo reset per frame).
+     */
+    suspend fun runPlaybackTickLoop(
+        isPlaying: () -> Boolean,
+        stop: () -> Unit,
+        playheadUs: () -> Long,
+        audioPositionUs: () -> Long?,
+    ) {
+        if (!isPlaying()) {
+            pause()
+            return
+        }
+        val startNanos = System.nanoTime()
+        clock.seekTo(playheadUs(), startNanos)
+        clock.play(startNanos)
+        while (isPlaying()) {
+            androidx.compose.runtime.withFrameNanos { frameNanos ->
+                val audio = audioPositionUs()
+                advanceFrame(frameNanos, audio)
+                if (audio == null && !clock.isPlaying) stop()
+            }
+        }
+    }
+}

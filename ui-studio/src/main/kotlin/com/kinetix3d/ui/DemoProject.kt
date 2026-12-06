@@ -10,6 +10,7 @@ import com.kinetix3d.model.AudioClipPayload
 import com.kinetix3d.model.ClipNode
 import com.kinetix3d.model.CompSettings
 import com.kinetix3d.model.CompositionGraph
+import com.kinetix3d.model.MediaAssetDescriptor
 import com.kinetix3d.model.NodeGraph
 import com.kinetix3d.model.ProjectState
 import com.kinetix3d.model.TextClipPayload
@@ -121,4 +122,99 @@ fun ProjectState.trimClip(
     return copy(
         compositions = compositions.putting(composition.compositionId, updatedComposition),
     )
+}
+
+private const val MIN_IMAGE_CLIP_US = 3_000_000L
+private const val MIN_BOUND_CLIP_US = 1_000_000L
+
+/**
+ * Rebinds the active V1 video clip (or the first V1 clip / a fresh one) to
+ * [asset] so a selected/imported video is never overridden by an older clip.
+ * Unbound demo placeholders are bound too, so scrubbing forward never drops
+ * back to an empty source. Returns the updated project and the playhead that
+ * shows the bound clip. Pure: unit-testable on the JVM.
+ */
+internal fun rebindV1ClipForAsset(
+    state: ProjectState,
+    asset: MediaAssetDescriptor,
+    playheadUs: Long,
+): Pair<ProjectState, Long> {
+    val composition = state.activeComposition()
+    val v1Track =
+        composition.tracks.firstOrNull { it.trackId == "V1" && it.type == TrackType.VIDEO }
+            ?: composition.tracks.firstOrNull { it.type == TrackType.VIDEO }
+    val v1TrackId = v1Track?.trackId ?: "V1"
+    val tracks =
+        if (v1Track == null) {
+            composition.tracks.add(TrackNode(v1TrackId, TrackType.VIDEO))
+        } else {
+            composition.tracks
+        }
+    var clips = composition.clips
+
+    fun bound(clip: ClipNode): ClipNode {
+        // Images (durationUs == 0) keep their clip length and NEVER collapse to 0.
+        val duration =
+            if (asset.durationUs <= 0L) {
+                clip.durationUs.coerceAtLeast(MIN_IMAGE_CLIP_US)
+            } else {
+                val available = (asset.durationUs - clip.sourceInUs).coerceAtLeast(1L)
+                clip.durationUs.coerceIn(1L, available)
+            }
+        return clip.copy(
+            assetId = asset.assetId,
+            timelineOutUs = clip.timelineInUs + duration,
+            sourceOutUs = clip.sourceInUs + duration,
+        )
+    }
+
+    val v1Clips = clips.values.filter { it.trackId == v1TrackId }.sortedBy { it.timelineInUs }
+    val active = v1Clips.firstOrNull { playheadUs >= it.timelineInUs && playheadUs < it.timelineOutUs }
+    var targetPlayheadUs = playheadUs
+    if (active != null) {
+        clips = clips.putting(active.clipId, bound(active))
+    } else {
+        val first = v1Clips.firstOrNull()
+        if (first != null) {
+            val rebound = bound(first)
+            clips = clips.putting(first.clipId, rebound)
+            targetPlayheadUs = rebound.timelineInUs
+        } else {
+            val duration =
+                if (asset.durationUs > 0L) {
+                    asset.durationUs.coerceAtLeast(MIN_BOUND_CLIP_US)
+                } else {
+                    MIN_IMAGE_CLIP_US
+                }
+            val clipId =
+                generateSequence(1) { it + 1 }
+                    .map { "v1-${asset.assetId}-$it" }
+                    .first { it !in clips }
+            clips =
+                clips.putting(
+                    clipId,
+                    ClipNode(
+                        clipId = clipId,
+                        trackId = v1TrackId,
+                        timelineInUs = 0L,
+                        timelineOutUs = duration,
+                        assetId = asset.assetId,
+                    ),
+                )
+            targetPlayheadUs = 0L
+        }
+    }
+    // Bind any remaining unbound V1 placeholders (e.g. demo clips).
+    clips.values
+        .filter { it.trackId == v1TrackId && it.assetId == null }
+        .toList()
+        .forEach { clips = clips.putting(it.clipId, bound(it)) }
+
+    val updatedComposition = composition.copy(clips = clips, tracks = tracks)
+    val updatedState =
+        state.copy(
+            mediaPool = state.mediaPool.putting(asset.assetId, asset),
+            compositions = state.compositions.putting(composition.compositionId, updatedComposition),
+        )
+    return updatedState to targetPlayheadUs
 }

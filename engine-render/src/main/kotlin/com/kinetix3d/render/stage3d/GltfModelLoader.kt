@@ -1,7 +1,9 @@
 /*
  * Kinetix3D Studio — engine-render
  * Phase 6B Filament glTF/GLB loader (gltfio). Lazy; original-source only.
- * [GlbValidator]: magic 0x46546C67, version 2, <= 32 MB, <= 250_000 verts.
+ * [GlbValidator] UGC ceilings run on every path before assetLoader.createAsset:
+ * 15 MB, 100k verts, 100k triangles, 2048px textures, 16 meshes/materials,
+ * and external/traversal URI rejection.
  */
 
 package com.kinetix3d.render.stage3d
@@ -52,12 +54,16 @@ class GltfModelLoader(
     /** Load + validate a GLB file from disk (original source, not proxy). */
     fun loadGlbFile(file: File): LoadedModel? {
         if (!file.isFile) return null
+        // Reject oversized files before reading them into memory.
+        if (file.length() > GlbValidator.MAX_BYTES) return null
         val bytes = file.readBytes()
         return loadGlb(bytes)
     }
 
-    /** Load a glTF JSON (with external resources already added to [resourceLoader]). */
+    /** Load a glTF JSON (self-contained; external URIs are rejected by [GlbValidator]). */
     fun loadGltf(jsonBytes: ByteArray): LoadedModel? {
+        val validation = GlbValidator.validateJson(jsonBytes)
+        if (!validation.ok) return null
         val buffer =
             ByteBuffer
                 .allocateDirect(

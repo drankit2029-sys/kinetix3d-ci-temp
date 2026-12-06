@@ -2,6 +2,7 @@ package com.kinetix3d.render.glsl
 
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -24,8 +25,10 @@ class GlslSandboxValidatorTest {
         val result = GlslSandboxValidator.validate(source) as GlslValidationResult.Valid
         assertTrue(result.wrappedSource.startsWith("#version 300 es"))
 
-        // A real #define is blocked.
-        assertTrue(errors("void main(){ int x = 1; }\n#define EVIL 1\n").any { it.message.contains("#define") })
+        // A safe constant #define is allowed through the bounded preprocessor.
+        assertTrue(errors("void main(){ int x = 1; }\n#define EVIL 1\n").isEmpty())
+        // #include is blocked.
+        assertTrue(errors("#include \"evil.glsl\"\nvoid main(){}\n").any { it.message.contains("#include") })
         // A real banned extension is blocked.
         assertTrue(
             errors("#extension GL_EXT_gpu_shader5 : enable\nvoid main(){}\n").any { it.message.contains("banned") },
@@ -67,8 +70,8 @@ class GlslSandboxValidatorTest {
     }
 
     @Test
-    fun `nested for product above 512 is rejected`() {
-        // 32 * 32 = 1024 > 512.
+    fun `nested for product above 256 is rejected`() {
+        // 32 * 32 = 1024 > 256.
         val source =
             """
             void main() {
@@ -86,13 +89,13 @@ class GlslSandboxValidatorTest {
 
     @Test
     fun `nested for product at the cap is allowed`() {
-        // 8 * 64 = 512 (depth 2).
+        // 8 * 32 = 256 (depth 2).
         val source =
             """
             void main() {
               float acc = 0.0;
               for (int i = 0; i < 8; i++) {
-                for (int j = 0; j < 64; j++) {
+                for (int j = 0; j < 32; j++) {
                   acc += float(i * j);
                 }
               }
@@ -100,6 +103,20 @@ class GlslSandboxValidatorTest {
             }
             """.trimIndent()
         assertTrue(errors(source).isEmpty())
+        // 8 * 33 = 264 > 256 is rejected.
+        val above =
+            """
+            void main() {
+              float acc = 0.0;
+              for (int i = 0; i < 8; i++) {
+                for (int j = 0; j < 33; j++) {
+                  acc += float(i * j);
+                }
+              }
+              fragColor = vec4(acc);
+            }
+            """.trimIndent()
+        assertTrue(errors(above).any { it.message.contains("iteration product") })
     }
 
     @Test
@@ -203,7 +220,10 @@ class GlslSandboxValidatorTest {
 
     @Test
     fun `invalid result is null from the convenience accessor`() {
-        assertNull(GlslSandboxValidator.wrappedSourceOrNull("#define X 1\nvoid main(){}"))
+        // Safe constant defines now pass through the bounded preprocessor.
+        assertNotNull(GlslSandboxValidator.wrappedSourceOrNull("#define X 1\nvoid main(){ float y = X; }"))
+        // A recursive define bomb is still rejected.
+        assertNull(GlslSandboxValidator.wrappedSourceOrNull("#define A A\nvoid main(){ float y = A; }"))
     }
 
     @Test

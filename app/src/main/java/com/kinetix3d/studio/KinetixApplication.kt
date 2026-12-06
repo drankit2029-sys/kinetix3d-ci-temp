@@ -9,20 +9,28 @@
 package com.kinetix3d.studio
 
 import android.app.Application
+import android.os.Build
 import android.util.Log
 import com.kinetix3d.media.DecoderPool
 import com.kinetix3d.model.DeviceCapabilityProfile
 import com.kinetix3d.model.DirtyRenderLock
+import com.kinetix3d.model.GpuCodecQuirks
+import com.kinetix3d.model.GpuCodecQuirksRegistry
 import com.kinetix3d.platform.HardwareCapabilityProfiler
 import com.kinetix3d.platform.PlatformApiProvider
 import com.kinetix3d.platform.api.PlatformApi
+import com.kinetix3d.platform.ops.DiagnosticRingBuffer
+import com.kinetix3d.platform.ops.RemoteConfigStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -67,8 +75,33 @@ class KinetixApplication : Application() {
      */
     val renderGuard: StateFlow<DirtyRenderLock.Inspection?> = mutableRenderGuard.asStateFlow()
 
+    /** Signed kill-switch store backed by the no-backup directory (set in onCreate). */
+    lateinit var remoteConfigStore: RemoteConfigStore
+        private set
+
+    /** Bounded operational event log consumed by the diagnostics report (set in onCreate). */
+    lateinit var diagnosticRingBuffer: DiagnosticRingBuffer
+        private set
+
+    /** Live resolved quirks: built-in GPU/SoC rules merged with the signed kill switch. */
+    lateinit var quirks: StateFlow<GpuCodecQuirks>
+        private set
+
     override fun onCreate() {
         super.onCreate()
+        // Context-dependent state is created here: Application property
+        // initializers run before attachBaseContext.
+        remoteConfigStore = RemoteConfigStore(File(noBackupFilesDir, "remote_config.json"))
+        diagnosticRingBuffer = DiagnosticRingBuffer()
+        quirks =
+            combine(deviceProfile, remoteConfigStore.config) { profile, killSwitch ->
+                GpuCodecQuirksRegistry.resolve(
+                    glRenderer = profile.glRenderer,
+                    socModel = currentSocModel(),
+                    deviceModel = Build.MODEL,
+                    killSwitch = killSwitch,
+                )
+            }.stateIn(appScope, SharingStarted.Eagerly, GpuCodecQuirks())
         val profiler = HardwareCapabilityProfiler(this)
         val cachedProfile = profiler.loadCachedProfile()
         val initialProfile = cachedProfile ?: DeviceCapabilityProfile.tier2Default(approximate = true)
@@ -91,13 +124,30 @@ class KinetixApplication : Application() {
                 }
             }
         }
+        appScope.launch {
+            // Cached signed config: fail-open to DEFAULT on missing/corrupt/expired.
+            withContext(Dispatchers.IO) {
+                remoteConfigStore.loadCached(System.currentTimeMillis() / 1000)
+            }
+        }
+        appScope.launch {
+            quirks.collect { resolved ->
+                resolved.maxHwDecodersOverride?.let { override ->
+                    decoderPool.updateCapacity(override)
+                }
+            }
+        }
     }
+
+    private fun currentSocModel(): String =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) Build.SOC_MODEL else Build.HARDWARE
 
     private fun attachThermalListener(api: PlatformApi) {
         trimRegistration?.close()
-        trimRegistration = api.thermalAndMemory.registerTrimCallback { reason ->
-            proxyPreemptionController.onTrimReason(reason)
-        }
+        trimRegistration =
+            api.thermalAndMemory.registerTrimCallback { reason ->
+                proxyPreemptionController.onTrimReason(reason)
+            }
     }
 
     private suspend fun inspectRenderGuard() {
