@@ -69,6 +69,7 @@ import com.kinetix3d.media.ScheduledClip
 import com.kinetix3d.model.ClipNode
 import com.kinetix3d.model.DeviceCapabilityProfile
 import com.kinetix3d.model.DirtyRenderLock
+import com.kinetix3d.model.GpuCodecQuirks
 import com.kinetix3d.model.MediaAssetDescriptor
 import com.kinetix3d.model.NodeGraph
 import com.kinetix3d.model.ProjectState
@@ -182,6 +183,8 @@ fun KinetixStudioApp(
     onUnregisterProxyWorker: (AllIntraProxyWorker) -> Unit = {},
     canStartProxy: () -> Boolean = { true },
     debugAutomation: DebugAutomationConfig? = null,
+    quirks: GpuCodecQuirks = GpuCodecQuirks(),
+    onShareDiagnostics: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -514,6 +517,10 @@ fun KinetixStudioApp(
     LaunchedEffect(renderView, activeSourcePath) {
         renderView?.setSourcePath(activeSourcePath)
     }
+    // Live quirk/kill-switch updates propagate down to the GL render thread.
+    LaunchedEffect(renderView, quirks) {
+        renderView?.setQuirks(quirks)
+    }
     DisposableEffect(Unit) {
         onDispose {
             renderView?.let { view ->
@@ -798,6 +805,7 @@ fun KinetixStudioApp(
                     rangeDurationUs = rangeDurationUs,
                     effectiveNodeGraph = effectiveNodeGraph,
                     deviceProfile = deviceProfile,
+                    onShareDiagnostics = onShareDiagnostics,
                 )
             }
         }

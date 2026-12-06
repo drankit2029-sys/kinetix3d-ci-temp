@@ -15,6 +15,7 @@ import com.kinetix3d.media.DecoderPool
 import com.kinetix3d.model.CompSettings
 import com.kinetix3d.model.CompositionGraph
 import com.kinetix3d.model.DeviceCapabilityProfile
+import com.kinetix3d.model.GpuCodecQuirks
 import com.kinetix3d.model.NodeGraph
 import com.kinetix3d.model.ProjectState
 import com.kinetix3d.model.TransientOverrideMap
@@ -35,6 +36,7 @@ class KinetixRenderView
         SurfaceHolder.Callback {
         private val renderThread = RenderThread(context.filesDir)
         private var profile = DeviceCapabilityProfile.tier2Default()
+        private var quirks = GpuCodecQuirks()
         private var projectState: ProjectState? = null
         private var projectGraph: NodeGraph? = null
         private var playheadUs = 0L
@@ -92,6 +94,14 @@ class KinetixRenderView
             if (this.profile == profile) return
             this.profile = profile
             renderThread.setProfile(profile)
+            if (ticketPosted) postDemoTicket()
+        }
+
+        /** Applies live GPU/codec quirks; unchanged values are deduplicated. */
+        fun setQuirks(quirks: GpuCodecQuirks) {
+            if (this.quirks == quirks) return
+            this.quirks = quirks
+            renderThread.setQuirks(quirks)
             if (ticketPosted) postDemoTicket()
         }
 

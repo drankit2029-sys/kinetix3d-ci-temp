@@ -30,6 +30,11 @@ class ExportUriHelperTest {
     }
 
     @Test
+    fun inferMimeTypeMapsZipForDiagnostics() {
+        assertEquals("application/zip", ExportUriHelper.inferMimeType("file:///tmp/kinetix-diag-123.zip"))
+    }
+
+    @Test
     fun inferMimeTypeUnknownFallsBackToWildcard() {
         assertEquals("*/*", ExportUriHelper.inferMimeType("file:///tmp/export.xyz"))
         assertEquals("*/*", ExportUriHelper.inferMimeType("content://media/external/video/media/42"))

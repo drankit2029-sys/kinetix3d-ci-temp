@@ -13,6 +13,7 @@ import android.util.Log
 import com.kinetix3d.evaluator.FollowPathEvaluator
 import com.kinetix3d.evaluator.PolygonEvaluator
 import com.kinetix3d.model.DeviceCapabilityProfile
+import com.kinetix3d.model.GpuCodecQuirks
 import com.kinetix3d.model.NodeGraph
 import com.kinetix3d.model.NodeInput
 import com.kinetix3d.model.PolygonShape
@@ -42,6 +43,7 @@ class DagRenderExecutor(
     private val overlaySource: SourceTexture? = null,
     private val eglCore: EglCore? = null,
     private val profile: DeviceCapabilityProfile = DeviceCapabilityProfile.tier2Default(),
+    private val quirks: GpuCodecQuirks = GpuCodecQuirks(),
     private val onGlslErrors: (List<GlslError>) -> Unit = {},
 ) : AutoCloseable {
     private val passThrough = PassThroughKernel()
@@ -73,7 +75,7 @@ class DagRenderExecutor(
     private val phase4Quad = FullscreenQuadEs3()
 
     // ---- Phase 6 integration: Filament 3D stage, 3D particles, live GLSL ----
-    private val stage3dEngine: Stage3DEngine? = eglCore?.let { Stage3DEngine(it, profile) }
+    private val stage3dEngine: Stage3DEngine? = eglCore?.let { Stage3DEngine(it, profile, quirks) }
     private val particles3D = Particles3DKernel()
     private val liveGlsl = LiveGlslSandboxKernel()
     private val wboitPass: WboitPass? = eglCore?.let { WboitPass(it, profile) }
@@ -934,6 +936,22 @@ class DagRenderExecutor(
 
     private fun execStage3D(ctx: NodePassContext): Boolean {
         val out = pool.acquire(ctx.roiWidth, ctx.roiHeight) ?: return false
+        if (quirks.disableFilament3d) {
+            // Kill switch: pass the input through without touching Filament.
+            passThrough.render(
+                inputTexture = ctx.currentTexture,
+                outputFramebuffer = out.framebufferId,
+                width = ctx.roiWidth,
+                height = ctx.roiHeight,
+                tileOffsetX = 0f,
+                tileOffsetY = 0f,
+                tileScaleX = 1f,
+                tileScaleY = 1f,
+            )
+            adoptOutput(ctx, out)
+            checkGl("stage3d-disabled")
+            return true
+        }
         val stage = stage3dEngine
         val transparency =
             Stage3DTransparencyMode.fromSchemaInt(
@@ -1026,6 +1044,22 @@ class DagRenderExecutor(
 
     private fun execGlslSandbox(ctx: NodePassContext): Boolean {
         val out = pool.acquire(ctx.roiWidth, ctx.roiHeight) ?: return false
+        if (quirks.disableGlslSandbox) {
+            // Kill switch: never compile user GLSL; pass the input through.
+            passThrough.render(
+                inputTexture = ctx.currentTexture,
+                outputFramebuffer = out.framebufferId,
+                width = ctx.roiWidth,
+                height = ctx.roiHeight,
+                tileOffsetX = 0f,
+                tileOffsetY = 0f,
+                tileScaleX = 1f,
+                tileScaleY = 1f,
+            )
+            adoptOutput(ctx, out)
+            checkGl("glsl-sandbox-disabled")
+            return true
+        }
         val node = ctx.graph.nodes[ctx.pass.nodeId]
         val glslSource =
             (node?.inputs?.get(Stage3DAndSimSchemas.GLSL_SOURCE_INPUT) as? NodeInput.Literal)

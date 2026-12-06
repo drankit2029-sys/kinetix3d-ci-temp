@@ -15,6 +15,7 @@ import android.view.Surface
 import com.kinetix3d.media.DecoderPool
 import com.kinetix3d.model.DeviceCapabilityProfile
 import com.kinetix3d.model.DirtyRenderLock
+import com.kinetix3d.model.GpuCodecQuirks
 import com.kinetix3d.render.plan.DagRenderPlanner
 import com.kinetix3d.render.plan.RenderPlan
 import java.io.File
@@ -37,6 +38,12 @@ class RenderThread(
 
     @Volatile
     private var profile: DeviceCapabilityProfile? = null
+
+    @Volatile
+    private var quirks: GpuCodecQuirks = GpuCodecQuirks()
+
+    /** Last quirks actually applied on the GL thread (render-thread confined). */
+    private var appliedQuirks: GpuCodecQuirks = GpuCodecQuirks()
 
     @Volatile
     private var sourcePath: String? = null
@@ -94,6 +101,26 @@ class RenderThread(
     fun setProfile(profile: DeviceCapabilityProfile) {
         this.profile = profile
         requestRender()
+    }
+
+    /**
+     * Stores the latest quirks and applies them on the GL thread: when they
+     * changed, the executor is rebuilt so DagRenderExecutor / Stage3DEngine
+     * pick up the new kill-switch state, then the active ticket is re-rendered.
+     */
+    fun setQuirks(quirks: GpuCodecQuirks) {
+        if (this.quirks == quirks) return
+        this.quirks = quirks
+        handler.post {
+            if (appliedQuirks == quirks) return@post
+            appliedQuirks = quirks
+            runCatching { eglCore?.makeCurrent() }
+            executor?.close()
+            executor = null
+            createSource()
+            lastTicket?.let { pendingTicket.set(it) }
+            renderFrame()
+        }
     }
 
     fun setSharedDecoderPool(pool: DecoderPool) {
@@ -351,6 +378,7 @@ class RenderThread(
                 overlay,
                 eglCore = core,
                 profile = profile ?: DeviceCapabilityProfile.tier2Default(),
+                quirks = quirks,
                 onGlslErrors = { errors -> glslErrorsListener?.invoke(errors) },
             )
         if (runCatching { dag.initialize() }.getOrDefault(false)) {

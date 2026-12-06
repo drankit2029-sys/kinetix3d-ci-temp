@@ -28,6 +28,7 @@ object ExportUriHelper {
             "gif" -> "image/gif"
             "png" -> "image/png"
             "webp" -> "image/webp"
+            "zip" -> "application/zip"
             else -> "*/*"
         }
     }

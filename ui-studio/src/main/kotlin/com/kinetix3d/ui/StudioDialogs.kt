@@ -29,6 +29,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -891,6 +892,7 @@ internal fun StudioDialogHost(
     rangeDurationUs: Long,
     effectiveNodeGraph: NodeGraph,
     deviceProfile: DeviceCapabilityProfile?,
+    onShareDiagnostics: () -> Unit = {},
 ) {
     val timeline = holder.timeline
     val export = holder.export
@@ -1369,6 +1371,20 @@ internal fun StudioDialogHost(
                             )
                             Text("${rate / 1_000_000} Mbps")
                         }
+                    }
+                    Button(
+                        onClick = { onShareDiagnostics() },
+                        modifier =
+                            Modifier
+                                .fillMaxWidth()
+                                .defaultMinSize(minHeight = 44.dp),
+                        colors =
+                            ButtonDefaults.buttonColors(
+                                containerColor = ObsidianCard,
+                                contentColor = KinetixCyan,
+                            ),
+                    ) {
+                        Text("Share Diagnostics")
                     }
                 }
             },

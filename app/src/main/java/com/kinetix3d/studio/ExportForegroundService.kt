@@ -23,7 +23,6 @@ import android.media.MediaMetadataRetriever
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
-import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.kinetix3d.media.AudioClipSource
 import com.kinetix3d.media.OfflineAudioMixer
@@ -112,13 +111,26 @@ class ExportForegroundService : Service() {
                 "lowRam=${request.lowRamMode} project=${request.projectId} src=${request.sourcePath}",
         )
         createChannel()
-        val fgsType =
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROCESSING
-            } else {
-                0
-            }
-        ServiceCompat.startForeground(this, NOTIFICATION_ID, notification(0f, "Preparing export…"), fgsType)
+        val prepNotification = notification(0f, "Preparing export…")
+        // API 35+ requires the explicit mediaProcessing type; ServiceCompat masks it
+        // off below API 35's bitmask and the platform then rejects the start with
+        // type none (targetSdk 37). Call the platform directly with the right type
+        // for each API level instead (zero NewApi lint errors on minSdk 26).
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+            startForeground(
+                NOTIFICATION_ID,
+                prepNotification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROCESSING,
+            )
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(
+                NOTIFICATION_ID,
+                prepNotification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MANIFEST,
+            )
+        } else {
+            startForeground(NOTIFICATION_ID, prepNotification)
+        }
         mutableState.value = ExportState.Running(0f)
         cancelRequested = false
         timedOut = false

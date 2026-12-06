@@ -11,6 +11,7 @@ import android.Manifest
 import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.widget.Toast
@@ -31,6 +32,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
+import com.kinetix3d.platform.ops.DiagnosticReportBuilder
 import com.kinetix3d.platform.project.ProjectCatalog
 import com.kinetix3d.platform.project.ProjectStore
 import com.kinetix3d.ui.DebugAutomationConfig
@@ -76,6 +78,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             val deviceProfile by kinetix.deviceProfile.collectAsState()
             val renderGuard by kinetix.renderGuard.collectAsState()
+            val quirks by kinetix.quirks.collectAsState()
             val debugAutomation by debugAutomationState.collectAsState()
             val context = LocalContext.current
             val ioScope = rememberCoroutineScope()
@@ -166,6 +169,44 @@ class MainActivity : ComponentActivity() {
                     }
                 },
                 projects = projects,
+                onShareDiagnostics = {
+                    ioScope.launch {
+                        val zipFile =
+                            withContext(Dispatchers.IO) {
+                                val packageInfo = context.packageManager.getPackageInfo(context.packageName, 0)
+
+                                @Suppress("DEPRECATION")
+                                val versionName = packageInfo.versionName ?: "unknown"
+                                val versionCode =
+                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                                        packageInfo.longVersionCode.toInt()
+                                    } else {
+                                        @Suppress("DEPRECATION")
+                                        packageInfo.versionCode
+                                    }
+                                DiagnosticReportBuilder.buildZip(
+                                    outputFile =
+                                        File(
+                                            context.filesDir,
+                                            "exports/kinetix-diag-${System.currentTimeMillis()}.zip",
+                                        ),
+                                    profile = deviceProfile,
+                                    quirks = quirks,
+                                    remoteConfig = kinetix.remoteConfigStore.config.value,
+                                    renderGuard = renderGuard,
+                                    events = kinetix.diagnosticRingBuffer.snapshot(),
+                                    appVersionName = versionName,
+                                    appVersionCode = versionCode,
+                                )
+                            }
+                        context.startActivity(
+                            Intent.createChooser(
+                                ExportUriHelper.buildShareIntent(context, Uri.fromFile(zipFile).toString()),
+                                "Share Diagnostics",
+                            ),
+                        )
+                    }
+                },
                 onOpenProject = { projectId ->
                     activeProjectId = projectId
                     ioScope.launch {
@@ -192,6 +233,7 @@ class MainActivity : ComponentActivity() {
                 onUnregisterProxyWorker = kinetix.proxyPreemptionController::unregisterProxyWorker,
                 canStartProxy = kinetix.proxyPreemptionController::canStartProxy,
                 debugAutomation = debugAutomation,
+                quirks = quirks,
             )
         }
     }

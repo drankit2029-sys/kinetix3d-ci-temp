@@ -39,6 +39,7 @@ import com.google.android.filament.Viewport
 import com.google.android.filament.gltfio.Gltfio
 import com.google.android.filament.utils.Utils
 import com.kinetix3d.model.DeviceCapabilityProfile
+import com.kinetix3d.model.GpuCodecQuirks
 import com.kinetix3d.model.HardwareTier
 import com.kinetix3d.render.EglCore
 
@@ -77,6 +78,7 @@ enum class Stage3DTransparencyMode {
 class Stage3DEngine(
     private val eglCore: EglCore,
     private val profile: DeviceCapabilityProfile = DeviceCapabilityProfile.tier2Default(),
+    private val quirks: GpuCodecQuirks = GpuCodecQuirks(),
 ) {
     var engine: Engine? = null
         private set
@@ -282,7 +284,9 @@ class Stage3DEngine(
         }
 
         // Flush pending GL work BEFORE importing textures into Filament.
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        // When the device quirk disables EGL 1.5 sync, fall back to a plain
+        // glFlush (paired with engine.flushAndWait after the render).
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && !quirks.disableEgl15Sync) {
             flushWithEgl15Sync(eglCore.eglDisplay)
         } else {
             GLES20.glFlush()
@@ -390,14 +394,20 @@ class Stage3DEngine(
 
         renderer?.renderStandaloneView(v)
         // Wait for Filament to finish GPU work before using the GL texture.
-        runCatching {
-            val fence = e.createFence()
-            try {
-                fence.wait(Fence.Mode.FLUSH, Fence.WAIT_FOR_EVER)
-            } finally {
-                e.destroyFence(fence)
-            }
-        }.onFailure { e.flushAndWait() }
+        if (quirks.disableEgl15Sync) {
+            // Quirked path: no EGL sync objects, just flush + block on Filament.
+            GLES20.glFlush()
+            e.flushAndWait()
+        } else {
+            runCatching {
+                val fence = e.createFence()
+                try {
+                    fence.wait(Fence.Mode.FLUSH, Fence.WAIT_FOR_EVER)
+                } finally {
+                    e.destroyFence(fence)
+                }
+            }.onFailure { e.flushAndWait() }
+        }
         return glColorTexture
     }
 
