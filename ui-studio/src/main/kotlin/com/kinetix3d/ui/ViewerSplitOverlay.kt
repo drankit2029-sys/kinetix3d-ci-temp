@@ -27,6 +27,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -114,7 +115,7 @@ fun BoxScope.ViewerSplitOverlay(
     bLabel: String = "B",
 ) {
     val density = LocalDensity.current
-    val fractionState = remember { mutableStateOf(clampSplitFraction(initialFraction)) }
+    val fractionState = remember { mutableFloatStateOf(clampSplitFraction(initialFraction)) }
     val onSplitFractionChangedState = rememberUpdatedState(onSplitFractionChanged)
     val handlePx = with(density) { SPLIT_HANDLE_SIZE.toPx() }
 

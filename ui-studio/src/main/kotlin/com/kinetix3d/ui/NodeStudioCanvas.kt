@@ -35,6 +35,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -233,7 +234,7 @@ fun NodeStudioCanvas(
 
     // Non-delegated MutableState — read ONLY inside draw / layout / graphicsLayer (+ event handlers).
     val panOffsetState = remember { mutableStateOf(Offset.Zero) }
-    val zoomScaleState = remember { mutableStateOf(NodeStudioMath.ZOOM_DEFAULT) }
+    val zoomScaleState = remember { mutableFloatStateOf(NodeStudioMath.ZOOM_DEFAULT) }
     val dragState = remember { mutableStateOf(NodeDragState()) }
     val canvasSizeState = remember { mutableStateOf(IntSize.Zero) }
 
