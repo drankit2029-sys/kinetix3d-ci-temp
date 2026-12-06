@@ -19,6 +19,7 @@ enum class StudioFocusMode {
     BALANCED,
     FOCUS_TIMELINE,
     FOCUS_PREVIEW,
+    FOCUS_DECK,
 }
 
 fun classifyStudioLayout(

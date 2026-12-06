@@ -11,6 +11,9 @@ interface SourceTexture {
     /** True for `GL_TEXTURE_EXTERNAL_OES` sources (MediaCodec/SurfaceTexture). */
     val isExternal: Boolean get() = false
 
+    /** Whether a real frame has been latched; non-external sources are always ready. */
+    val isFrameReady: Boolean get() = true
+
     fun initialize(): Boolean
 
     /** Tells a video source whether the transport is running (no-op for stills). */

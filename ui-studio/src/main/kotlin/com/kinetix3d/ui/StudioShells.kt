@@ -114,6 +114,7 @@ fun CompactLandscapeShell(
             StudioFocusMode.BALANCED -> 0.48f
             StudioFocusMode.FOCUS_TIMELINE -> 0.72f
             StudioFocusMode.FOCUS_PREVIEW -> 0.28f
+            StudioFocusMode.FOCUS_DECK -> 0.72f
         }
     Column(modifier = Modifier.fillMaxSize()) {
         Row(
@@ -154,7 +155,12 @@ fun CompactPortraitShell(
     bottomSheetSlot: @Composable () -> Unit,
     bottomDockSlot: (@Composable (Modifier) -> Unit)? = null,
 ) {
-    val previewWeight = if (focusMode == StudioFocusMode.FOCUS_PREVIEW) 0.48f else 0.36f
+    val previewWeight =
+        when (focusMode) {
+            StudioFocusMode.FOCUS_PREVIEW -> 0.48f
+            StudioFocusMode.FOCUS_DECK -> 0.28f
+            else -> 0.36f
+        }
     Column(modifier = Modifier.fillMaxSize()) {
         topBarSlot(
             Modifier

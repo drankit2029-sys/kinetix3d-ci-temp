@@ -19,6 +19,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -161,7 +162,8 @@ fun DualModeGraphEditor(
             GRAPH_EASING_PRESETS.forEach { preset ->
                 EasingChip(
                     label = preset.label,
-                    selected = easingClassName(easing) == easingClassName(preset.easing),
+                    // exact Easing value equality (only active preset highlights)
+                    selected = easing == preset.easing,
                     onClick = { onEasingChanged(preset.easing) },
                 )
             }
@@ -335,6 +337,7 @@ private fun SpringXyPad(
 
     val config = SpringConfig(stiffness, easing.damping)
     val settleSeconds = GraphEditorMath.settleSeconds(config)
+    val currentOnSpringChanged by rememberUpdatedState(onSpringChanged)
 
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Text("SPRING XY", color = InkPrimary, style = KinetixTimecodeStyle)
@@ -357,7 +360,7 @@ private fun SpringXyPad(
                                     val ny = (change.position.y / h).coerceIn(0f, 1f)
                                     // screen Y down; invert so top = high damping
                                     val spring = GraphEditorMath.easingSpringFromXY(nx, 1f - ny)
-                                    onSpringChanged(spring)
+                                    currentOnSpringChanged(spring)
                                 }
                             }
                         }
@@ -411,14 +414,6 @@ private fun EasingChip(
         Text(label, color = if (selected) KinetixCyan else InkSecondary, style = KinetixTimecodeStyle, maxLines = 1)
     }
 }
-
-private fun easingClassName(e: Easing): String =
-    when (e) {
-        Easing.Linear -> "Linear"
-        Easing.Hold -> "Hold"
-        is Easing.CubicBezier -> "CubicBezier"
-        is Easing.Spring -> "Spring"
-    }
 
 private fun valueToY(
     v: Float,

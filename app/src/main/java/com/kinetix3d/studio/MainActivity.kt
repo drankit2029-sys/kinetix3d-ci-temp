@@ -133,8 +133,22 @@ class MainActivity : ComponentActivity() {
         val exportInUs = intent.getLongExtra("kinetix_export_in_us", -1L)
         val exportOutUs = intent.getLongExtra("kinetix_export_out_us", -1L)
         val cancelAfterMs = intent.getLongExtra("kinetix_cancel_after_ms", -1L)
+        // strict snake-case Intent extras, strictly gated by FLAG_DEBUGGABLE (isDebuggable)
+        val openTrackpad = intent.getBooleanExtra("kinetix_open_trackpad", false)
+        val openGraphEditor = intent.getBooleanExtra("kinetix_open_graph_editor", false)
+        val enableOnionSkin = intent.getBooleanExtra("kinetix_enable_onion_skin", false)
+        val enablePolygonPen = intent.getBooleanExtra("kinetix_enable_polygon_pen", false)
         val hasAny =
-            importPath != null || autoPlay || fullscreen || exportInUs >= 0L || exportOutUs >= 0L || cancelAfterMs >= 0L
+            importPath != null ||
+                autoPlay ||
+                fullscreen ||
+                exportInUs >= 0L ||
+                exportOutUs >= 0L ||
+                cancelAfterMs >= 0L ||
+                openTrackpad ||
+                openGraphEditor ||
+                enableOnionSkin ||
+                enablePolygonPen
         if (!hasAny) return null
         return DebugAutomationConfig(
             importPath = importPath,
@@ -143,6 +157,10 @@ class MainActivity : ComponentActivity() {
             exportInUs = exportInUs,
             exportOutUs = exportOutUs,
             cancelAfterMs = cancelAfterMs,
+            openTrackpad = openTrackpad,
+            openGraphEditor = openGraphEditor,
+            enableOnionSkin = enableOnionSkin,
+            enablePolygonPen = enablePolygonPen,
             nonce = System.nanoTime(),
         )
     }

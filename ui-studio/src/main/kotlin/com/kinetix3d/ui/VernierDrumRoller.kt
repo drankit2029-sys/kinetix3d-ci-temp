@@ -14,6 +14,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -79,11 +80,17 @@ fun VernierDrumRoller(
     // keep in sync when parent-controlled value changes externally
     LaunchedEffect(value) { current = value }
 
-    // gesture-local holders (no recomposition per move)
+    // live callbacks/values inside pointerInput without restarting the gesture handler
+    val currentOnValueChange by rememberUpdatedState(onValueChange)
+    val currentOnCommit by rememberUpdatedState(onCommit)
+    val currentStep by rememberUpdatedState(step)
+    val currentHaptics by rememberUpdatedState(haptics)
+
+    // gesture-local holders; travelDp backed by Compose state so Canvas redraws on drum scroll
     val drag =
         remember {
             object {
-                var travelDp = 0f
+                var travelDp by mutableFloatStateOf(0f)
                 var remainderDp = 0f
                 var lastPosPx = 0f
                 var lastUptimeMs = 0L
@@ -97,7 +104,7 @@ fun VernierDrumRoller(
                 .defaultMinSize(minWidth = minTouchTarget, minHeight = minTouchTarget)
                 .background(ObsidianCanvas, RoundedCornerShape(10.dp))
                 .border(1.dp, ObsidianHairline, RoundedCornerShape(10.dp))
-                .pointerInput(orientation, step) {
+                .pointerInput(orientation) {
                     awaitPointerEventScope {
                         while (true) {
                             val event = awaitPointerEvent()
@@ -158,20 +165,20 @@ fun VernierDrumRoller(
                                             drag.remainderDp -= detents * VERNIER_DETENT_DP
                                             val speedDpPerSec = kotlin.math.abs(signedDp) / dtSec
                                             val intensity = OmniTrackpadMath.detentIntensity(speedDpPerSec)
-                                            repeat(detents) { haptics.tickVernierDetent(intensity) }
+                                            repeat(detents) { currentHaptics.tickVernierDetent(intensity) }
                                         }
 
                                         if (appliedDp != 0f) {
-                                            val newValue = current + appliedDp * step * 0.25f
+                                            val newValue = current + appliedDp * currentStep * 0.25f
                                             current = newValue
-                                            onValueChange(newValue)
+                                            currentOnValueChange(newValue)
                                         }
                                     }
                                 }
 
                                 PointerEventType.Release -> {
                                     if (count == 0) {
-                                        onCommit(current)
+                                        currentOnCommit(current)
                                         drag.travelDp = 0f
                                         drag.remainderDp = 0f
                                         drag.count = 0

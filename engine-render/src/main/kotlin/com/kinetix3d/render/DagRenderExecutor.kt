@@ -130,7 +130,14 @@ class DagRenderExecutor(
                             Unit
                         } else {
                             val out = pool.acquire(roiWidth, roiHeight) ?: return false
-                            if (source.isExternal) {
+                            val sourceReady = !source.isExternal || source.isFrameReady
+                            if (source.isExternal && !sourceReady) {
+                                // never sample an unlatched OES texture: clear output FBO to opaque black
+                                GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, out.framebufferId)
+                                GLES20.glViewport(0, 0, roiWidth, roiHeight)
+                                GLES20.glClearColor(0f, 0f, 0f, 1f)
+                                GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+                            } else if (source.isExternal) {
                                 externalPassThrough.render(
                                     inputTexture = source.textureId,
                                     outputFramebuffer = out.framebufferId,
@@ -158,7 +165,7 @@ class DagRenderExecutor(
                             currentHandle = out
                             currentFramebuffer = out.framebufferId
                             currentTexture = out.textureId
-                            checkGl("group-input")
+                            checkGl(if (sourceReady) "group-input" else "group-input-not-ready")
                         }
                     }
 
@@ -626,12 +633,15 @@ class DagRenderExecutor(
         windowHeight: Int,
         targetFboId: Int = 0,
     ) {
-        val scaleX = windowWidth.toFloat() / viewportWidth
-        val scaleY = windowHeight.toFloat() / viewportHeight
-        val dstX0 = (tile.output.left * scaleX).toInt()
-        val dstY0 = (tile.output.top * scaleY).toInt()
-        val dstX1 = (tile.output.right * scaleX).toInt()
-        val dstY1 = (tile.output.bottom * scaleY).toInt()
+        // uniform aspect-preserving fit; letterbox/pillarbox centered with opaque black bars
+        val fitRect = computeLetterboxViewport(viewportWidth, viewportHeight, windowWidth, windowHeight)
+        val scale = fitRect.fit
+        val padX = fitRect.padX
+        val padY = fitRect.padY
+        val dstX0 = (tile.output.left * scale + padX).toInt()
+        val dstY0 = (tile.output.top * scale + padY).toInt()
+        val dstX1 = (tile.output.right * scale + padX).toInt()
+        val dstY1 = (tile.output.bottom * scale + padY).toInt()
         val roi = tile.requiredRoI
         val sourceX0 = (tile.output.left - roi.left).toInt().coerceAtLeast(0)
         val sourceY0 = (tile.output.top - roi.top).toInt().coerceAtLeast(0)
@@ -641,6 +651,9 @@ class DagRenderExecutor(
         GLES20.glViewport(0, 0, windowWidth, windowHeight)
         GLES30.glBindFramebuffer(GLES30.GL_READ_FRAMEBUFFER, framebuffer)
         GLES30.glBindFramebuffer(GLES30.GL_DRAW_FRAMEBUFFER, targetFboId)
+        // clear target framebuffer to opaque black first (clean letterbox/pillarbox bars)
+        GLES20.glClearColor(0f, 0f, 0f, 1f)
+        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
         GLES30.glBlitFramebuffer(
             sourceX0,
             sourceY0,
@@ -686,4 +699,47 @@ class DagRenderExecutor(
         private const val TAG = "KinetixDagExecutor"
         private const val OVERLAY_INPUT_ID = "overlay-input"
     }
+}
+
+/** Centered letterbox/pillarbox destination rect with uniform aspect-preserving fit. */
+data class LetterboxViewport(
+    val x: Int,
+    val y: Int,
+    val width: Int,
+    val height: Int,
+    val padX: Int,
+    val padY: Int,
+    val fit: Float,
+)
+
+/**
+ * Compute a uniform aspect-preserving fit scale
+ * `fit = minOf(windowWidth / viewportWidth, windowHeight / viewportHeight)`
+ * with centered [LetterboxViewport.padX]/[LetterboxViewport.padY]; bars are opaque black.
+ * Pure helper (no GL calls).
+ */
+fun computeLetterboxViewport(
+    viewportWidth: Int,
+    viewportHeight: Int,
+    windowWidth: Int,
+    windowHeight: Int,
+): LetterboxViewport {
+    val vw = viewportWidth.coerceAtLeast(1)
+    val vh = viewportHeight.coerceAtLeast(1)
+    val ww = windowWidth.coerceAtLeast(0)
+    val wh = windowHeight.coerceAtLeast(0)
+    val fit = minOf(ww.toFloat() / vw, wh.toFloat() / vh).coerceAtLeast(0f)
+    val drawnWidth = (vw * fit).toInt()
+    val drawnHeight = (vh * fit).toInt()
+    val padX = ((ww - drawnWidth) / 2).coerceAtLeast(0)
+    val padY = ((wh - drawnHeight) / 2).coerceAtLeast(0)
+    return LetterboxViewport(
+        x = padX,
+        y = padY,
+        width = drawnWidth,
+        height = drawnHeight,
+        padX = padX,
+        padY = padY,
+        fit = fit,
+    )
 }

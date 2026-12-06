@@ -37,9 +37,18 @@ class ProxyPreemptionController(
 
     fun onTrimReason(reason: TrimReason) {
         when (reason) {
-            TrimReason.THERMAL, TrimReason.LOW_MEMORY -> {
+            TrimReason.THERMAL -> {
                 throttled.set(true)
                 workers.forEach { it.cancel() }
+            }
+
+            TrimReason.LOW_MEMORY -> {
+                throttled.set(true)
+                workers.forEach { it.cancel() }
+                // flush Onion Skinning snapshots + unused FBOs on every live render view
+                for (ref in renderViews) {
+                    ref.get()?.trimMemory()
+                }
             }
 
             TrimReason.UI_HIDDEN,

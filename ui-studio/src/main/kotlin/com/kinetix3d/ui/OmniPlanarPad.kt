@@ -7,7 +7,11 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -53,7 +57,9 @@ private class PadState {
     var accX = 0f
     var accY = 0f
     var lastCount = 0
-    var axisLock = AxisLock.NONE
+
+    /** Compose state so Canvas redraws immediately on axis-lock changes. */
+    var axisLock by mutableStateOf(AxisLock.NONE)
     var lockHapticFired = false
     var twoFinger = false
 }
@@ -107,13 +113,28 @@ fun OmniPlanarPad(
     val effXPropertyPath = vec2ParamKey ?: xPropertyPath
     val effYPropertyPath = vec2ParamKey?.let { OmniTrackpadMath.vec2YPropertyPath(it) } ?: yPropertyPath
 
+    // live callbacks/values inside pointerInput without restarting the gesture handler
+    val currentX by rememberUpdatedState(x)
+    val currentY by rememberUpdatedState(y)
+    val currentCanvasZoom by rememberUpdatedState(canvasZoom)
+    val currentTargetId by rememberUpdatedState(targetId)
+    val currentEffXPropertyPath by rememberUpdatedState(effXPropertyPath)
+    val currentEffYPropertyPath by rememberUpdatedState(effYPropertyPath)
+    val currentOnDelta by rememberUpdatedState(onDelta)
+    val currentOnTransientOverridesChanged by rememberUpdatedState(onTransientOverridesChanged)
+    val currentOnAxisLockChanged by rememberUpdatedState(onAxisLockChanged)
+    val currentOnTwoFingerGearChanged by rememberUpdatedState(onTwoFingerGearChanged)
+    val currentOnCommit by rememberUpdatedState(onCommit)
+    val currentHaptics by rememberUpdatedState(haptics)
+    val currentTransientMutationManager by rememberUpdatedState(transientMutationManager)
+
     Box(
         modifier =
             modifier
                 .fillMaxSize()
                 .background(ObsidianCanvas, RoundedCornerShape(10.dp))
                 .border(1.dp, ObsidianHairline, RoundedCornerShape(10.dp))
-                .pointerInput(targetId, effXPropertyPath, effYPropertyPath, canvasZoom, transientMutationManager) {
+                .pointerInput(Unit) {
                     val engagePx = OmniTrackpadMath.AXIS_LOCK_ENGAGE_DP * density
                     val breakoutPx = OmniTrackpadMath.AXIS_LOCK_BREAKOUT_DP * density
                     awaitPointerEventScope {
@@ -128,14 +149,14 @@ fun OmniPlanarPad(
                                 PointerEventType.Press -> {
                                     val firstPointerDown = s.lastCount == 0
                                     if (firstPointerDown) {
-                                        s.accX = x
-                                        s.accY = y
+                                        s.accX = currentX
+                                        s.accY = currentY
                                         s.downRawX = cx
                                         s.downRawY = cy
                                         s.rawAccumDxPx = 0f
                                         s.rawAccumDyPx = 0f
                                         s.lockHapticFired = false
-                                        setAxisLock(s, AxisLock.NONE, onAxisLockChanged)
+                                        setAxisLock(s, AxisLock.NONE, currentOnAxisLockChanged)
                                     }
                                     // pointer-count transition -> re-anchor with zero delta
                                     s.anchorX = cx
@@ -147,7 +168,7 @@ fun OmniPlanarPad(
                                         s.rawAccumDyPx = 0f
                                     }
                                     s.lastCount = count
-                                    setTwoFinger(s, count >= 2, onTwoFingerGearChanged)
+                                    setTwoFinger(s, count >= 2, currentOnTwoFingerGearChanged)
                                 }
 
                                 PointerEventType.Move -> {
@@ -161,9 +182,9 @@ fun OmniPlanarPad(
                                         s.rawAccumDxPx = 0f
                                         s.rawAccumDyPx = 0f
                                         s.lastCount = count
-                                        setTwoFinger(s, count >= 2, onTwoFingerGearChanged)
+                                        setTwoFinger(s, count >= 2, currentOnTwoFingerGearChanged)
                                     } else if (count > 0) {
-                                        val sensitivity = OmniTrackpadMath.sensitivity(canvasZoom, count >= 2)
+                                        val sensitivity = OmniTrackpadMath.sensitivity(currentCanvasZoom, count >= 2)
                                         val rawDxPx = cx - s.anchorX
                                         val rawDyPx = cy - s.anchorY
 
@@ -188,11 +209,11 @@ fun OmniPlanarPad(
                                             )
                                         if (newLock != s.axisLock) {
                                             if (newLock != AxisLock.NONE && !s.lockHapticFired) {
-                                                haptics.clickKeyframeSnap()
+                                                currentHaptics.clickKeyframeSnap()
                                                 s.lockHapticFired = true
                                             }
                                             if (newLock == AxisLock.NONE) s.lockHapticFired = false
-                                            setAxisLock(s, newLock, onAxisLockChanged)
+                                            setAxisLock(s, newLock, currentOnAxisLockChanged)
                                         }
 
                                         val effDx = if (s.axisLock == AxisLock.LOCKED_Y) 0f else outDx
@@ -201,16 +222,18 @@ fun OmniPlanarPad(
                                         s.accX += effDx
                                         s.accY += effDy
 
-                                        onDelta(effDx, effDy, count >= 2)
+                                        currentOnDelta(effDx, effDy, count >= 2)
 
+                                        val targetId = currentTargetId
+                                        val tmm = currentTransientMutationManager
                                         if (targetId.isNotEmpty()) {
                                             val overrides =
                                                 mapOf(
-                                                    OverrideKey(targetId, effXPropertyPath) to s.accX,
-                                                    OverrideKey(targetId, effYPropertyPath) to s.accY,
+                                                    OverrideKey(targetId, currentEffXPropertyPath) to s.accX,
+                                                    OverrideKey(targetId, currentEffYPropertyPath) to s.accY,
                                                 )
-                                            transientMutationManager.setBatch(overrides)
-                                            onTransientOverridesChanged(transientMutationManager.snapshot())
+                                            tmm.setBatch(overrides)
+                                            currentOnTransientOverridesChanged(tmm.snapshot())
                                         }
                                     }
                                 }
@@ -218,14 +241,16 @@ fun OmniPlanarPad(
                                 PointerEventType.Release -> {
                                     if (count == 0) {
                                         // pointer up: commit ONE undo/WAL mutation
+                                        val targetId = currentTargetId
+                                        val tmm = currentTransientMutationManager
                                         if (targetId.isNotEmpty()) {
-                                            val committed = transientMutationManager.commit()
-                                            onCommit(committed)
-                                            onTransientOverridesChanged(transientMutationManager.snapshot())
+                                            val committed = tmm.commit()
+                                            currentOnCommit(committed)
+                                            currentOnTransientOverridesChanged(tmm.snapshot())
                                         }
                                         s.lastCount = 0
-                                        setTwoFinger(s, false, onTwoFingerGearChanged)
-                                        setAxisLock(s, AxisLock.NONE, onAxisLockChanged)
+                                        setTwoFinger(s, false, currentOnTwoFingerGearChanged)
+                                        setAxisLock(s, AxisLock.NONE, currentOnAxisLockChanged)
                                         s.lockHapticFired = false
                                     } else {
                                         // a finger lifted but others remain: re-anchor, zero jump
@@ -236,7 +261,7 @@ fun OmniPlanarPad(
                                         s.rawAccumDxPx = 0f
                                         s.rawAccumDyPx = 0f
                                         s.lastCount = count
-                                        setTwoFinger(s, count >= 2, onTwoFingerGearChanged)
+                                        setTwoFinger(s, count >= 2, currentOnTwoFingerGearChanged)
                                     }
                                 }
 

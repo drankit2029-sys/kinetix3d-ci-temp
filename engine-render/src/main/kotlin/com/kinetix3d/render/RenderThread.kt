@@ -298,7 +298,7 @@ class RenderThread(
                     ProceduralSource()
                 }
 
-                path.endsWith(".mp4", true) || path.endsWith(".mov", true) -> {
+                isVideoPath(path) -> {
                     MediaCodecSource(path, decoderLeases) { requestFrame() }
                 }
 
@@ -313,7 +313,7 @@ class RenderThread(
                     null
                 }
 
-                overlayPath.endsWith(".mp4", true) || overlayPath.endsWith(".mov", true) -> {
+                isVideoPath(overlayPath) -> {
                     MediaCodecSource(overlayPath, decoderLeases) { requestFrame() }
                 }
 
@@ -526,4 +526,15 @@ class RenderThread(
         private const val STATS_INTERVAL_NANOS = 250_000_000L
         private const val SURFACE_DESTROY_TIMEOUT_MS = 1_500L
     }
+}
+
+/** Case-insensitive video container check shared across source selection. */
+fun isVideoPath(path: String): Boolean {
+    val p = path.lowercase()
+    return p.endsWith(".mp4") ||
+        p.endsWith(".mov") ||
+        p.endsWith(".m4v") ||
+        p.endsWith(".mkv") ||
+        p.endsWith(".webm") ||
+        p.endsWith(".3gp")
 }

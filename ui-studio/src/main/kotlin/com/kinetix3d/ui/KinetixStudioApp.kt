@@ -20,6 +20,7 @@ import android.util.Log
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -91,6 +92,8 @@ import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -123,17 +126,21 @@ import com.kinetix3d.model.HardwareTier
 import com.kinetix3d.model.MediaAssetDescriptor
 import com.kinetix3d.model.ProjectEditor
 import com.kinetix3d.model.ProjectState
+import com.kinetix3d.model.TransientMutationManager
 import com.kinetix3d.model.VideoMime
 import com.kinetix3d.model.displayName
 import com.kinetix3d.platform.api.PlatformApi
 import com.kinetix3d.platform.project.ProjectStore
 import com.kinetix3d.platform.project.ProjectSummary
 import com.kinetix3d.render.KinetixRenderView
+import com.kinetix3d.render.LoupeSpec
+import com.kinetix3d.render.OnionSkinConfig
 import com.kinetix3d.render.RenderStats
 import com.kinetix3d.render.demoClipGraph
 import com.kinetix3d.render.demoCompositeGraph
 import com.kinetix3d.render.demoEffectsGraph
 import com.kinetix3d.render.demoKernelGraph
+import com.kinetix3d.render.playback.PlaybackClock
 import com.kinetix3d.ui.theme.InkPrimary
 import com.kinetix3d.ui.theme.InkSecondary
 import com.kinetix3d.ui.theme.KinetixAmber
@@ -182,6 +189,15 @@ private data class PlaybackPushState(
 )
 
 private const val UNDO_LIMIT = 50
+
+// side-panel tabs (FX | Media | Export | Device | Trackpad | Curve)
+private const val TRACKPAD_TAB = 4
+private const val CURVE_TAB = 5
+
+// COMPACT_PORTRAIT lower deck (Timeline | Trackpad | Curve)
+private const val LOWER_DECK_TIMELINE = 0
+private const val LOWER_DECK_TRACKPAD = 1
+private const val LOWER_DECK_CURVE = 2
 private val MEDIA_BINS = listOf("default", "b-roll", "music", "titles")
 internal val COMPOSITE_BLEND_MODES = listOf("Normal", "Screen", "Multiply", "Add")
 
@@ -195,6 +211,10 @@ data class DebugAutomationConfig(
     val exportInUs: Long = -1L,
     val exportOutUs: Long = -1L,
     val cancelAfterMs: Long = -1L,
+    val openTrackpad: Boolean = false,
+    val openGraphEditor: Boolean = false,
+    val enableOnionSkin: Boolean = false,
+    val enablePolygonPen: Boolean = false,
     val nonce: Long = System.nanoTime(),
 )
 
@@ -352,6 +372,7 @@ fun KinetixStudioApp(
     var previewFullscreen by remember { mutableStateOf(false) }
     var focusMode by remember { mutableStateOf(StudioFocusMode.BALANCED) }
     var sidePanelTab by remember { mutableIntStateOf(0) }
+    var lowerDeckTab by remember { mutableIntStateOf(LOWER_DECK_TIMELINE) }
     var showPortraitSheet by remember { mutableStateOf(false) }
     val previewBoundsState = remember { mutableStateOf(IntRect.Zero) }
     val rootCoordsHolder = remember { arrayOfNulls<androidx.compose.ui.layout.LayoutCoordinates>(1) }
@@ -377,7 +398,9 @@ fun KinetixStudioApp(
     var tagText by remember { mutableStateOf("") }
     var showMarkers by remember { mutableStateOf(false) }
     var showShortcuts by remember { mutableStateOf(false) }
-    var isTextInputFocused by remember { mutableStateOf(false) }
+    var precisionPillActive by remember { mutableStateOf(false) }
+    var textInputFocusedRaw by remember { mutableStateOf(false) }
+    val isTextInputFocused by remember { derivedStateOf { textInputFocusedRaw || precisionPillActive } }
     var exportBitRate by remember { mutableIntStateOf(12_000_000) }
     var exportWidth by remember { mutableIntStateOf(1920) }
     var exportHeight by remember { mutableIntStateOf(1080) }
@@ -388,6 +411,15 @@ fun KinetixStudioApp(
     var eqHighDb by remember { mutableStateOf(0f) }
     var audioPlayback by remember { mutableStateOf<AudioPlayback?>(null) }
     var renderView by remember { mutableStateOf<KinetixRenderView?>(null) }
+
+    // 4C integration: transient trackpad overrides + onion-skin + polygon pen + loupe state
+    val transientMutationManager = remember { TransientMutationManager() }
+    var onionSkinEnabled by remember { mutableStateOf(false) }
+    var polygonPenEnabled by remember { mutableStateOf(false) }
+    var loupeActive by remember { mutableStateOf(false) }
+    var loupeAnchorPx by remember { mutableStateOf(Offset.Zero) }
+    var loupeContainerSize by remember { mutableStateOf(androidx.compose.ui.geometry.Size.Zero) }
+    var previewAxisLock by remember { mutableStateOf(AxisLock.NONE) }
     val exporting = exportState is ExportState.Running
     val canExport4k = deviceProfile?.supportsEncode(VideoMime.H264, 3840, 2160) ?: true
     LaunchedEffect(deviceProfile) {
@@ -501,6 +533,51 @@ fun KinetixStudioApp(
                 }.flatten()
         }
     val playheadUsProvider: () -> Long = { playheadUsState.longValue }
+
+    // ---- Hoisted PlaybackClock + playback tick (survives Timeline <-> Trackpad / Curve swapping) ----
+    val audioPositionUsProvider: () -> Long? = {
+        val playback = audioPlayback
+        if (playback != null && playback.isActive()) {
+            playback.startPtsUs() + playback.positionUs()
+        } else {
+            null
+        }
+    }
+    val playbackClock = remember { PlaybackClock(timelineProject.durationUs, timelineProject.fps) }
+    LaunchedEffect(timelineProject.durationUs) { playbackClock.durationUs = timelineProject.durationUs }
+    LaunchedEffect(timelineProject.fps) { playbackClock.frameRate = timelineProject.fps }
+    val currentPlayheadUsProvider by rememberUpdatedState(playheadUsProvider)
+    val currentAudioPositionUsProvider by rememberUpdatedState(audioPositionUsProvider)
+    val onPlayheadChange: (Long) -> Unit = { ptsUs ->
+        playheadUsState.longValue = ptsUs
+        playbackClock.seekTo(ptsUs, System.nanoTime())
+    }
+    val currentOnPlayheadChange by rememberUpdatedState(onPlayheadChange)
+    LaunchedEffect(isPlaying) {
+        if (!isPlaying) {
+            playbackClock.pause(System.nanoTime())
+            return@LaunchedEffect
+        }
+        val startNanos = System.nanoTime()
+        playbackClock.seekTo(currentPlayheadUsProvider(), startNanos)
+        playbackClock.play(startNanos)
+        while (isPlaying) {
+            withFrameNanos { frameNanos ->
+                val audio = currentAudioPositionUsProvider()
+                val nextPts =
+                    if (audio != null) {
+                        // Audio is the master clock; wall clock re-synced via onPlayheadChange.
+                        audio
+                    } else {
+                        playbackClock.framePtsUsAt(frameNanos)
+                    }
+                currentOnPlayheadChange(nextPts)
+                if (audio == null && !playbackClock.isPlaying) {
+                    isPlaying = false
+                }
+            }
+        }
+    }
     val decoderPoolManager = remember { DecoderPoolManager(maxDecoders = 4) }
     val activeClip by
         remember(scheduledClips) {
@@ -572,7 +649,10 @@ fun KinetixStudioApp(
         }
     }
 
-    suspend fun importMediaFile(file: File): MediaAssetDescriptor? =
+    suspend fun importMediaFile(
+        file: File,
+        persistToPrefs: Boolean = true,
+    ): MediaAssetDescriptor? =
         runCatching {
             withContext(Dispatchers.IO) {
                 val mime =
@@ -665,15 +745,18 @@ fun KinetixStudioApp(
             }
         }.onSuccess { asset ->
             activeMediaPath = asset.uri
-            prefs.edit().putString("source_path", asset.uri).apply()
             val updated = demoState.copy(mediaPool = demoState.mediaPool.putting(asset.assetId, asset))
             applyEdit(updated)
-            val store = projectStore
-            if (store != null) {
-                scope.launch {
-                    runCatching { store.recordSnapshot(updated) }
-                        .onSuccess { persistenceStatus = "asset added" }
-                        .onFailure { persistenceStatus = "save failed" }
+            // automated test fixtures must never overwrite persisted source_path
+            if (persistToPrefs) {
+                prefs.edit().putString("source_path", asset.uri).apply()
+                val store = projectStore
+                if (store != null) {
+                    scope.launch {
+                        runCatching { store.recordSnapshot(updated) }
+                            .onSuccess { persistenceStatus = "asset added" }
+                            .onFailure { persistenceStatus = "save failed" }
+                    }
                 }
             }
             importStatus = "imported"
@@ -1482,6 +1565,9 @@ fun KinetixStudioApp(
         val view = renderView ?: return@LaunchedEffect
         view.setSourcePath(activeSourcePath)
     }
+    LaunchedEffect(renderView, onionSkinEnabled) {
+        renderView?.setOnionSkinConfig(OnionSkinConfig(enabled = onionSkinEnabled))
+    }
     LaunchedEffect(renderView, selectedEffects, overlayClip, overlaySourcePath) {
         val view = renderView ?: return@LaunchedEffect
         view.setOverlaySourcePath(
@@ -1508,12 +1594,26 @@ fun KinetixStudioApp(
 
     LaunchedEffect(debugAutomation) {
         val cfg = debugAutomation ?: return@LaunchedEffect
-        val importedAsset = cfg.importPath?.let { path -> importMediaFile(File(path)) }
+        val importedAsset = cfg.importPath?.let { path -> importMediaFile(File(path), persistToPrefs = false) }
         if (cfg.fullscreen) {
             previewFullscreen = true
         }
         if (cfg.autoPlay) {
             isPlaying = true
+        }
+        if (cfg.openTrackpad) {
+            sidePanelTab = TRACKPAD_TAB
+            lowerDeckTab = LOWER_DECK_TRACKPAD
+        }
+        if (cfg.openGraphEditor) {
+            sidePanelTab = CURVE_TAB
+            lowerDeckTab = LOWER_DECK_CURVE
+        }
+        if (cfg.enableOnionSkin) {
+            onionSkinEnabled = true
+        }
+        if (cfg.enablePolygonPen) {
+            polygonPenEnabled = true
         }
         if (cfg.exportInUs >= 0L && cfg.exportOutUs > cfg.exportInUs) {
             inPointUs = cfg.exportInUs
@@ -1577,8 +1677,11 @@ fun KinetixStudioApp(
                                         showMarkers ||
                                         showShortcuts ||
                                         showEq ||
-                                        showPortraitSheet
-                                if (isTextInputFocused || hasModalDialog) return@onPreviewKeyEvent false
+                                        showPortraitSheet ||
+                                        precisionPillActive
+                                if (isTextInputFocused || hasModalDialog) {
+                                    return@onPreviewKeyEvent false
+                                }
                                 if (event.isCtrlPressed && event.key == Key.Z) {
                                     if (event.isShiftPressed) redo() else undo()
                                     return@onPreviewKeyEvent true
@@ -1645,7 +1748,7 @@ fun KinetixStudioApp(
                                     }
 
                                     Key.MoveHome -> {
-                                        playheadUsState.longValue = 0L
+                                        onPlayheadChange(0L)
                                         true
                                     }
 
@@ -1653,8 +1756,9 @@ fun KinetixStudioApp(
                                         if (event.isShiftPressed) {
                                             moveSelected(-KEY_SEEK_STEP_US)
                                         } else {
-                                            playheadUsState.longValue =
-                                                (playheadUsState.longValue - KEY_SEEK_STEP_US).coerceAtLeast(0L)
+                                            onPlayheadChange(
+                                                (playheadUsState.longValue - KEY_SEEK_STEP_US).coerceAtLeast(0L),
+                                            )
                                         }
                                         true
                                     }
@@ -1663,9 +1767,11 @@ fun KinetixStudioApp(
                                         if (event.isShiftPressed) {
                                             moveSelected(KEY_SEEK_STEP_US)
                                         } else {
-                                            playheadUsState.longValue =
-                                                (playheadUsState.longValue + KEY_SEEK_STEP_US)
-                                                    .coerceAtMost(timelineProject.durationUs)
+                                            onPlayheadChange(
+                                                (playheadUsState.longValue + KEY_SEEK_STEP_US).coerceAtMost(
+                                                    timelineProject.durationUs,
+                                                ),
+                                            )
                                         }
                                         true
                                     }
@@ -1685,7 +1791,8 @@ fun KinetixStudioApp(
                             when (focusMode) {
                                 StudioFocusMode.BALANCED -> StudioFocusMode.FOCUS_TIMELINE
                                 StudioFocusMode.FOCUS_TIMELINE -> StudioFocusMode.FOCUS_PREVIEW
-                                StudioFocusMode.FOCUS_PREVIEW -> StudioFocusMode.BALANCED
+                                StudioFocusMode.FOCUS_PREVIEW -> StudioFocusMode.FOCUS_DECK
+                                StudioFocusMode.FOCUS_DECK -> StudioFocusMode.BALANCED
                             }
                     }
                     val topBar: @Composable (Modifier) -> Unit = { mod ->
@@ -1838,190 +1945,246 @@ fun KinetixStudioApp(
                         }
                     }
 
-                    val sidePanel: @Composable (Modifier) -> Unit = { mod ->
-                        val tabTitles = listOf("FX", "Media", "Export", "Device")
+                    val sidePanel: @Composable (Modifier, Boolean) -> Unit = { mod, showDeckTabs ->
+                        val tabTitles =
+                            if (showDeckTabs) {
+                                listOf("FX", "Media", "Export", "Device", "Trackpad", "Curve")
+                            } else {
+                                listOf("FX", "Media", "Export", "Device")
+                            }
+                        val effectiveTab = sidePanelTab.coerceIn(0, tabTitles.lastIndex)
                         Column(
-                            mod.fillMaxSize().verticalScroll(rememberScrollState()),
+                            mod.fillMaxSize(),
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             ObsidianSegmentedBar(
                                 items = tabTitles,
-                                selectedIndex = sidePanelTab,
+                                selectedIndex = effectiveTab,
                                 onSelect = { sidePanelTab = it },
                                 minTouchTarget = minTouchTarget,
                                 modifier = Modifier.fillMaxWidth(),
                             )
-                            when (sidePanelTab) {
-                                0 -> {
-                                    FxRackPanel(
-                                        selectedEffects = selectedEffects,
-                                        minTouchTarget = minTouchTarget,
-                                        onSelectEffects = { selectedEffects = it },
-                                        onClearFx = { selectedEffects = emptyList() },
-                                        compositeBlendMode = compositeBlendMode,
-                                        onSelectBlendMode = { compositeBlendMode = it },
-                                        kernelEffects = KERNEL_EFFECTS,
-                                        compositeBlendModes = COMPOSITE_BLEND_MODES,
-                                    )
-                                }
-
-                                1 -> {
-                                    MediaPoolPanel(assets = demoState.mediaPool.values.toList())
-                                    TextButton(
-                                        onClick = { importLauncher.launch(arrayOf("video/*", "image/*")) },
-                                    ) { Text("Import") }
-                                    TextButton(onClick = { showMedia = true }) { Text("Open Media Pool") }
-                                }
-
-                                2 -> {
-                                    ExportSettingsPanel(minTouchTarget = minTouchTarget)
-                                    Text(
-                                        "hardware H.264 · $exportWidth×$exportHeight · ${exportBitRate / 1_000_000} Mbps",
-                                        color = StudioMuted,
-                                        fontSize = 11.sp,
-                                    )
-                                    Row(
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                    ) {
-                                        Button(
-                                            onClick = {
-                                                val path =
-                                                    ProxyDecisionPolicy.exportSource(
-                                                        originalSourcePath.orEmpty(),
-                                                        activeSourcePath,
-                                                    )
-                                                if (path.isBlank()) return@Button
-                                                if (path.endsWith(".png", true) || path.endsWith(".jpg", true) ||
-                                                    path.endsWith(".jpeg", true)
-                                                ) {
-                                                    return@Button
-                                                }
-                                                onExport(
-                                                    ExportRequest(
-                                                        sourcePath = path,
-                                                        startUs = rangeStartUs,
-                                                        durationUs = (rangeEndUs - rangeStartUs).coerceAtLeast(1L),
-                                                        width = exportWidth,
-                                                        height = exportHeight,
-                                                        fps = settings.fps,
-                                                        effects = selectedEffects,
-                                                        overlayPath =
-                                                            if (selectedEffects ==
-                                                                listOf("composite")
-                                                            ) {
-                                                                overlaySourcePath
-                                                            } else {
-                                                                null
-                                                            },
-                                                        overlayPtsOffsetUs =
-                                                            if (selectedEffects ==
-                                                                listOf("composite")
-                                                            ) {
-                                                                overlayClip?.let {
-                                                                    it.sourceInUs -
-                                                                        it.startUs
-                                                                }
-                                                                    ?: 0L
-                                                            } else {
-                                                                0L
-                                                            },
-                                                        bitRate = exportBitRate,
-                                                    ),
-                                                )
-                                            },
-                                            enabled = !exporting,
-                                            modifier = Modifier.heightIn(min = minTouchTarget),
-                                        ) {
-                                            Text(
-                                                if (exporting) {
-                                                    "Exporting…"
-                                                } else {
-                                                    "Export ${String.format(
-                                                        Locale.US,
-                                                        "%.1fs",
-                                                        rangeDurationUs / 1_000_000.0,
-                                                    )}"
-                                                },
+                            if (effectiveTab <= 3) {
+                                // .verticalScroll applied inside ONLY tabs 0..3 (FX, Media, Export, Device)
+                                Column(
+                                    Modifier.weight(1f).verticalScroll(rememberScrollState()),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    when (effectiveTab) {
+                                        0 -> {
+                                            FxRackPanel(
+                                                selectedEffects = selectedEffects,
+                                                minTouchTarget = minTouchTarget,
+                                                onSelectEffects = { selectedEffects = it },
+                                                onClearFx = { selectedEffects = emptyList() },
+                                                compositeBlendMode = compositeBlendMode,
+                                                onSelectBlendMode = { compositeBlendMode = it },
+                                                kernelEffects = KERNEL_EFFECTS,
+                                                compositeBlendModes = COMPOSITE_BLEND_MODES,
                                             )
                                         }
-                                        TextButton(onClick = {
-                                            importLauncher.launch(arrayOf("video/*", "image/*"))
-                                        }, modifier = Modifier.heightIn(min = minTouchTarget)) { Text("Import") }
-                                        if (exportState is ExportState.Success) {
-                                            TextButton(onClick = {
-                                                val intent =
-                                                    Intent(
-                                                        Intent.ACTION_VIEW,
-                                                        Uri.parse(exportState.uri),
-                                                    ).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                                runCatching { context.startActivity(intent) }
-                                            }) { Text("Open") }
-                                        }
-                                        if (exporting) {
-                                            TextButton(onClick = onCancelExport) { Text("Cancel") }
-                                        }
-                                    }
-                                    if (exportStatus != null) {
-                                        Text(exportStatus ?: "", color = StudioMuted, fontSize = 11.sp)
-                                    }
-                                    if (exporting) {
-                                        LinearProgressIndicator(
-                                            progress = { exportProgress },
-                                            modifier = Modifier.fillMaxWidth(),
-                                        )
-                                    }
-                                }
 
-                                3 -> {
-                                    DeviceRecoveryPanel {
-                                        ProfileSummary(profile = deviceProfile)
-                                        RecoverySummary(inspection = renderGuard)
-                                        studioModules.forEach { module ->
+                                        1 -> {
+                                            MediaPoolPanel(assets = demoState.mediaPool.values.toList())
+                                            TextButton(
+                                                onClick = { importLauncher.launch(arrayOf("video/*", "image/*")) },
+                                            ) { Text("Import") }
+                                            TextButton(onClick = { showMedia = true }) { Text("Open Media Pool") }
+                                        }
+
+                                        2 -> {
+                                            ExportSettingsPanel(minTouchTarget = minTouchTarget)
                                             Text(
-                                                "${module.name}: ${module.description}",
+                                                "hardware H.264 · $exportWidth×$exportHeight · ${exportBitRate / 1_000_000} Mbps",
+                                                color = StudioMuted,
+                                                fontSize = 11.sp,
+                                            )
+                                            Row(
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                            ) {
+                                                Button(
+                                                    onClick = {
+                                                        val path =
+                                                            ProxyDecisionPolicy.exportSource(
+                                                                originalSourcePath.orEmpty(),
+                                                                activeSourcePath,
+                                                            )
+                                                        if (path.isBlank()) return@Button
+                                                        if (path.endsWith(
+                                                                ".png",
+                                                                true,
+                                                            ) || path.endsWith(".jpg", true) ||
+                                                            path.endsWith(".jpeg", true)
+                                                        ) {
+                                                            return@Button
+                                                        }
+                                                        onExport(
+                                                            ExportRequest(
+                                                                sourcePath = path,
+                                                                startUs = rangeStartUs,
+                                                                durationUs =
+                                                                    (rangeEndUs - rangeStartUs).coerceAtLeast(
+                                                                        1L,
+                                                                    ),
+                                                                width = exportWidth,
+                                                                height = exportHeight,
+                                                                fps = settings.fps,
+                                                                effects = selectedEffects,
+                                                                overlayPath =
+                                                                    if (selectedEffects ==
+                                                                        listOf("composite")
+                                                                    ) {
+                                                                        overlaySourcePath
+                                                                    } else {
+                                                                        null
+                                                                    },
+                                                                overlayPtsOffsetUs =
+                                                                    if (selectedEffects ==
+                                                                        listOf("composite")
+                                                                    ) {
+                                                                        overlayClip?.let {
+                                                                            it.sourceInUs -
+                                                                                it.startUs
+                                                                        }
+                                                                            ?: 0L
+                                                                    } else {
+                                                                        0L
+                                                                    },
+                                                                bitRate = exportBitRate,
+                                                            ),
+                                                        )
+                                                    },
+                                                    enabled = !exporting,
+                                                    modifier = Modifier.heightIn(min = minTouchTarget),
+                                                ) {
+                                                    Text(
+                                                        if (exporting) {
+                                                            "Exporting…"
+                                                        } else {
+                                                            "Export ${String.format(
+                                                                Locale.US,
+                                                                "%.1fs",
+                                                                rangeDurationUs / 1_000_000.0,
+                                                            )}"
+                                                        },
+                                                    )
+                                                }
+                                                TextButton(
+                                                    onClick = {
+                                                        importLauncher.launch(arrayOf("video/*", "image/*"))
+                                                    },
+                                                    modifier =
+                                                        Modifier.heightIn(
+                                                            min = minTouchTarget,
+                                                        ),
+                                                ) { Text("Import") }
+                                                if (exportState is ExportState.Success) {
+                                                    TextButton(onClick = {
+                                                        val intent =
+                                                            Intent(
+                                                                Intent.ACTION_VIEW,
+                                                                Uri.parse(exportState.uri),
+                                                            ).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                                        runCatching { context.startActivity(intent) }
+                                                    }) { Text("Open") }
+                                                }
+                                                if (exporting) {
+                                                    TextButton(onClick = onCancelExport) { Text("Cancel") }
+                                                }
+                                            }
+                                            if (exportStatus != null) {
+                                                Text(exportStatus ?: "", color = StudioMuted, fontSize = 11.sp)
+                                            }
+                                            if (exporting) {
+                                                LinearProgressIndicator(
+                                                    progress = { exportProgress },
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                )
+                                            }
+                                        }
+
+                                        3 -> {
+                                            DeviceRecoveryPanel {
+                                                ProfileSummary(profile = deviceProfile)
+                                                RecoverySummary(inspection = renderGuard)
+                                                studioModules.forEach { module ->
+                                                    Text(
+                                                        "${module.name}: ${module.description}",
+                                                        color = StudioMuted,
+                                                        fontSize = 11.sp,
+                                                    )
+                                                }
+                                            }
+                                            Text(
+                                                "rust audio core: ${remember { probeRustAbi() }}",
+                                                color = StudioAccent,
+                                                fontSize = 12.sp,
+                                            )
+                                            Text(
+                                                "minSdk 26 · targetSdk 37 · compileSdk 37 · RGBA16F pipeline",
                                                 color = StudioMuted,
                                                 fontSize = 11.sp,
                                             )
                                         }
                                     }
-                                    Text(
-                                        "rust audio core: ${remember { probeRustAbi() }}",
-                                        color = StudioAccent,
-                                        fontSize = 12.sp,
-                                    )
-                                    Text(
-                                        "minSdk 26 · targetSdk 37 · compileSdk 37 · RGBA16F pipeline",
-                                        color = StudioMuted,
-                                        fontSize = 11.sp,
-                                    )
+                                    StudioSectionTitle("Tools")
+                                    Row(
+                                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
+                                        TextButton(onClick = addMarker) { Text("Add Marker", fontSize = 11.sp) }
+                                        TextButton(
+                                            onClick = { showMarkers = true },
+                                        ) { Text("Markers", fontSize = 11.sp) }
+                                        TextButton(
+                                            onClick = { showShortcuts = true },
+                                        ) { Text("Keys", fontSize = 11.sp) }
+                                        TextButton(onClick = { showEq = true }) { Text("EQ", fontSize = 11.sp) }
+                                        TextButton(onClick = addOverlay) { Text("Add Overlay", fontSize = 11.sp) }
+                                        TextButton(
+                                            onClick = { inPointUs = playheadUsState.longValue },
+                                        ) { Text("Set In", fontSize = 11.sp) }
+                                        TextButton(
+                                            onClick = { outPointUs = playheadUsState.longValue },
+                                        ) { Text("Set Out", fontSize = 11.sp) }
+                                        TextButton(onClick = splitAll) { Text("Split All", fontSize = 11.sp) }
+                                        TextButton(
+                                            onClick = undo,
+                                            enabled = undoStack.isNotEmpty(),
+                                        ) { Text("Undo", fontSize = 11.sp) }
+                                        TextButton(
+                                            onClick = redo,
+                                            enabled = redoStack.isNotEmpty(),
+                                        ) { Text("Redo", fontSize = 11.sp) }
+                                    }
                                 }
-                            }
-                            StudioSectionTitle("Tools")
-                            Row(
-                                modifier = Modifier.horizontalScroll(rememberScrollState()),
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            ) {
-                                TextButton(onClick = addMarker) { Text("Add Marker", fontSize = 11.sp) }
-                                TextButton(onClick = { showMarkers = true }) { Text("Markers", fontSize = 11.sp) }
-                                TextButton(onClick = { showShortcuts = true }) { Text("Keys", fontSize = 11.sp) }
-                                TextButton(onClick = { showEq = true }) { Text("EQ", fontSize = 11.sp) }
-                                TextButton(onClick = addOverlay) { Text("Add Overlay", fontSize = 11.sp) }
-                                TextButton(
-                                    onClick = { inPointUs = playheadUsState.longValue },
-                                ) { Text("Set In", fontSize = 11.sp) }
-                                TextButton(
-                                    onClick = { outPointUs = playheadUsState.longValue },
-                                ) { Text("Set Out", fontSize = 11.sp) }
-                                TextButton(onClick = splitAll) { Text("Split All", fontSize = 11.sp) }
-                                TextButton(
-                                    onClick = undo,
-                                    enabled = undoStack.isNotEmpty(),
-                                ) { Text("Undo", fontSize = 11.sp) }
-                                TextButton(
-                                    onClick = redo,
-                                    enabled = redoStack.isNotEmpty(),
-                                ) { Text("Redo", fontSize = 11.sp) }
+                            } else {
+                                // Trackpad / Curve: non-scrollable, weight(1f); never inside a modal bottom sheet
+                                when (effectiveTab) {
+                                    TRACKPAD_TAB -> {
+                                        OmniTrackpadDeck(
+                                            modifier = Modifier.weight(1f),
+                                            targetId = selectedClipId ?: activeClip?.clipId ?: "",
+                                            transientMutationManager = transientMutationManager,
+                                            onTransientOverridesChanged = {
+                                                renderView?.setTransientOverrides(
+                                                    transientMutationManager.snapshot(),
+                                                )
+                                            },
+                                            onAxisLockChanged = { previewAxisLock = it },
+                                            onTextInputOrModalActiveChange = { precisionPillActive = it },
+                                        )
+                                    }
+
+                                    CURVE_TAB -> {
+                                        DualModeGraphEditor(
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                    }
+
+                                    else -> {}
+                                }
                             }
                         }
                     }
@@ -2032,29 +2195,22 @@ fun KinetixStudioApp(
                             onDismiss = { showPortraitSheet = false },
                             title = "Inspector / FX / Media / Export / Device",
                         ) {
-                            sidePanel(Modifier.fillMaxWidth())
+                            sidePanel(Modifier.fillMaxWidth(), false)
                         }
                     }
 
-                    val timeline: @Composable (Modifier) -> Unit = { slotModifier ->
+                    val timelinePanel: @Composable (Modifier) -> Unit = { slotModifier ->
                         TimelinePanel(
                             project = timelineProject,
                             playheadUsProvider = playheadUsProvider,
                             inPointUs = inPointUs,
                             outPointUs = outPointUs,
-                            onPlayheadChange = { playheadUsState.longValue = it },
+                            onPlayheadChange = onPlayheadChange,
                             isPlaying = isPlaying,
                             onPlayingChange = { isPlaying = it },
                             muted = muted,
                             onMutedChange = { muted = it },
-                            audioPositionUs = {
-                                val playback = audioPlayback
-                                if (playback != null && playback.isActive()) {
-                                    playback.startPtsUs() + playback.positionUs()
-                                } else {
-                                    null
-                                }
-                            },
+                            audioPositionUs = audioPositionUsProvider,
                             selectedClipId = selectedClipId,
                             onSelectClip = { selectedClipId = it },
                             onTrimClip = { id, start, end ->
@@ -2117,6 +2273,50 @@ fun KinetixStudioApp(
                         )
                     }
 
+                    val timeline: @Composable (Modifier) -> Unit = { slotModifier ->
+                        if (studioLayoutMode == StudioLayoutMode.COMPACT_PORTRAIT) {
+                            // swappable Timeline | Trackpad | Curve lower deck inside timelineSlot;
+                            // PlaybackClock hoisted, so swapping never halts playback; 52.dp bottomDockSlot preserved.
+                            Column(modifier = slotModifier) {
+                                ObsidianSegmentedBar(
+                                    items = listOf("Timeline", "Trackpad", "Curve"),
+                                    selectedIndex = lowerDeckTab,
+                                    onSelect = { lowerDeckTab = it },
+                                    minTouchTarget = minTouchTarget,
+                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
+                                )
+                                when (lowerDeckTab) {
+                                    LOWER_DECK_TIMELINE -> {
+                                        timelinePanel(Modifier.weight(1f).clip(RoundedCornerShape(12.dp)))
+                                    }
+
+                                    LOWER_DECK_TRACKPAD -> {
+                                        OmniTrackpadDeck(
+                                            modifier = Modifier.weight(1f).padding(8.dp),
+                                            targetId = selectedClipId ?: activeClip?.clipId ?: "",
+                                            transientMutationManager = transientMutationManager,
+                                            onTransientOverridesChanged = {
+                                                renderView?.setTransientOverrides(
+                                                    transientMutationManager.snapshot(),
+                                                )
+                                            },
+                                            onAxisLockChanged = { previewAxisLock = it },
+                                            onTextInputOrModalActiveChange = { precisionPillActive = it },
+                                        )
+                                    }
+
+                                    else -> {
+                                        DualModeGraphEditor(
+                                            modifier = Modifier.weight(1f).padding(8.dp),
+                                        )
+                                    }
+                                }
+                            }
+                        } else {
+                            timelinePanel(slotModifier)
+                        }
+                    }
+
                     StudioShellRouter(
                         layoutMode = studioLayoutMode,
                         heightDp = maxHeight.value.toInt(),
@@ -2125,7 +2325,7 @@ fun KinetixStudioApp(
                         previewSlot = previewPane,
                         timelineSlot = timeline,
                         topBarSlot = topBar,
-                        sidePanelSlot = sidePanel,
+                        sidePanelSlot = { mod -> sidePanel(mod, true) },
                         telemetrySlot = telemetry,
                         bottomSheetSlot = bottomSheet,
                         bottomDockSlot = { mod ->
@@ -2264,7 +2464,32 @@ fun KinetixStudioApp(
                                 layout(w, h) {
                                     if (w > 0 && h > 0) p.place(0, 0)
                                 }
-                            }.background(ObsidianCanvas),
+                            }.background(ObsidianCanvas)
+                            .onSizeChanged { size ->
+                                loupeContainerSize =
+                                    androidx.compose.ui.geometry
+                                        .Size(size.width.toFloat(), size.height.toFloat())
+                            }.pointerInput(Unit) {
+                                // non-consuming observer: drive offset-loupe anchor without stealing touch
+                                awaitPointerEventScope {
+                                    while (true) {
+                                        val event = awaitPointerEvent()
+                                        val change = event.changes.firstOrNull() ?: continue
+                                        when (event.type) {
+                                            PointerEventType.Press, PointerEventType.Move -> {
+                                                loupeAnchorPx = change.position
+                                                loupeActive = change.pressed
+                                            }
+
+                                            PointerEventType.Release -> {
+                                                loupeActive = false
+                                            }
+
+                                            else -> {}
+                                        }
+                                    }
+                                }
+                            },
                 ) {
                     AndroidView(
                         factory = { ctx ->
@@ -2280,6 +2505,38 @@ fun KinetixStudioApp(
                         update = {},
                         // CRITICAL: never clip this SurfaceView below API 33.
                         modifier = Modifier.fillMaxSize(),
+                    )
+                    // Layer-1 matchParentSize overlays above AndroidView (Layer 2 reserved for FullscreenExitOverlay)
+                    MagneticAxisGuide(
+                        axisLock = previewAxisLock,
+                        modifier = Modifier.matchParentSize(),
+                    )
+                    OffsetLoupeOverlay(
+                        anchorXPx = loupeAnchorPx.x,
+                        anchorYPx = loupeAnchorPx.y,
+                        containerWidthPx = loupeContainerSize.width,
+                        containerHeightPx = loupeContainerSize.height,
+                        modifier = Modifier.matchParentSize(),
+                        visible = loupeActive,
+                        active = loupeActive,
+                        onLoupeStateChanged = { loupeState ->
+                            renderView?.setLoupeSpec(
+                                LoupeSpec(
+                                    active = loupeState.active,
+                                    sampleNormX = loupeState.sampleNormX,
+                                    sampleNormY = loupeState.sampleNormY,
+                                    displayNormX = loupeState.displayNormX,
+                                    displayNormY = loupeState.displayNormY,
+                                    radiusNormY = loupeState.radiusNormY,
+                                    zoom = 3f,
+                                ),
+                            )
+                        },
+                    )
+                    PolygonPenOverlay(
+                        modifier = Modifier.matchParentSize(),
+                        enabled = polygonPenEnabled,
+                        onContourChanged = { _, _ -> },
                     )
                     if (!previewFullscreen) {
                         Box(
@@ -2509,7 +2766,7 @@ fun KinetixStudioApp(
                                     onValueChange = { tagText = it },
                                     label = { Text("New tag") },
                                     singleLine = true,
-                                    modifier = Modifier.onFocusChanged { isTextInputFocused = it.isFocused },
+                                    modifier = Modifier.onFocusChanged { textInputFocusedRaw = it.isFocused },
                                 )
                                 tagAsset.tags.forEach { tag ->
                                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -2869,4 +3126,45 @@ private fun EqRow(
 @Composable
 private fun KinetixStudioAppPreview() {
     KinetixStudioApp()
+}
+
+/** Cyan `#22D3EE` magnetic axis guide rendered inside Layer-1's `(w, h)` preview Box. */
+@Composable
+private fun MagneticAxisGuide(
+    axisLock: AxisLock,
+    modifier: Modifier = Modifier,
+) {
+    if (axisLock == AxisLock.NONE) return
+    Canvas(modifier = modifier) {
+        val w = size.width
+        val h = size.height
+        val guide = KinetixCyan.copy(alpha = 0.85f)
+        when (axisLock) {
+            AxisLock.LOCKED_X -> {
+                drawLine(
+                    guide,
+                    androidx.compose.ui.geometry
+                        .Offset(0f, h / 2f),
+                    androidx.compose.ui.geometry.Offset(
+                        w,
+                        h / 2f,
+                    ),
+                    strokeWidth = 2.dp.toPx(),
+                )
+            }
+
+            AxisLock.LOCKED_Y -> {
+                drawLine(
+                    guide,
+                    androidx.compose.ui.geometry
+                        .Offset(w / 2f, 0f),
+                    androidx.compose.ui.geometry
+                        .Offset(w / 2f, h),
+                    strokeWidth = 2.dp.toPx(),
+                )
+            }
+
+            AxisLock.NONE -> {}
+        }
+    }
 }

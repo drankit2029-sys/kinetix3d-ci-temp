@@ -15,6 +15,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -22,6 +23,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.kinetix3d.model.OverrideKey
 import com.kinetix3d.model.TransientMutationManager
 import com.kinetix3d.model.TransientOverrideMap
 import com.kinetix3d.platform.api.HapticsAndInputApiManager
@@ -110,8 +112,26 @@ fun OmniTrackpadDeck(
     var twoFinger by remember { mutableStateOf(false) }
     var axisLock by remember { mutableStateOf(AxisLock.NONE) }
 
+    // real 3rd-axis state (per-mode property), committed once on pointer up / pill commit
+    var thirdAxisValue by remember { mutableFloatStateOf(0f) }
+
     val haptics = hapticsAndInput ?: rememberHapticsAndInputApiManager()
     val thirdAxis = OmniTrackpadThirdAxis.getValue(mode)
+
+    fun emitThirdAxisUpdate(
+        value: Float,
+        commit: Boolean,
+    ) {
+        thirdAxisValue = value
+        if (targetId.isNotEmpty()) {
+            val key = OverrideKey(targetId, thirdAxis.propertyPath)
+            transientMutationManager.set(key, value)
+            // emit 2-arg OverrideKey update imperatively (zero recomposition)...
+            onTransientOverridesChanged(transientMutationManager.snapshot())
+            // ...committing exactly once on pointer up / pill commit
+            if (commit) transientMutationManager.commit()
+        }
+    }
 
     Column(
         modifier =
@@ -184,15 +204,19 @@ fun OmniTrackpadDeck(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             VernierDrumRoller(
-                value = 0f,
-                onValueChange = {},
+                value = thirdAxisValue,
+                onValueChange = { emitThirdAxisUpdate(it, commit = false) },
+                onCommit = { emitThirdAxisUpdate(it, commit = true) },
                 label = thirdAxis.label,
                 modifier = Modifier.weight(1f),
                 hapticsAndInput = haptics,
             )
             PrecisionValuePill(
                 label = thirdAxis.label,
-                valueText = "0.00",
+                valueText = "%.2f".format(thirdAxisValue),
+                onCommit = { text ->
+                    text.toFloatOrNull()?.let { emitThirdAxisUpdate(it, commit = true) }
+                },
                 onTextInputOrModalActiveChange = onTextInputOrModalActiveChange,
             )
         }

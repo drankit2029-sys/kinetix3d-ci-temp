@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -16,7 +17,6 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import com.kinetix3d.ui.theme.KinetixCyan
-import com.kinetix3d.ui.theme.ObsidianCard
 import com.kinetix3d.ui.theme.ObsidianHairline
 import com.kinetix3d.ui.theme.ObsidianPillBadge
 
@@ -44,7 +44,22 @@ fun OffsetLoupeOverlay(
     active: Boolean = true,
     onLoupeStateChanged: (LoupeUiState) -> Unit = {},
 ) {
-    if (!visible || !active) return
+    if (!visible || !active) {
+        // Explicitly clear any latched GPU loupe state when hidden/inactive.
+        LaunchedEffect(visible, active, onLoupeStateChanged) {
+            onLoupeStateChanged(
+                LoupeUiState(
+                    active = false,
+                    sampleNormX = 0f,
+                    sampleNormY = 0f,
+                    displayNormX = 0f,
+                    displayNormY = 0f,
+                    radiusNormY = 0f,
+                ),
+            )
+        }
+        return
+    }
     val densityObj = LocalDensity.current
     val density = densityObj.density
 
@@ -65,7 +80,24 @@ fun OffsetLoupeOverlay(
                 placement = p,
             )
         }
-    onLoupeStateChanged(loupeState)
+    // Emit outside raw composition; re-emit on every loupe-state change, clear on dispose.
+    LaunchedEffect(loupeState, onLoupeStateChanged) {
+        onLoupeStateChanged(loupeState)
+    }
+    androidx.compose.runtime.DisposableEffect(onLoupeStateChanged) {
+        onDispose {
+            onLoupeStateChanged(
+                LoupeUiState(
+                    active = false,
+                    sampleNormX = 0f,
+                    sampleNormY = 0f,
+                    displayNormX = 0f,
+                    displayNormY = 0f,
+                    radiusNormY = 0f,
+                ),
+            )
+        }
+    }
 
     val diameterDp = with(densityObj) { p.diameterPx.toDp() }
 
@@ -77,7 +109,8 @@ fun OffsetLoupeOverlay(
     ) {
         Canvas(modifier = Modifier.matchParentSize()) {
             val r = size.minDimension / 2f
-            drawCircle(ObsidianCard, radius = r)
+            // No opaque interior fill: keep only cyan/hairline rings + 1px crosshair
+            // so the 3x GPU magnified cutout from LoupeOverlayPass shows through.
             drawCircle(KinetixCyan, radius = r - 1.dp.toPx(), style = Stroke(width = 2.dp.toPx()))
             drawCircle(ObsidianHairline, radius = r - 3.dp.toPx(), style = Stroke(width = 1f))
             val cx = size.width / 2f
