@@ -283,7 +283,8 @@ class Stage3DEngine(
                 .levels(1)
                 .sampler(Texture.Sampler.SAMPLER_2D)
                 .format(Texture.InternalFormat.DEPTH16)
-                .usage(Texture.Usage.DEPTH_ATTACHMENT)
+                // Filament requires imported textures to be SAMPLEABLE even for depth.
+                .usage(Texture.Usage.DEPTH_ATTACHMENT or Texture.Usage.SAMPLEABLE)
                 .importTexture(glDepthTexture.toLong())
                 .build(e)
 

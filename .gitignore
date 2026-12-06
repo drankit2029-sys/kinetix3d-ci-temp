@@ -11,3 +11,8 @@ captures/
 
 # Rust
 target/
+
+# Release signing
+keystore.properties
+*.jks
+*.keystore

@@ -32,6 +32,7 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.absoluteOffset
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.defaultMinSize
@@ -40,6 +41,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -63,8 +65,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
@@ -100,12 +104,14 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.dp
@@ -128,16 +134,20 @@ import com.kinetix3d.model.HardwareTier
 import com.kinetix3d.model.MediaAssetDescriptor
 import com.kinetix3d.model.NodeGraph
 import com.kinetix3d.model.NodeInput
+import com.kinetix3d.model.NodeSchemaIds
 import com.kinetix3d.model.OperatorSearchIndex
+import com.kinetix3d.model.OverrideKey
 import com.kinetix3d.model.PresetBundle
 import com.kinetix3d.model.PresetBundleCodec
 import com.kinetix3d.model.ProjectEditor
 import com.kinetix3d.model.ProjectState
+import com.kinetix3d.model.Stage3DAndSimSchemas
 import com.kinetix3d.model.TransientMutationManager
 import com.kinetix3d.model.Vec2
 import com.kinetix3d.model.VideoMime
 import com.kinetix3d.model.displayName
 import com.kinetix3d.platform.api.PlatformApi
+import com.kinetix3d.platform.project.LoadResult
 import com.kinetix3d.platform.project.ProjectStore
 import com.kinetix3d.platform.project.ProjectSummary
 import com.kinetix3d.render.KinetixRenderView
@@ -166,9 +176,13 @@ import com.kinetix3d.ui.theme.ObsidianSegmentedBar
 import com.kinetix3d.ui.theme.PreviewTelemetryPill
 import com.kinetix3d.ui.theme.StudioIcons
 import com.kinetix3d.ui.theme.sanitizeTelemetryDisplayName
+import kotlinx.collections.immutable.persistentMapOf
 import kotlinx.collections.immutable.toPersistentMap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -190,6 +204,16 @@ private val StudioWarning = KinetixAmber
 
 private const val EXPORT_DEMO_US = 3_000_000L
 private const val KEY_SEEK_STEP_US = 500_000L
+
+/** Shared idle flow for previews / callers that do not export. */
+private val IdleExportStateFlow: StateFlow<ExportState> = MutableStateFlow(ExportState.Idle)
+
+/** Default live-GLSL snippet (the validator wraps it in the ES 3.0 quad contract). */
+private const val DEFAULT_GLSL_SNIPPET = """uniform sampler2D uTexture;
+void main() {
+    fragColor = texture(uTexture, vUv);
+}
+"""
 
 private data class PlaybackPushState(
     val playheadUs: Long,
@@ -228,6 +252,11 @@ data class DebugAutomationConfig(
     val openNodeStudio: Boolean = false,
     val openOperatorSearch: Boolean = false,
     val enableViewerSplit: Boolean = false,
+    // Phase 6D (4 unique FLAG_DEBUGGABLE-gated snake-case extras)
+    val openExportSheet: Boolean = false,
+    val openStage3D: Boolean = false,
+    val openGlslEditor: Boolean = false,
+    val exportFormat: String? = null,
     val nonce: Long = System.nanoTime(),
 )
 
@@ -362,7 +391,7 @@ fun KinetixStudioApp(
     projectStore: ProjectStore? = null,
     platformApi: PlatformApi? = null,
     mediaPath: String? = null,
-    exportState: ExportState = ExportState.Idle,
+    exportStateFlow: StateFlow<ExportState> = IdleExportStateFlow,
     onExport: (ExportRequest) -> Unit = {},
     onCancelExport: () -> Unit = {},
     projects: List<ProjectSummary> = emptyList(),
@@ -387,6 +416,16 @@ fun KinetixStudioApp(
     var sidePanelTab by remember { mutableIntStateOf(0) }
     var lowerDeckTab by remember { mutableIntStateOf(LOWER_DECK_TIMELINE) }
     var showPortraitSheet by remember { mutableStateOf(false) }
+    // ---- Phase 6D: export studio / live GLSL / 3D stage / corrupt recovery ----
+    var showExportSheet by remember { mutableStateOf(false) }
+    var showGlslEditor by remember { mutableStateOf(false) }
+    var glslEditorActive by remember { mutableStateOf(false) }
+    var glslDraft by remember { mutableStateOf(DEFAULT_GLSL_SNIPPET) }
+    var glslCompileError by remember { mutableStateOf<GlslCompileErrorUi?>(null) }
+    var importedGlbUri by remember { mutableStateOf<String?>(null) }
+    var corruptProjectNotice by remember { mutableStateOf<String?>(null) }
+    var lowRamDirectExportActive by remember { mutableStateOf(false) }
+    val stage3DCameraAccumulator = remember { mutableStateOf(Stage3DCamera()) }
     val previewBoundsState = remember { mutableStateOf(IntRect.Zero) }
     val rootCoordsHolder = remember { arrayOfNulls<androidx.compose.ui.layout.LayoutCoordinates>(1) }
     var proxyBySource by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
@@ -418,9 +457,13 @@ fun KinetixStudioApp(
     val workspaceModeState = remember { mutableStateOf(StudioWorkspaceMode.TIMELINE) }
     // 0x0 parking: when false Layer-1 measures 0x0 WITHOUT removing SurfaceView (zero EGL teardown).
     val previewVisibleState = remember { mutableStateOf(true) }
-    var viewerSplitEnabled by remember { mutableStateOf(false) }
+    val viewportOverlayModeState = remember { mutableStateOf(ViewportOverlayMode.NONE) }
+    val viewerSplitEnabled = viewportOverlayModeState.value == ViewportOverlayMode.VIEWER_SPLIT
+    val polygonPenEnabled = viewportOverlayModeState.value == ViewportOverlayMode.POLYGON_PEN
+    val stage3DCameraMode = viewportOverlayModeState.value == ViewportOverlayMode.STAGE_3D_CAMERA
     var compareNodeId by remember { mutableStateOf<String?>(null) }
-    var splitFractionState by remember { mutableStateOf(0.5f) }
+    // Non-delegated float state: A/B wipe drags never recompose KinetixStudioApp (KinetixRecomp == 0).
+    val splitFractionState = remember { mutableFloatStateOf(0.5f) }
     var showOperatorSearch by remember { mutableStateOf(false) }
     var operatorSearchActive by remember { mutableStateOf(false) }
     var showPresetManager by remember { mutableStateOf(false) }
@@ -432,7 +475,13 @@ fun KinetixStudioApp(
     val operatorSearchIndex = remember { OperatorSearchIndex.fromCatalog() }
 
     val isTextInputFocused by remember {
-        derivedStateOf { textInputFocusedRaw || precisionPillActive || operatorSearchActive || showOperatorSearch }
+        derivedStateOf {
+            textInputFocusedRaw ||
+                precisionPillActive ||
+                operatorSearchActive ||
+                showOperatorSearch ||
+                glslEditorActive
+        }
     }
     var exportBitRate by remember { mutableIntStateOf(12_000_000) }
     var exportWidth by remember { mutableIntStateOf(1920) }
@@ -444,16 +493,21 @@ fun KinetixStudioApp(
     var eqHighDb by remember { mutableStateOf(0f) }
     var audioPlayback by remember { mutableStateOf<AudioPlayback?>(null) }
     var renderView by remember { mutableStateOf<KinetixRenderView?>(null) }
+    // Phase 6D: map LiveGlslSandboxKernel.lastErrors (via the render view) to the decoupled UI error model.
+    LaunchedEffect(renderView) {
+        val view = renderView ?: return@LaunchedEffect
+        view.glslErrors.collect { errors ->
+            glslCompileError = errors.firstOrNull()?.let { GlslCompileErrorUi(it.line, it.message) }
+        }
+    }
 
     // 4C integration: transient trackpad overrides + onion-skin + polygon pen + loupe state
     val transientMutationManager = remember { TransientMutationManager() }
     var onionSkinEnabled by remember { mutableStateOf(false) }
-    var polygonPenEnabled by remember { mutableStateOf(false) }
     var loupeActive by remember { mutableStateOf(false) }
     var loupeAnchorPx by remember { mutableStateOf(Offset.Zero) }
     var loupeContainerSize by remember { mutableStateOf(androidx.compose.ui.geometry.Size.Zero) }
     var previewAxisLock by remember { mutableStateOf(AxisLock.NONE) }
-    val exporting = exportState is ExportState.Running
     val canExport4k = deviceProfile?.supportsEncode(VideoMime.H264, 3840, 2160) ?: true
     LaunchedEffect(deviceProfile) {
         val profile = deviceProfile ?: return@LaunchedEffect
@@ -462,23 +516,35 @@ fun KinetixStudioApp(
             exportHeight = 1080
         }
     }
-    val exportProgress =
-        when (val state = exportState) {
-            is ExportState.Running -> state.progress
-            is ExportState.Success -> 1f
-            else -> 0f
+    // Low-RAM direct export: unmount the studio UI and show only the progress screen.
+    LaunchedEffect(exportStateFlow) {
+        exportStateFlow.collect { state ->
+            if (lowRamDirectExportActive && state !is ExportState.Running) {
+                lowRamDirectExportActive = false
+            }
         }
-    val exportStatus =
-        when (val state = exportState) {
-            ExportState.Idle -> null
-            is ExportState.Running -> "exporting…"
-            is ExportState.Success -> "exported ${state.frames} frames"
-            is ExportState.Failure -> "export failed: ${state.message}"
-            ExportState.Cancelled -> "export cancelled"
-        }
+    }
+    if (lowRamDirectExportActive) {
+        LowRamExportProgressScreen(
+            exportStateFlow = exportStateFlow,
+            onCancel = {
+                onCancelExport()
+                lowRamDirectExportActive = false
+            },
+            projectLabel = "Low-RAM direct export",
+        )
+        return
+    }
     val context = LocalContext.current
     val screenHeightDp = LocalConfiguration.current.screenHeightDp
     val timelineHeight = if (screenHeightDp < 800) 220.dp else 300.dp
+    // Phase 6D: unified phone-only IME parking (0x0 measure, SurfaceView stays mounted).
+    val configuration = LocalConfiguration.current
+    val isPhoneFormFactor =
+        classifyStudioLayout(configuration.screenWidthDp, configuration.screenHeightDp) in
+            setOf(StudioLayoutMode.COMPACT_PORTRAIT, StudioLayoutMode.COMPACT_LANDSCAPE)
+    val density = LocalDensity.current
+    val imeVisible = isPhoneFormFactor && WindowInsets.ime.getBottom(density) > 0
     val prefs = remember { context.getSharedPreferences("kinetix", Context.MODE_PRIVATE) }
     var activeMediaPath by remember { mutableStateOf(prefs.getString("source_path", null) ?: mediaPath) }
     val scope = rememberCoroutineScope()
@@ -1183,6 +1249,13 @@ fun KinetixStudioApp(
                 }
             }
         }
+
+    // Phase 6D: .glb import for the Filament 3D stage inspector.
+    val glbImportLauncher =
+        rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            if (uri != null) importedGlbUri = uri.toString()
+        }
+
     val addMarker: () -> Unit = {
         val updated = ProjectEditor.addMarker(demoState, playheadUsState.longValue)
         if (updated != demoState) {
@@ -1587,23 +1660,33 @@ fun KinetixStudioApp(
 
     LaunchedEffect(projectStore) {
         val store = projectStore ?: return@LaunchedEffect
-        val loaded = runCatching { store.load() }.getOrNull()
-        if (loaded == null) {
-            runCatching { store.save(demoState) }
-            persistenceStatus = "new project saved"
-        } else {
-            val recovered = runCatching { store.recover(loaded) }.getOrDefault(loaded)
-            demoState = recovered
-            val hydrated =
-                withContext(Dispatchers.IO) {
-                    recovered.mediaPool.values
-                        .mapNotNull { asset ->
-                            val p = asset.proxyUri
-                            if (p != null && File(p).isFile) asset.uri to p else null
-                        }.toMap()
-                }
-            if (hydrated.isNotEmpty()) proxyBySource = proxyBySource + hydrated
-            persistenceStatus = "restored ${recovered.projectId}"
+        when (val result = runCatching { store.loadResult() }.getOrNull()) {
+            null, LoadResult.NotFound -> {
+                runCatching { store.save(demoState) }
+                persistenceStatus = "new project saved"
+            }
+
+            is LoadResult.Corrupt -> {
+                // Non-destructive recovery: the corrupt file was renamed aside, never overwritten.
+                corruptProjectNotice =
+                    "Project file was corrupt. A backup was kept as ${result.backupFile.name}."
+                persistenceStatus = "corrupt project recovered"
+            }
+
+            is LoadResult.Loaded -> {
+                val recovered = runCatching { store.recover(result.state) }.getOrDefault(result.state)
+                demoState = recovered
+                val hydrated =
+                    withContext(Dispatchers.IO) {
+                        recovered.mediaPool.values
+                            .mapNotNull { asset ->
+                                val p = asset.proxyUri
+                                if (p != null && File(p).isFile) asset.uri to p else null
+                            }.toMap()
+                    }
+                if (hydrated.isNotEmpty()) proxyBySource = proxyBySource + hydrated
+                persistenceStatus = "restored ${recovered.projectId}"
+            }
         }
     }
 
@@ -1630,11 +1713,11 @@ fun KinetixStudioApp(
     // Phase 5D A/B viewer split: imperative forward, KinetixRecomp stays 0.
     val activeCompareNodeId =
         compareNodeId ?: effectiveNodeGraph.nodes.keys.firstOrNull { it != effectiveNodeGraph.outputNodeId }
-    LaunchedEffect(renderView, viewerSplitEnabled, activeCompareNodeId, splitFractionState, effectiveNodeGraph) {
+    LaunchedEffect(renderView, viewerSplitEnabled, activeCompareNodeId, effectiveNodeGraph) {
         val view = renderView ?: return@LaunchedEffect
         view.setViewerSplit(
             compareNodeId = if (viewerSplitEnabled) activeCompareNodeId else null,
-            splitFraction = splitFractionState,
+            splitFraction = splitFractionState.floatValue,
         )
     }
     LaunchedEffect(renderView, activeSourcePath) {
@@ -1689,7 +1772,7 @@ fun KinetixStudioApp(
             onionSkinEnabled = true
         }
         if (cfg.enablePolygonPen) {
-            polygonPenEnabled = true
+            viewportOverlayModeState.value = ViewportOverlayMode.POLYGON_PEN
         }
         // Phase 5D Node Studio workspace (clock stays hoisted across the swap)
         if (cfg.openNodeStudio) {
@@ -1718,20 +1801,68 @@ fun KinetixStudioApp(
             tagAssetId = null
             precisionPillActive = false
             // mutually exclusive with pen/loupe
-            polygonPenEnabled = false
+            if (viewportOverlayModeState.value == ViewportOverlayMode.POLYGON_PEN) {
+                viewportOverlayModeState.value = ViewportOverlayMode.NONE
+            }
             loupeActive = false
             renderView?.setLoupeSpec(LoupeSpec())
             compareNodeId =
                 compareNodeId
                     ?: effectiveNodeGraph.nodes.keys.firstOrNull { it != effectiveNodeGraph.outputNodeId }
-            viewerSplitEnabled = true
+            viewportOverlayModeState.value = ViewportOverlayMode.VIEWER_SPLIT
             renderView?.setViewerSplit(
                 compareNodeId =
                     compareNodeId ?: effectiveNodeGraph.nodes.keys.firstOrNull {
                         it != effectiveNodeGraph.outputNodeId
                     },
-                splitFraction = splitFractionState,
+                splitFraction = splitFractionState.floatValue,
             )
+        }
+        // Phase 6D: export studio sheet
+        if (cfg.openExportSheet) {
+            showExportSheet = true
+        }
+        // Phase 6D: 3D stage preview must never be occluded by a modal/workspace swap.
+        if (cfg.openStage3D) {
+            showExportSheet = false
+            showGlslEditor = false
+            workspaceModeState.value = StudioWorkspaceMode.TIMELINE
+            previewVisibleState.value = true
+            val g = effectiveNodeGraph
+            if (g.nodes.values.none { it.schemaId == Stage3DAndSimSchemas.STAGE3D_ID }) {
+                val stageId = "stage3d-preview"
+                val inputId = g.nodes[NodeSchemaIds.GROUP_INPUT]?.nodeId
+                val outputId = g.nodes[NodeSchemaIds.GROUP_OUTPUT]?.nodeId
+                var nodes =
+                    g.nodes.put(
+                        stageId,
+                        GraphNode(
+                            nodeId = stageId,
+                            schemaId = Stage3DAndSimSchemas.STAGE3D_ID,
+                            inputs =
+                                if (inputId != null) {
+                                    persistentMapOf("clipSource" to NodeInput.FromNode(inputId))
+                                } else {
+                                    persistentMapOf()
+                                },
+                        ),
+                    )
+                if (outputId != null) {
+                    val outNode = nodes.getValue(outputId)
+                    nodes =
+                        nodes.put(
+                            outputId,
+                            outNode.copy(inputs = outNode.inputs.put("clipSource", NodeInput.FromNode(stageId))),
+                        )
+                }
+                nodeStudioGraphState = g.copy(nodes = nodes)
+            }
+            viewportOverlayModeState.value = ViewportOverlayMode.STAGE_3D_CAMERA
+        }
+        // Phase 6D: live GLSL editor (export sheet closes first).
+        if (cfg.openGlslEditor) {
+            showExportSheet = false
+            showGlslEditor = true
         }
         if (cfg.exportInUs >= 0L && cfg.exportOutUs > cfg.exportInUs) {
             inPointUs = cfg.exportInUs
@@ -1755,6 +1886,10 @@ fun KinetixStudioApp(
                                 0L
                             },
                         bitRate = exportBitRate,
+                        format =
+                            cfg.exportFormat
+                                ?.let { name -> runCatching { ExportFormat.valueOf(name) }.getOrNull() }
+                                ?: ExportFormat.MP4_H264,
                     ),
                 )
                 if (cfg.cancelAfterMs > 0L) {
@@ -1800,7 +1935,10 @@ fun KinetixStudioApp(
                                         // Phase 5D: operator search sheet + preset manager suppress hw keys
                                         showOperatorSearch ||
                                         operatorSearchActive ||
-                                        showPresetManager
+                                        showPresetManager ||
+                                        // Phase 6D: export studio + live GLSL editor
+                                        showExportSheet ||
+                                        showGlslEditor
                                 if (isTextInputFocused || hasModalDialog) {
                                     return@onPreviewKeyEvent false
                                 }
@@ -2135,6 +2273,23 @@ fun KinetixStudioApp(
                                                 kernelEffects = KERNEL_EFFECTS,
                                                 compositeBlendModes = COMPOSITE_BLEND_MODES,
                                             )
+                                            // Phase 6D: 3D stage + physics inspectors (host already scrolls).
+                                            Stage3DInspectorPanel(
+                                                layoutMode = studioLayoutMode,
+                                                isTier3 = deviceProfile?.tier == HardwareTier.TIER_3,
+                                                onImportGlb = { glbImportLauncher.launch(arrayOf("*/*")) },
+                                            )
+                                            importedGlbUri?.let { glb ->
+                                                Text(
+                                                    "GLB: ${glb.substringAfterLast('/')}",
+                                                    color = StudioAccent,
+                                                    fontSize = 11.sp,
+                                                )
+                                            }
+                                            Particles3DPhysicsPanel(
+                                                layoutMode = studioLayoutMode,
+                                                isTier3 = deviceProfile?.tier == HardwareTier.TIER_3,
+                                            )
                                         }
 
                                         1 -> {
@@ -2152,108 +2307,65 @@ fun KinetixStudioApp(
                                                 color = StudioMuted,
                                                 fontSize = 11.sp,
                                             )
-                                            Row(
-                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                                verticalAlignment = Alignment.CenterVertically,
-                                            ) {
-                                                Button(
-                                                    onClick = {
-                                                        val path =
-                                                            ProxyDecisionPolicy.exportSource(
-                                                                originalSourcePath.orEmpty(),
-                                                                activeSourcePath,
-                                                            )
-                                                        if (path.isBlank()) return@Button
-                                                        if (path.endsWith(
-                                                                ".png",
-                                                                true,
-                                                            ) || path.endsWith(".jpg", true) ||
-                                                            path.endsWith(".jpeg", true)
-                                                        ) {
-                                                            return@Button
-                                                        }
-                                                        onExport(
-                                                            ExportRequest(
-                                                                sourcePath = path,
-                                                                startUs = rangeStartUs,
-                                                                durationUs =
-                                                                    (rangeEndUs - rangeStartUs).coerceAtLeast(
-                                                                        1L,
-                                                                    ),
-                                                                width = exportWidth,
-                                                                height = exportHeight,
-                                                                fps = settings.fps,
-                                                                effects = selectedEffects,
-                                                                overlayPath =
-                                                                    if (selectedEffects ==
-                                                                        listOf("composite")
-                                                                    ) {
-                                                                        overlaySourcePath
-                                                                    } else {
-                                                                        null
-                                                                    },
-                                                                overlayPtsOffsetUs =
-                                                                    if (selectedEffects ==
-                                                                        listOf("composite")
-                                                                    ) {
-                                                                        overlayClip?.let {
-                                                                            it.sourceInUs -
-                                                                                it.startUs
-                                                                        }
-                                                                            ?: 0L
-                                                                    } else {
-                                                                        0L
-                                                                    },
-                                                                bitRate = exportBitRate,
-                                                            ),
-                                                        )
-                                                    },
-                                                    enabled = !exporting,
-                                                    modifier = Modifier.heightIn(min = minTouchTarget),
-                                                ) {
-                                                    Text(
-                                                        if (exporting) {
-                                                            "Exporting…"
-                                                        } else {
-                                                            "Export ${String.format(
-                                                                Locale.US,
-                                                                "%.1fs",
-                                                                rangeDurationUs / 1_000_000.0,
-                                                            )}"
-                                                        },
+                                            val startQuickExport: () -> Unit = {
+                                                val path =
+                                                    ProxyDecisionPolicy.exportSource(
+                                                        originalSourcePath.orEmpty(),
+                                                        activeSourcePath,
+                                                    )
+                                                val isImage =
+                                                    path.endsWith(".png", true) ||
+                                                        path.endsWith(".jpg", true) ||
+                                                        path.endsWith(".jpeg", true)
+                                                if (path.isNotBlank() && !isImage) {
+                                                    onExport(
+                                                        ExportRequest(
+                                                            sourcePath = path,
+                                                            startUs = rangeStartUs,
+                                                            durationUs = (rangeEndUs - rangeStartUs).coerceAtLeast(1L),
+                                                            width = exportWidth,
+                                                            height = exportHeight,
+                                                            fps = settings.fps,
+                                                            effects = selectedEffects,
+                                                            overlayPath =
+                                                                if (selectedEffects == listOf("composite")) {
+                                                                    overlaySourcePath
+                                                                } else {
+                                                                    null
+                                                                },
+                                                            overlayPtsOffsetUs =
+                                                                if (selectedEffects == listOf("composite")) {
+                                                                    overlayClip?.let { it.sourceInUs - it.startUs }
+                                                                        ?: 0L
+                                                                } else {
+                                                                    0L
+                                                                },
+                                                            bitRate = exportBitRate,
+                                                        ),
                                                     )
                                                 }
-                                                TextButton(
-                                                    onClick = {
-                                                        importLauncher.launch(arrayOf("video/*", "image/*"))
-                                                    },
-                                                    modifier =
-                                                        Modifier.heightIn(
-                                                            min = minTouchTarget,
-                                                        ),
-                                                ) { Text("Import") }
-                                                if (exportState is ExportState.Success) {
-                                                    TextButton(onClick = {
-                                                        val intent =
-                                                            Intent(
-                                                                Intent.ACTION_VIEW,
-                                                                Uri.parse(exportState.uri),
-                                                            ).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                                        runCatching { context.startActivity(intent) }
-                                                    }) { Text("Open") }
-                                                }
-                                                if (exporting) {
-                                                    TextButton(onClick = onCancelExport) { Text("Cancel") }
-                                                }
                                             }
-                                            if (exportStatus != null) {
-                                                Text(exportStatus ?: "", color = StudioMuted, fontSize = 11.sp)
-                                            }
-                                            if (exporting) {
-                                                LinearProgressIndicator(
-                                                    progress = { exportProgress },
-                                                    modifier = Modifier.fillMaxWidth(),
-                                                )
+                                            ExportActionLeaf(
+                                                exportStateFlow = exportStateFlow,
+                                                minTouchTarget = minTouchTarget,
+                                                exportLabel =
+                                                    "Export ${String.format(
+                                                        Locale.US,
+                                                        "%.1fs",
+                                                        rangeDurationUs / 1_000_000.0,
+                                                    )}",
+                                                onExport = startQuickExport,
+                                                onImport = { importLauncher.launch(arrayOf("video/*", "image/*")) },
+                                                onCancelExport = onCancelExport,
+                                                onOpenExport = { uri ->
+                                                    val intent =
+                                                        Intent(Intent.ACTION_VIEW, Uri.parse(uri))
+                                                            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                                    runCatching { context.startActivity(intent) }
+                                                },
+                                            )
+                                            TextButton(onClick = { showExportSheet = true }) {
+                                                Text("Open Export Studio", fontSize = 11.sp)
                                             }
                                         }
 
@@ -2736,9 +2848,9 @@ fun KinetixStudioApp(
                                     } else {
                                         previewBoundsState.value
                                     }
-                                // Phase 5D 0x0 parking: when preview hidden, measure 0x0 but keep
-                                // SurfaceView mounted (zero detach / EGL teardown); nothing placed.
-                                val previewVisible = previewVisibleState.value
+                                // Phase 5D 0x0 parking: when preview hidden (or the phone IME is up),
+                                // measure 0x0 but keep SurfaceView mounted (zero detach / EGL teardown).
+                                val previewVisible = previewVisibleState.value && !imeVisible
                                 val w =
                                     if (!previewVisible) 0 else target.width.coerceIn(0, constraints.maxWidth)
                                 val h =
@@ -2796,6 +2908,52 @@ fun KinetixStudioApp(
                             modifier = Modifier.matchParentSize(),
                         )
                     }
+                    // Phase 6D: unified ViewportOverlayMode.STAGE_3D_CAMERA camera gestures.
+                    // 120 Hz deltas are forwarded imperatively (KinetixRecomp == 0).
+                    if (stage3DCameraMode && previewVisibleState.value && !imeVisible) {
+                        val stage3DCameraNodeId =
+                            effectiveNodeGraph.nodes.values
+                                .firstOrNull { it.schemaId == Stage3DAndSimSchemas.STAGE3D_ID }
+                                ?.nodeId
+                                ?: "stage3d-preview"
+
+                        fun publishStage3DCamera(camera: Stage3DCamera) {
+                            transientMutationManager.setBatch(
+                                mapOf(
+                                    OverrideKey(stage3DCameraNodeId, "orbitYaw") to camera.yawDeg,
+                                    OverrideKey(stage3DCameraNodeId, "orbitPitch") to camera.pitchDeg,
+                                    OverrideKey(stage3DCameraNodeId, "dolly") to camera.dolly,
+                                    OverrideKey(stage3DCameraNodeId, "fov") to camera.fovDeg,
+                                ),
+                            )
+                            renderView?.setTransientOverrides(transientMutationManager.snapshot())
+                        }
+                        Stage3DViewportOverlay(
+                            onCameraDelta = { delta ->
+                                val cam = stage3DCameraAccumulator.value
+                                val next =
+                                    cam.copy(
+                                        yawDeg = Stage3DViewportMath.normalizeYaw(cam.yawDeg + delta.yawDeltaDeg),
+                                        pitchDeg = Stage3DViewportMath.clampPitch(cam.pitchDeg + delta.pitchDeltaDeg),
+                                        dolly = Stage3DViewportMath.clampDolly(cam.dolly * delta.dollyFactor),
+                                        fovDeg = Stage3DViewportMath.clampFov(cam.fovDeg + delta.fovDeltaDeg),
+                                        panOffset = cam.panOffset + delta.panDelta,
+                                    )
+                                stage3DCameraAccumulator.value = next
+                                publishStage3DCamera(next)
+                            },
+                            onCameraChanged = { camera ->
+                                stage3DCameraAccumulator.value = camera
+                                publishStage3DCamera(camera)
+                            },
+                            onTransientOverridesChanged = { active ->
+                                if (!active) {
+                                    // Gesture released: keep the last camera snapshot (no snap-back).
+                                    publishStage3DCamera(stage3DCameraAccumulator.value)
+                                }
+                            },
+                        )
+                    }
                     OffsetLoupeOverlay(
                         anchorXPx = loupeAnchorPx.x,
                         anchorYPx = loupeAnchorPx.y,
@@ -2835,7 +2993,7 @@ fun KinetixStudioApp(
                         ViewerSplitOverlay(
                             modifier = Modifier.matchParentSize(),
                             onSplitFractionChanged = { fraction ->
-                                splitFractionState = fraction
+                                splitFractionState.floatValue = fraction
                                 // imperative forward; KinetixRecomp==0
                                 renderView?.setViewerSplit(activeCompareNodeId, fraction)
                             },
@@ -2854,6 +3012,29 @@ fun KinetixStudioApp(
                 // Layer 2: fullscreen exit overlay
                 if (previewFullscreen) {
                     FullscreenExitOverlay(onExit = { previewFullscreen = false })
+                }
+
+                // Phase 6D: non-destructive Obsidian corrupt-project recovery banner.
+                corruptProjectNotice?.let { notice ->
+                    Row(
+                        modifier =
+                            Modifier
+                                .align(Alignment.TopCenter)
+                                .padding(top = 56.dp, start = 12.dp, end = 12.dp)
+                                .background(ObsidianCard, RoundedCornerShape(10.dp))
+                                .border(1.dp, KinetixAmber, RoundedCornerShape(10.dp))
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            notice,
+                            color = InkPrimary,
+                            fontSize = 11.sp,
+                            modifier = Modifier.weight(1f),
+                        )
+                        TextButton(onClick = { corruptProjectNotice = null }) { Text("Dismiss") }
+                    }
                 }
 
                 // Phase 5D Layer-1 sheet: operator deep search (onTextInputOrModalActiveChange ->
@@ -2917,6 +3098,101 @@ fun KinetixStudioApp(
                         }
                     }
                 }
+
+                // Phase 6D: plug the live GLSL editor into the render graph.
+                fun applyGlslSource(source: String) {
+                    glslDraft = source
+                    val g = effectiveNodeGraph
+                    val existing =
+                        g.nodes.values.firstOrNull { it.schemaId == Stage3DAndSimSchemas.GLSL_SANDBOX_ID }
+                    val nodeId = existing?.nodeId ?: "glsl-sandbox-preview"
+                    val inputId = g.nodes[NodeSchemaIds.GROUP_INPUT]?.nodeId
+                    val outputId = g.nodes[NodeSchemaIds.GROUP_OUTPUT]?.nodeId
+                    val base =
+                        existing
+                            ?: GraphNode(
+                                nodeId = nodeId,
+                                schemaId = Stage3DAndSimSchemas.GLSL_SANDBOX_ID,
+                                inputs =
+                                    if (inputId != null) {
+                                        persistentMapOf("clipSource" to NodeInput.FromNode(inputId))
+                                    } else {
+                                        persistentMapOf()
+                                    },
+                            )
+                    var nodes =
+                        g.nodes.put(
+                            nodeId,
+                            base.copy(
+                                inputs =
+                                    base.inputs.put(
+                                        Stage3DAndSimSchemas.GLSL_SOURCE_INPUT,
+                                        NodeInput.Literal(source),
+                                    ),
+                            ),
+                        )
+                    if (outputId != null) {
+                        val outNode = nodes.getValue(outputId)
+                        nodes =
+                            nodes.put(
+                                outputId,
+                                outNode.copy(inputs = outNode.inputs.put("clipSource", NodeInput.FromNode(nodeId))),
+                            )
+                    }
+                    nodeStudioGraphState = g.copy(nodes = nodes)
+                    glslCompileError = null
+                }
+
+                // Phase 6D: Export Studio sheet (collects exportStateFlow only in its leaves).
+                ExportStudioSheet(
+                    exportStateFlow = exportStateFlow,
+                    onExport = { request ->
+                        showExportSheet = false
+                        if (request.lowRamMode) lowRamDirectExportActive = true
+                        onExport(request)
+                    },
+                    onCancel = onCancelExport,
+                    onOpen = { uri ->
+                        val intent =
+                            Intent(Intent.ACTION_VIEW, Uri.parse(uri))
+                                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        runCatching { context.startActivity(intent) }
+                    },
+                    onShare = { uri ->
+                        val send =
+                            Intent(Intent.ACTION_SEND).apply {
+                                type = "video/mp4"
+                                putExtra(Intent.EXTRA_STREAM, Uri.parse(uri))
+                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            }
+                        runCatching { context.startActivity(Intent.createChooser(send, "Share export")) }
+                    },
+                    onDismiss = { showExportSheet = false },
+                    visible = showExportSheet,
+                    layoutMode = classifyStudioLayout(configuration.screenWidthDp, configuration.screenHeightDp),
+                    projectId = demoState.projectId,
+                    sourcePath = activeSourcePath.orEmpty(),
+                    effects = selectedEffects,
+                    durationUs = rangeDurationUs,
+                    width = exportWidth,
+                    height = exportHeight,
+                    fps = settings.fps,
+                    bitRate = exportBitRate,
+                    isTier3 = deviceProfile?.tier == HardwareTier.TIER_3,
+                )
+
+                // Phase 6D: live GLSL editor sheet.
+                LiveGlslEditorSheet(
+                    source = glslDraft,
+                    onSourceChange = { glslDraft = it },
+                    onApply = { source -> applyGlslSource(source) },
+                    onReset = { glslDraft = DEFAULT_GLSL_SNIPPET },
+                    onDismiss = { showGlslEditor = false },
+                    onTextInputOrModalActiveChange = { glslEditorActive = it },
+                    visible = showGlslEditor,
+                    compileError = glslCompileError,
+                    layoutMode = classifyStudioLayout(configuration.screenWidthDp, configuration.screenHeightDp),
+                )
                 if (showShortcuts) {
                     ObsidianDialog(
                         onDismissRequest = { showShortcuts = false },
@@ -3530,6 +3806,72 @@ private fun MagneticAxisGuide(
             }
 
             AxisLock.NONE -> {}
+        }
+    }
+}
+
+/**
+ * Phase 6D export action leaf: collects [exportStateFlow] here so progress ticks
+ * never recompose the studio root.
+ */
+@Composable
+private fun ExportActionLeaf(
+    exportStateFlow: StateFlow<ExportState>,
+    minTouchTarget: Dp,
+    exportLabel: String,
+    onExport: () -> Unit,
+    onImport: () -> Unit,
+    onCancelExport: () -> Unit,
+    onOpenExport: (String) -> Unit,
+) {
+    val state by exportStateFlow.collectAsState()
+    val running = state is ExportState.Running
+    val progress =
+        when (state) {
+            is ExportState.Running -> (state as ExportState.Running).progress
+            is ExportState.Success -> 1f
+            else -> 0f
+        }
+    val status =
+        when (state) {
+            ExportState.Idle -> null
+            is ExportState.Running -> "exporting…"
+            is ExportState.Success -> "exported ${(state as ExportState.Success).frames} frames"
+            is ExportState.Failure -> "export failed: ${(state as ExportState.Failure).message}"
+            ExportState.Cancelled -> "export cancelled"
+        }
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Button(
+                onClick = onExport,
+                enabled = !running,
+                modifier = Modifier.heightIn(min = minTouchTarget),
+            ) {
+                Text(if (running) "Exporting…" else exportLabel)
+            }
+            TextButton(
+                onClick = onImport,
+                modifier = Modifier.heightIn(min = minTouchTarget),
+            ) { Text("Import") }
+            val successUri = (state as? ExportState.Success)?.uri
+            if (successUri != null) {
+                TextButton(onClick = { onOpenExport(successUri) }) { Text("Open") }
+            }
+            if (running) {
+                TextButton(onClick = onCancelExport) { Text("Cancel") }
+            }
+        }
+        if (status != null) {
+            Text(status, color = StudioMuted, fontSize = 11.sp)
+        }
+        if (running) {
+            LinearProgressIndicator(
+                progress = { progress },
+                modifier = Modifier.fillMaxWidth(),
+            )
         }
     }
 }

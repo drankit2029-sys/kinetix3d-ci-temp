@@ -130,6 +130,10 @@ class AllIntraProxyWorker(
                                 transcoder.teardownDone.await(1_500L, TimeUnit.MILLISECONDS)
                             }.getOrDefault(false)
                         if (teardownComplete) releaseLeaseOnce()
+                    } else {
+                        // Cancellation before transcoderStarted = true: the transcoder's
+                        // finally block never runs, so release the lease here.
+                        releaseLeaseOnce()
                     }
                     activeTranscoder = null
                 }

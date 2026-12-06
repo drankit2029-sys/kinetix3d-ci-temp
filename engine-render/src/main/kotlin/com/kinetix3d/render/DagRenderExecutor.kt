@@ -16,19 +16,33 @@ import com.kinetix3d.model.NodeGraph
 import com.kinetix3d.model.NodeInput
 import com.kinetix3d.model.NodeSchemaIds
 import com.kinetix3d.model.PolygonShape
+import com.kinetix3d.model.Stage3DAndSimSchemas
 import com.kinetix3d.model.TransientOverrideMap
+import com.kinetix3d.render.glsl.GlslError
+import com.kinetix3d.render.glsl.LiveGlslSandboxKernel
 import com.kinetix3d.render.kernels.BlurAndGlowKernels
 import com.kinetix3d.render.kernels.ColorAndTimeKernels
 import com.kinetix3d.render.kernels.DistortAndStyleKernels
 import com.kinetix3d.render.kernels.Particles2DKernel
 import com.kinetix3d.render.plan.RenderPlan
 import com.kinetix3d.render.plan.TilePlan
+import com.kinetix3d.render.sim.Particles3DConfig
+import com.kinetix3d.render.sim.Particles3DKernel
+import com.kinetix3d.render.sim.Particles3DSolver
+import com.kinetix3d.render.stage3d.Camera3DController
+import com.kinetix3d.render.stage3d.CompositeQuad
+import com.kinetix3d.render.stage3d.Stage3DEngine
+import com.kinetix3d.render.stage3d.Stage3DTransparencyMode
+import com.kinetix3d.render.stage3d.WboitPass
 import com.kinetix3d.render.text.Text2DKernel
 
 class DagRenderExecutor(
     private val pool: ReferenceCountedFboPool,
     private val source: SourceTexture = ProceduralSource(),
     private val overlaySource: SourceTexture? = null,
+    private val eglCore: EglCore? = null,
+    private val profile: DeviceCapabilityProfile = DeviceCapabilityProfile.tier2Default(),
+    private val onGlslErrors: (List<GlslError>) -> Unit = {},
 ) : AutoCloseable {
     private val passThrough = PassThroughKernel()
     private val externalPassThrough = ExternalPassThroughKernel()
@@ -57,6 +71,22 @@ class DagRenderExecutor(
     val onionSkinPass = OnionSkinPass()
     val loupeOverlayPass = LoupeOverlayPass()
     private val phase4Quad = FullscreenQuadEs3()
+
+    // ---- Phase 6 integration: Filament 3D stage, 3D particles, live GLSL ----
+    private val stage3dEngine: Stage3DEngine? = eglCore?.let { Stage3DEngine(it, profile) }
+    private val particles3D = Particles3DKernel()
+    private val liveGlsl = LiveGlslSandboxKernel()
+    private val wboitPass: WboitPass? = eglCore?.let { WboitPass(it, profile) }
+    private val wboitQuad = CompositeQuad()
+    private val particles3DEntries = mutableMapOf<String, Particles3DEntry>()
+    private val fallbackCamera = Camera3DController()
+    private var lastGlslSource: String? = null
+
+    private class Particles3DEntry(
+        var config: Particles3DConfig,
+        var solver: Particles3DSolver,
+        var lastTimeSeconds: Float,
+    )
 
     @Volatile private var lastPtsUs: Long = 0L
 
@@ -88,6 +118,8 @@ class DagRenderExecutor(
             colorAndTime.initialize() &&
             particles2D.initialize() &&
             text2D.initialize() &&
+            particles3D.initialize() &&
+            initWboitQuad() &&
             initAbQuad()
 
     fun render(
@@ -759,6 +791,140 @@ class DagRenderExecutor(
                             checkGl("text2d")
                         }
 
+                        // ---- Phase 6 integration: Filament 3D stage ----
+                        "kinetix.stage3d" -> {
+                            val out = pool.acquire(roiWidth, roiHeight) ?: return false
+                            val stage = stage3dEngine
+                            val transparency =
+                                Stage3DTransparencyMode.fromSchemaInt(
+                                    param(graph, pass.nodeId, "transparencyMode", 0f).toInt(),
+                                )
+                            val produced =
+                                if (stage != null &&
+                                    stage.ensureCreated(roiWidth, roiHeight, transparency)
+                                ) {
+                                    stage.cameraController
+                                        .setFov(param(graph, pass.nodeId, "fov", 60f))
+                                        .setOrbit(
+                                            param(graph, pass.nodeId, "orbitYaw", 0f),
+                                            param(graph, pass.nodeId, "orbitPitch", 0f),
+                                        ).dollyTo(param(graph, pass.nodeId, "dolly", 0f))
+                                    stage.lightRig?.iblIntensity =
+                                        param(graph, pass.nodeId, "iblIntensity", 1f)
+                                    if (transparency == Stage3DTransparencyMode.WBOIT) {
+                                        wboitPass?.begin()
+                                    }
+                                    val texture = stage.renderStandaloneView(transparency)
+                                    if (transparency == Stage3DTransparencyMode.WBOIT) {
+                                        wboitPass?.end()
+                                    }
+                                    texture
+                                } else {
+                                    0
+                                }
+                            passThrough.render(
+                                inputTexture = if (produced != 0) produced else currentTexture,
+                                outputFramebuffer = out.framebufferId,
+                                width = roiWidth,
+                                height = roiHeight,
+                                tileOffsetX = 0f,
+                                tileOffsetY = 0f,
+                                tileScaleX = 1f,
+                                tileScaleY = 1f,
+                            )
+                            currentHandle?.let { pool.release(it) }
+                            currentHandle = out
+                            currentFramebuffer = out.framebufferId
+                            currentTexture = out.textureId
+                            checkGl("stage3d")
+                        }
+
+                        // ---- Phase 6 integration: deterministic 3D particles ----
+                        "kinetix.particles3d" -> {
+                            val out = pool.acquire(roiWidth, roiHeight) ?: return false
+                            val config =
+                                Particles3DConfig(
+                                    count = param(graph, pass.nodeId, "count", 1_000f).toInt(),
+                                    gravityY = -param(graph, pass.nodeId, "gravity", 9.8f),
+                                    turbulence = param(graph, pass.nodeId, "turbulence", 0f),
+                                    restitution = param(graph, pass.nodeId, "restitution", 0.5f),
+                                    floorY = (0.5f - param(graph, pass.nodeId, "floorY", 0.85f)) * 4f,
+                                    seed = param(graph, pass.nodeId, "seed", 0f).toInt(),
+                                    initialRadius = 1f,
+                                )
+                            val timeSeconds = ptsUs / 1_000_000f
+                            val solver =
+                                particles3DSolverFor(pass.nodeId, config, timeSeconds, export)
+                            val positions = solver.positions()
+                            val instanceData =
+                                FloatArray(solver.count * Particles3DKernel.INSTANCE_FLOATS)
+                            for (i in 0 until solver.count) {
+                                val base = i * Particles3DKernel.INSTANCE_FLOATS
+                                instanceData[base] = positions[i * 3]
+                                instanceData[base + 1] = positions[i * 3 + 1]
+                                instanceData[base + 2] = positions[i * 3 + 2]
+                                instanceData[base + 3] = PARTICLE_POINT_SIZE
+                                val hue = (i * 0.6180339f) % 1f
+                                instanceData[base + 4] = 0.5f + 0.5f * kotlin.math.cos(hue * 6.2831855f)
+                                instanceData[base + 5] = 0.5f + 0.5f * kotlin.math.cos(hue * 6.2831855f + 2.0943952f)
+                                instanceData[base + 6] = 0.5f + 0.5f * kotlin.math.cos(hue * 6.2831855f + 4.1887903f)
+                                instanceData[base + 7] = 0.85f
+                            }
+                            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, out.framebufferId)
+                            GLES20.glViewport(0, 0, roiWidth, roiHeight)
+                            GLES20.glClearColor(0f, 0f, 0f, 0f)
+                            GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+                            val camera = stage3dEngine?.cameraController ?: fallbackCamera
+                            particles3D.render(
+                                outputFramebuffer = out.framebufferId,
+                                width = roiWidth,
+                                height = roiHeight,
+                                instanceData = instanceData,
+                                count = solver.count,
+                                viewMatrix = camera.viewMatrix(),
+                                projectionMatrix =
+                                    camera.projectionMatrix(roiWidth.toFloat() / roiHeight.coerceAtLeast(1)),
+                            )
+                            GLES20.glDisable(GLES20.GL_BLEND)
+                            currentHandle?.let { pool.release(it) }
+                            currentHandle = out
+                            currentFramebuffer = out.framebufferId
+                            currentTexture = out.textureId
+                            checkGl("particles3d")
+                        }
+
+                        // ---- Phase 6 integration: live GLSL sandbox ----
+                        "kinetix.glsl-sandbox" -> {
+                            val out = pool.acquire(roiWidth, roiHeight) ?: return false
+                            val node = graph.nodes[pass.nodeId]
+                            val glslSource =
+                                (node?.inputs?.get(Stage3DAndSimSchemas.GLSL_SOURCE_INPUT) as? NodeInput.Literal)
+                                    ?.value
+                                    .orEmpty()
+                            if (glslSource != lastGlslSource) {
+                                lastGlslSource = glslSource
+                                if (glslSource.isBlank()) {
+                                    onGlslErrors(emptyList())
+                                } else {
+                                    val compiled = liveGlsl.compile(glslSource)
+                                    onGlslErrors(if (compiled) emptyList() else liveGlsl.lastErrors)
+                                }
+                            }
+                            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, out.framebufferId)
+                            GLES20.glViewport(0, 0, roiWidth, roiHeight)
+                            GLES20.glClearColor(0f, 0f, 0f, 1f)
+                            GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+                            GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+                            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, currentTexture)
+                            liveGlsl.draw()
+                            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
+                            currentHandle?.let { pool.release(it) }
+                            currentHandle = out
+                            currentFramebuffer = out.framebufferId
+                            currentTexture = out.textureId
+                            checkGl("glsl-sandbox")
+                        }
+
                         "kinetix.composite" -> {
                             val out = pool.acquire(roiWidth, roiHeight) ?: return false
                             val overlay = overlaySource
@@ -983,6 +1149,35 @@ class DagRenderExecutor(
         return ok
     }
 
+    private fun initWboitQuad(): Boolean = wboitPass == null || wboitQuad.create()
+
+    /**
+     * Deterministic per-node particle solver: rebuilt on config change, stepped
+     * by the wall-clock delta between frames (clamped so a seek never explodes).
+     */
+    private fun particles3DSolverFor(
+        nodeId: String,
+        config: Particles3DConfig,
+        timeSeconds: Float,
+        export: Boolean,
+    ): Particles3DSolver {
+        val existing = particles3DEntries[nodeId]
+        if (existing == null || existing.config != config) {
+            val solver = Particles3DSolver(config, profile.tier, export)
+            particles3DEntries[nodeId] = Particles3DEntry(config, solver, timeSeconds)
+            return solver
+        }
+        val dt = (timeSeconds - existing.lastTimeSeconds).coerceIn(0f, MAX_PARTICLE_STEP_SECONDS)
+        if (dt > 0f) existing.solver.step(dt)
+        existing.lastTimeSeconds = timeSeconds
+        return existing.solver
+    }
+
+    /** Destroy the Filament stage (callable before `eglCore.destroy()`; idempotent). */
+    fun destroyStage3D() {
+        stage3dEngine?.destroy()
+    }
+
     private fun modeIndex(
         modeId: String?,
         vararg modes: String,
@@ -1176,16 +1371,25 @@ class DagRenderExecutor(
         colorAndTime.release()
         particles2D.release()
         text2D.release()
+        // ---- Phase 6: 3D stage (Filament + GL), particles, live GLSL, WBOIT ----
+        stage3dEngine?.destroy()
+        particles3D.release()
+        particles3DEntries.clear()
+        liveGlsl.release()
+        wboitQuad.release()
         abQuad?.release()
         abQuad = null
         overlaySource?.release()
         source.release()
     }
 
-    /** Flush transient Phase 5B caches (TimeFX ring + datamosh + glyph atlas). */
+    /** Flush transient Phase 5B caches (TimeFX ring + datamosh + glyph atlas) and Phase 6 3D caches. */
     fun trimCaches() {
         colorAndTime.trimCaches()
         text2D.trimCaches()
+        particles3D.trimCaches()
+        particles3DEntries.clear()
+        stage3dEngine?.trimCaches()
     }
 
     companion object {
@@ -1199,6 +1403,8 @@ uniform sampler2D uTexture;
 void main(){ fragColor = texture(uTexture, vUv); }
 """
         private const val OVERLAY_INPUT_ID = "overlay-input"
+        private const val MAX_PARTICLE_STEP_SECONDS = 0.1f
+        private const val PARTICLE_POINT_SIZE = 0.02f
     }
 }
 

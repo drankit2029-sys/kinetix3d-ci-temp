@@ -18,7 +18,11 @@ import com.kinetix3d.model.DeviceCapabilityProfile
 import com.kinetix3d.model.NodeGraph
 import com.kinetix3d.model.ProjectState
 import com.kinetix3d.model.TransientOverrideMap
+import com.kinetix3d.render.glsl.GlslError
 import kotlinx.collections.immutable.persistentMapOf
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -51,9 +55,15 @@ class KinetixRenderView
         /** Preview telemetry callback, delivered on the UI thread. */
         var onStats: ((RenderStats) -> Unit)? = null
 
+        private val glslErrorsMutable = MutableStateFlow<List<GlslError>>(emptyList())
+
+        /** Structured live-GLSL compile errors from the last sandbox compile. */
+        val glslErrors: StateFlow<List<GlslError>> = glslErrorsMutable.asStateFlow()
+
         init {
             renderThread.setSourcePath(findTestMedia(context))
             renderThread.setStatsListener { stats -> post { onStats?.invoke(stats) } }
+            renderThread.setGlslErrorsListener { errors -> glslErrorsMutable.value = errors }
             holder.addCallback(this)
             holder.setFormat(PixelFormat.RGBX_8888)
         }

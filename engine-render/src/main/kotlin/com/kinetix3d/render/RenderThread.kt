@@ -72,6 +72,13 @@ class RenderThread(
         statsListener = listener
     }
 
+    @Volatile
+    private var glslErrorsListener: ((List<com.kinetix3d.render.glsl.GlslError>) -> Unit)? = null
+
+    fun setGlslErrorsListener(listener: ((List<com.kinetix3d.render.glsl.GlslError>) -> Unit)?) {
+        glslErrorsListener = listener
+    }
+
     fun setProfile(profile: DeviceCapabilityProfile) {
         this.profile = profile
         requestRender()
@@ -323,7 +330,15 @@ class RenderThread(
                     MediaSource(overlayPath)
                 }
             }
-        val dag = DagRenderExecutor(fboPool, source, overlay)
+        val dag =
+            DagRenderExecutor(
+                fboPool,
+                source,
+                overlay,
+                eglCore = core,
+                profile = profile ?: DeviceCapabilityProfile.tier2Default(),
+                onGlslErrors = { errors -> glslErrorsListener?.invoke(errors) },
+            )
         if (runCatching { dag.initialize() }.getOrDefault(false)) {
             executor = dag
         } else {
@@ -360,6 +375,8 @@ class RenderThread(
         fboPool: ReferenceCountedFboPool,
     ) {
         val startNanos = System.nanoTime()
+        // Phase 6D: every rendered frame advances the breadcrumb generation exactly once.
+        generation = (generation + 1L).coerceAtLeast(1L)
 
         val ticket = pendingTicket.getAndSet(null)
         if (ticket != null) {
@@ -383,6 +400,13 @@ class RenderThread(
                     }
                 val targetFboId = compositeHandle?.framebufferId ?: 0
                 try {
+                    // Phase 6D: breadcrumb + Safe Recovery auto-bypass around the DAG frame.
+                    runCatching {
+                        renderLock.beginFrame(
+                            generation,
+                            ticket.compareNodeId?.hashCode()?.toLong() ?: 0L,
+                        )
+                    }
                     val rendered =
                         executor?.render(
                             plan = plan,
@@ -477,7 +501,6 @@ class RenderThread(
                 ((now - lastFrameNanos) / 1_000_000_000f).coerceAtMost(10f)
             }
         lastFrameNanos = now
-        generation = (generation + 1L).coerceAtLeast(1L)
         runCatching { renderLock.beginFrame(generation, 0L) }
         val drawn = pattern.drawToWindow(fboPool, width, height, timeSeconds, core.isEs3)
         if (drawn && core.swapBuffers()) {
@@ -527,6 +550,9 @@ class RenderThread(
 
     private fun releaseGl() {
         runCatching { eglCore?.makeCurrent() }
+        // Phase 6D: Filament stage must be destroyed while the EGL context is current,
+        // strictly BEFORE eglCore.destroy().
+        runCatching { executor?.destroyStage3D() }
         executor?.close()
         executor = null
         renderer?.release()

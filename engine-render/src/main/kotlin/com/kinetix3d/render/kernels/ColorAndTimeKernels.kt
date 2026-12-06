@@ -498,7 +498,20 @@ void main(){
 """
 
         // ---- time-fx ----
-        private const val TIME_FX_FRAG = """#version 300 es
+        // Strict drivers (e.g. c2.exynos on SM-M366B) only allow sampler arrays to be
+        // indexed by a constant integral expression, so dynamic indices go through
+        // this unrolled helper instead of texture(uHistory[i], uv).
+        private val HISTORY_SAMPLER_FN: String =
+            buildString {
+                appendLine("vec4 sampleHistory(int idx, vec2 uv) {")
+                for (i in 0 until 32) {
+                    appendLine("  if (idx == $i) return texture(uHistory[$i], uv);")
+                }
+                appendLine("  return vec4(0.0);")
+                append("}")
+            }
+
+        private val TIME_FX_FRAG = """#version 300 es
 $COMMON
 uniform sampler2D uTexture;
 uniform int uMode;
@@ -509,6 +522,7 @@ uniform float uTime;
 uniform int uSlots;
 uniform int uHistoryCount;
 uniform sampler2D uHistory[32];
+$HISTORY_SAMPLER_FN
 void main(){
   vec4 cur = texture(uTexture, vUv);
   int hist = clamp(uHistoryCount, 0, 32);
@@ -517,7 +531,7 @@ void main(){
     int n = clamp(uEchoCount, 1, hist + 1);
     for (int i = 0; i < 32; i++){
       if (i >= n - 1) break;
-      if (i < hist) { acc += texture(uHistory[i], vUv); total += 1.0; }
+      if (i < hist) { acc += sampleHistory(i, vUv); total += 1.0; }
     }
     fragColor = acc / total;
     return;
@@ -530,7 +544,7 @@ void main(){
     int n = clamp(int(ceil(shutter * float(max(hist, 1)))) + 1, 1, hist + 1);
     for (int i = 0; i < 32; i++){
       if (i >= n - 1) break;
-      if (i < hist) { acc += texture(uHistory[i], vUv); total += 1.0; }
+      if (i < hist) { acc += sampleHistory(i, vUv); total += 1.0; }
     }
     fragColor = acc / total;
     return;
@@ -543,7 +557,7 @@ void main(){
   // SLIT_SCAN
   float y = vUv.y;
   int idx = clamp(int(y * float(max(hist, 1))), 0, max(hist - 1, 0));
-  fragColor = hist > 0 ? texture(uHistory[idx], vUv) : cur;
+  fragColor = hist > 0 ? sampleHistory(idx, vUv) : cur;
 }
 """
 

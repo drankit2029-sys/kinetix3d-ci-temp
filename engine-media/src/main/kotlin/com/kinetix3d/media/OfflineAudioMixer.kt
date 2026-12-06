@@ -507,7 +507,7 @@ class OfflineAudioMixer(
     private fun renderStereo48k(
         sourcePath: String,
         seekToUs: Long,
-        @Suppress("UNUSED_PARAMETER") durationUs: Long,
+        durationUs: Long,
         gain: Float,
         outputSampleRate: Int,
         blockFrames: Int,
@@ -544,11 +544,31 @@ class OfflineAudioMixer(
             val blockSamples = blockFrames * OFFLINE_OUTPUT_CHANNELS
             val pending = ArrayList<Float>(blockSamples * 2)
 
+            // Cap emitted frames to the requested range (durationUs > 0); decoding
+            // previously ran seek->EOF regardless of the requested window.
+            var emittedFrames = 0L
+            val maxOutputFrames =
+                if (durationUs > 0) {
+                    durationUs * outputSampleRate / 1_000_000L
+                } else {
+                    Long.MAX_VALUE
+                }
+            val endUs = seekToUs.coerceAtLeast(0L) + durationUs
+
+            fun emit(block: FloatArray) {
+                if (emittedFrames >= maxOutputFrames) return
+                val frames = block.size / OFFLINE_OUTPUT_CHANNELS
+                val take = minOf(frames, (maxOutputFrames - emittedFrames).toInt())
+                if (take <= 0) return
+                sink(if (take == frames) block else block.copyOf(take * OFFLINE_OUTPUT_CHANNELS))
+                emittedFrames += take
+            }
+
             var inputDone = false
             var outputDone = false
             val timeoutUs = 10_000L
 
-            while (!outputDone) {
+            while (!outputDone && emittedFrames < maxOutputFrames) {
                 if (!inputDone) {
                     val inIndex = codec.dequeueInputBuffer(timeoutUs)
                     if (inIndex >= 0) {
@@ -559,8 +579,19 @@ class OfflineAudioMixer(
                             inputDone = true
                         } else {
                             val pts = extractor.sampleTime
-                            codec.queueInputBuffer(inIndex, 0, size, pts, 0)
-                            extractor.advance()
+                            if (durationUs > 0 && pts >= endUs) {
+                                codec.queueInputBuffer(
+                                    inIndex,
+                                    0,
+                                    0,
+                                    0L,
+                                    MediaCodec.BUFFER_FLAG_END_OF_STREAM,
+                                )
+                                inputDone = true
+                            } else {
+                                codec.queueInputBuffer(inIndex, 0, size, pts, 0)
+                                extractor.advance()
+                            }
                         }
                     }
                 }
@@ -595,7 +626,7 @@ class OfflineAudioMixer(
                             while (pending.size >= blockSamples) {
                                 val outBlock = FloatArray(blockSamples)
                                 for (i in 0 until blockSamples) outBlock[i] = pending[i]
-                                sink(outBlock)
+                                emit(outBlock)
                                 repeat(blockSamples) { pending.removeAt(0) }
                             }
                             block = resampler.drain(blockFrames)
@@ -623,7 +654,7 @@ class OfflineAudioMixer(
                 while (pending.size >= blockSamples) {
                     val outBlock = FloatArray(blockSamples)
                     for (i in 0 until blockSamples) outBlock[i] = pending[i]
-                    sink(outBlock)
+                    emit(outBlock)
                     repeat(blockSamples) { pending.removeAt(0) }
                 }
                 tail = resampler.drain(blockFrames)
@@ -633,11 +664,11 @@ class OfflineAudioMixer(
             while (pending.size >= blockSamples) {
                 val outBlock = FloatArray(blockSamples)
                 for (i in 0 until blockSamples) outBlock[i] = pending[i]
-                sink(outBlock)
+                emit(outBlock)
                 repeat(blockSamples) { pending.removeAt(0) }
             }
             if (pending.isNotEmpty()) {
-                sink(pending.toFloatArray())
+                emit(pending.toFloatArray())
                 pending.clear()
             }
         } finally {
@@ -696,7 +727,8 @@ class StreamingLinearResampler(
 
     /** Emit up to [maxFrames] stereo output frames; empty when no more ready. */
     fun drain(maxFrames: Int): FloatArray {
-        val out = ArrayList<Float>(maxFrames * 2)
+        // Cap the preallocation: drainAll() passes Int.MAX_VALUE, whose *2 overflows to -2.
+        val out = ArrayList<Float>(maxFrames.coerceIn(1, 4096) * 2)
         val rateRatio = srcRate.toDouble() / dstRate.toDouble()
         while (out.size / 2 < maxFrames) {
             val outFrame = nextOutputFrame

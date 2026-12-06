@@ -33,6 +33,18 @@ enum class StudioWorkspaceMode {
     NODE_STUDIO,
 }
 
+/**
+ * Phase 6D: single mutually-exclusive Layer-1 viewport overlay mode. Replaces
+ * Phase 5D's independent boolean flags so at most one interactive overlay owns
+ * the preview surface at a time.
+ */
+enum class ViewportOverlayMode {
+    NONE,
+    POLYGON_PEN,
+    VIEWER_SPLIT,
+    STAGE_3D_CAMERA,
+}
+
 fun classifyStudioLayout(
     widthDp: Int,
     heightDp: Int,

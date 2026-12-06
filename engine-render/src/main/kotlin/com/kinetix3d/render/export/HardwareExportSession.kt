@@ -534,6 +534,8 @@ class HardwareExportSession(
     ) {
         var thread: Thread? = null
 
+        var drainThread: Thread? = null
+
         @Volatile private var failure: Throwable? = null
 
         @Volatile private var framesEncoded: Int = 0
@@ -556,14 +558,19 @@ class HardwareExportSession(
 
         fun await(): Int {
             thread?.join(AUDIO_ENCODE_JOIN_TIMEOUT_MS)
+            drainThread?.join(AUDIO_ENCODE_JOIN_TIMEOUT_MS)
             throwIfFailed()
+            // Never silently degrade to a video-only mux: a live thread here means
+            // the encoder deadlocked or timed out mid-stream.
+            check(thread?.isAlive != true && drainThread?.isAlive != true) { "Audio encode timed out" }
             return framesEncoded
         }
 
         fun cancel() {
             cancelled = true
             thread?.interrupt()
-            thread?.join(1_000L)
+            drainThread?.interrupt()
+            runCatching { thread?.join(1_000L) }
             runCatching { encoder.stop() }
             runCatching { encoder.release() }
         }
@@ -586,26 +593,20 @@ class HardwareExportSession(
         encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
         encoder.start()
         val task = AudioEncodeTask(encoder)
-        val thread =
+        // Dedicated drain thread: MediaCodec encoders need concurrent output draining
+        // while PCM is fed, otherwise the output queue fills, input buffers never free
+        // up, and feeding deadlocks (previously surfacing as a silent video-only mux
+        // after the 60 s join timeout).
+        val drainThread =
             Thread({
                 val info = MediaCodec.BufferInfo()
                 try {
-                    var fedFrames = 0
-                    mixer.mix(audioClips, startUs.coerceAtLeast(0L), rangeUs) { block ->
-                        if (task.isCancelled() || isCancelled()) throw CancellationException("Export cancelled")
-                        fedFrames += feedAudioBlock(encoder, block, fedFrames, task)
-                    }
-                    queueAudioEos(encoder)
-                    // Drain AAC output until EOS.
-                    val deadline = System.nanoTime() + AUDIO_ENCODE_JOIN_TIMEOUT_MS * 1_000_000L
-                    var outputDone = false
-                    while (!outputDone && System.nanoTime() < deadline) {
-                        if (task.isCancelled()) break
+                    while (!task.isCancelled()) {
                         val index = encoder.dequeueOutputBuffer(info, EOS_TIMEOUT_US)
                         when {
                             index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                                 state.lock.withLock {
-                                    if (!state.gate.hasTrack(MuxTrackKind.AUDIO)) {
+                                    if (!state.gate.hasTrack(MuxTrackKind.AUDIO) && !state.gate.isStarted()) {
                                         val track = state.muxer.addTrack(encoder.outputFormat)
                                         val decision = state.gate.onTrackAdded(MuxTrackKind.AUDIO, track)
                                         if (decision == MuxerStartDecision.START) {
@@ -624,10 +625,25 @@ class HardwareExportSession(
                                     if (info.size > 0) writeMuxedSample(state, MuxTrackKind.AUDIO, buffer, info)
                                 }
                                 encoder.releaseOutputBuffer(index, false)
-                                if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) outputDone = true
+                                if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) return@Thread
                             }
                         }
                     }
+                } catch (throwable: Throwable) {
+                    if (!task.isCancelled()) task.setFailure(throwable)
+                }
+            }, "kinetix-audio-drain")
+        task.drainThread = drainThread
+        drainThread.start()
+        val thread =
+            Thread({
+                try {
+                    var fedFrames = 0
+                    mixer.mix(audioClips, startUs.coerceAtLeast(0L), rangeUs) { block ->
+                        if (task.isCancelled() || isCancelled()) throw CancellationException("Export cancelled")
+                        fedFrames += feedAudioBlock(encoder, block, fedFrames, task)
+                    }
+                    queueAudioEos(encoder)
                 } catch (throwable: Throwable) {
                     if (!task.isCancelled()) task.setFailure(throwable)
                 }
