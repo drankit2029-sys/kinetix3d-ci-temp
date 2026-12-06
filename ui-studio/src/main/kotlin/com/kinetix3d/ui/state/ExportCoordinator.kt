@@ -1,0 +1,113 @@
+/*
+ * Kinetix3D Studio — :ui-studio
+ * Export owner: export sizing/bitrate state, ExportRequest assembly, export
+ * dispatch callbacks, low-RAM direct-export flag and the corrupt-project
+ * recovery banner produced by ProjectStore.loadResult().
+ */
+
+package com.kinetix3d.ui.state
+
+import androidx.compose.runtime.Stable
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import com.kinetix3d.platform.project.LoadResult
+import com.kinetix3d.platform.project.ProjectStore
+import com.kinetix3d.ui.ExportFormat
+import com.kinetix3d.ui.ExportRequest
+
+@Stable
+class ExportCoordinator {
+    val exportBitRateState = mutableIntStateOf(12_000_000)
+    val exportWidthState = mutableIntStateOf(1920)
+    val exportHeightState = mutableIntStateOf(1080)
+    val showExportSheetState = mutableStateOf(false)
+    val lowRamDirectExportActiveState = mutableStateOf(false)
+    val corruptProjectNoticeState = mutableStateOf<String?>(null)
+
+    // ---- Dispatch callbacks installed by the composition ----
+    var onExport: (ExportRequest) -> Unit = {}
+    var onCancelExport: () -> Unit = {}
+    var onOpenExport: (String) -> Unit = {}
+    var onShareExport: (String) -> Unit = {}
+
+    /** Assemble the canonical export request (keeps call sites consistent). */
+    fun buildExportRequest(
+        sourcePath: String,
+        startUs: Long,
+        durationUs: Long,
+        width: Int,
+        height: Int,
+        fps: Double,
+        effects: List<String>,
+        overlayPath: String? = null,
+        overlayPtsOffsetUs: Long = 0L,
+        bitRate: Int = exportBitRateState.intValue,
+        format: ExportFormat = ExportFormat.MP4_H264,
+        projectId: String? = null,
+    ): ExportRequest =
+        ExportRequest(
+            sourcePath = sourcePath,
+            startUs = startUs,
+            durationUs = durationUs.coerceAtLeast(1L),
+            width = width,
+            height = height,
+            fps = fps,
+            effects = effects,
+            overlayPath = overlayPath,
+            overlayPtsOffsetUs = overlayPtsOffsetUs,
+            bitRate = bitRate,
+            format = format,
+            projectId = projectId,
+        )
+
+    /** Dispatch one assembled request to the host service. */
+    fun dispatchExport(request: ExportRequest) {
+        onExport(request)
+    }
+
+    /** Safe 4K fallback when the device cannot encode it. */
+    fun clampTo1080p() {
+        exportWidthState.intValue = 1920
+        exportHeightState.intValue = 1080
+    }
+
+    /**
+     * Load (or initialize) the project from [store], hydrating proxy paths and the
+     * corrupt-project recovery banner. Returns the persistence status message.
+     */
+    suspend fun restoreProject(
+        store: ProjectStore,
+        timeline: TimelineEditCoordinator,
+        media: MediaImportCoordinator,
+    ): String =
+        when (val result = kotlin.runCatching { store.loadResult() }.getOrNull()) {
+            null, LoadResult.NotFound -> {
+                kotlin.runCatching { store.save(timeline.demoState) }
+                "new project saved"
+            }
+
+            is LoadResult.Corrupt -> {
+                // Non-destructive recovery: the corrupt file was renamed aside, never overwritten.
+                corruptProjectNoticeState.value =
+                    "Project file was corrupt. A backup was kept as ${result.backupFile.name}."
+                "corrupt project recovered"
+            }
+
+            is LoadResult.Loaded -> {
+                val recovered = kotlin.runCatching { store.recover(result.state) }.getOrDefault(result.state)
+                timeline.demoState = recovered
+                val hydrated =
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                        recovered.mediaPool.values
+                            .mapNotNull { asset ->
+                                val p = asset.proxyUri
+                                if (p != null && java.io.File(p).isFile) asset.uri to p else null
+                            }.toMap()
+                    }
+                if (hydrated.isNotEmpty()) {
+                    media.proxyBySourceState.value = media.proxyBySourceState.value + hydrated
+                }
+                "restored ${recovered.projectId}"
+            }
+        }
+}

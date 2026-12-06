@@ -41,6 +41,14 @@ class LiveGlslSandboxKernel {
      * [lastErrors] populated.
      */
     fun compile(userSource: String): Boolean {
+        // Bounded preprocessing first: surface #include/##/define-bomb/oversize errors
+        // without ever touching EGL.
+        val preprocessed = SafeGlslPreprocessor.preprocess(userSource)
+        if (preprocessed is SafeGlslPreprocessResult.Error) {
+            lastErrors = preprocessed.errors
+            ensureFallbackOrLastGood()
+            return false
+        }
         val validation = GlslSandboxValidator.validate(userSource)
         if (validation is GlslValidationResult.Invalid) {
             lastErrors = validation.errors

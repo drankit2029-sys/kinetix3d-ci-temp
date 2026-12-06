@@ -1,0 +1,436 @@
+/*
+ * Kinetix3D Studio — :ui-studio
+ * Media import owner: active source path, proxy maps/worker, thumbnails,
+ * waveforms and the TASK-006F asset-selection policy. Android glue is
+ * injected by the composition; the state itself is plain Compose runtime.
+ */
+
+package com.kinetix3d.ui.state
+
+import android.content.Context
+import android.content.SharedPreferences
+import android.graphics.BitmapFactory
+import android.media.MediaMetadataRetriever
+import android.provider.OpenableColumns
+import android.util.Log
+import androidx.compose.runtime.Stable
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import com.kinetix3d.media.AllIntraProxyWorker
+import com.kinetix3d.media.DecoderPool
+import com.kinetix3d.media.MediaImportProbe
+import com.kinetix3d.media.ProxyDecisionPolicy
+import com.kinetix3d.media.WaveformGenerator
+import com.kinetix3d.model.AssetKind
+import com.kinetix3d.model.DeviceCapabilityProfile
+import com.kinetix3d.model.MediaAssetDescriptor
+import com.kinetix3d.model.ProjectState
+import com.kinetix3d.model.VideoMime
+import com.kinetix3d.platform.project.ProjectStore
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+
+@Stable
+class MediaImportCoordinator(
+    initialMediaPath: String?,
+) {
+    val activeMediaPathState = mutableStateOf(initialMediaPath)
+    val proxyBySourceState = mutableStateOf<Map<String, String>>(emptyMap())
+    val verifiedProxyBySourceState = mutableStateOf<Map<String, String>>(emptyMap())
+    val proxyWorkerState = mutableStateOf<AllIntraProxyWorker?>(null)
+    val proxyBuildingState = mutableStateOf(false)
+    val importedSourceFpsState = mutableIntStateOf(30)
+    val importedSourceVfrState = mutableStateOf(false)
+    val importedSourceVideoMimeState = mutableStateOf<String?>(null)
+    val thumbnailsByPathState = mutableStateOf<Map<String, ImageBitmap>>(emptyMap())
+    val waveformsByPathState = mutableStateOf<Map<String, FloatArray>>(emptyMap())
+    val importStatusState = mutableStateOf<String?>(null)
+    val mediaErrorState = mutableStateOf<String?>(null)
+    val importedGlbUriState = mutableStateOf<String?>(null)
+
+    // ---- Injected by the composition (Android glue only; never touched by JVM tests) ----
+    lateinit var context: Context
+    lateinit var prefs: SharedPreferences
+    lateinit var scope: CoroutineScope
+    var decoderPool: DecoderPool? = null
+    var canStartProxy: () -> Boolean = { true }
+    var onRegisterProxyWorker: (AllIntraProxyWorker) -> Unit = {}
+    var onUnregisterProxyWorker: (AllIntraProxyWorker) -> Unit = {}
+    var deviceProfileProvider: () -> DeviceCapabilityProfile? = { null }
+    var projectStoreProvider: () -> ProjectStore? = { null }
+    var projectStateProvider: () -> ProjectState = { com.kinetix3d.ui.demoProjectState() }
+    var playheadUsProvider: () -> Long = { 0L }
+    var applyEdit: (ProjectState) -> Unit = {}
+    var onPlayheadChange: (Long) -> Unit = {}
+    var persistSnapshot: (ProjectState, String) -> Unit = { _, _ -> }
+    var saveSourcePath: (String) -> Unit = {}
+    var latestStateSetter: (ProjectState) -> Unit = {}
+
+    // ---- Launchers installed by the composition ----
+    var launchImport: () -> Unit = {}
+    var launchGlbImport: () -> Unit = {}
+    var launchKpresetImport: () -> Unit = {}
+    var launchKpresetExport: (String) -> Unit = {}
+
+    /**
+     * TASK-006F unified media selection: rebind V1 first so an older clip never
+     * overrides the chosen asset, then move the playhead onto the bound clip.
+     */
+    fun selectAssetForPreview(
+        asset: MediaAssetDescriptor,
+        persistToPrefs: Boolean = true,
+        persistToStore: Boolean = true,
+    ) {
+        val (updated, targetPlayheadUs) =
+            com.kinetix3d.ui.rebindV1ClipForAsset(projectStateProvider(), asset, playheadUsProvider())
+        applyEdit(updated)
+        onPlayheadChange(targetPlayheadUs)
+        activeMediaPathState.value = asset.uri
+        if (persistToPrefs) {
+            saveSourcePath(asset.uri)
+        }
+        if (persistToStore) {
+            persistSnapshot(updated, "asset selected")
+        }
+    }
+
+    /** Import [file] as a media asset, updating the media pool and proxy pipeline. */
+    suspend fun importMediaFile(
+        file: File,
+        persistToPrefs: Boolean = true,
+    ): MediaAssetDescriptor? =
+        runCatching {
+            describeFile(file, file.name, mimeForFile(file))
+        }.onSuccess { asset ->
+            activeMediaPathState.value = asset.uri
+            val state = projectStateProvider()
+            val updated = state.copy(mediaPool = state.mediaPool.putting(asset.assetId, asset))
+            applyEdit(updated)
+            // automated test fixtures must never overwrite persisted source_path
+            if (persistToPrefs) {
+                saveSourcePath(asset.uri)
+                persistSnapshot(updated, "asset added")
+            }
+            importStatusState.value = "imported"
+            Log.d(
+                "KinetixProxy",
+                "imported asset=${asset.assetId} path=${asset.uri} mime=${asset.mimeType}",
+            )
+            startProxyPipeline(asset, persistOnComplete = false)
+        }.onFailure {
+            importStatusState.value = "import failed: ${it.message}"
+        }.getOrNull()
+
+    /** Probe a SAF-imported file into a descriptor (same pipeline as [importMediaFile]). */
+    suspend fun importTarget(
+        target: File,
+        displayName: String,
+        mime: String,
+    ): MediaAssetDescriptor = describeFile(target, displayName, mime)
+
+    private fun mimeForFile(file: File): String =
+        when (file.extension.lowercase()) {
+            "png" -> "image/png"
+            "jpg", "jpeg" -> "image/jpeg"
+            "mov" -> "video/quicktime"
+            else -> "video/mp4"
+        }
+
+    /** Shared image/video probing; records source fps/VFR/mime for proxy decisions. */
+    private suspend fun describeFile(
+        file: File,
+        displayName: String,
+        mime: String,
+    ): MediaAssetDescriptor =
+        withContext(Dispatchers.IO) {
+            val kind = if (mime.startsWith("image/")) AssetKind.IMAGE else AssetKind.VIDEO
+            if (kind == AssetKind.IMAGE) {
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeFile(file.absolutePath, bounds)
+                val fingerprint = MediaImportProbe.computeFastFingerprint(file)
+                importedSourceFpsState.intValue = 30
+                importedSourceVfrState.value = false
+                importedSourceVideoMimeState.value = null
+                MediaAssetDescriptor(
+                    assetId = "asset-${System.currentTimeMillis()}",
+                    uri = file.absolutePath,
+                    mimeType = mime.ifBlank { "image/*" },
+                    sizeBytes = file.length(),
+                    kind = AssetKind.IMAGE,
+                    fastFingerprint = fingerprint,
+                    durationUs = 0L,
+                    width = bounds.outWidth.coerceAtLeast(0),
+                    height = bounds.outHeight.coerceAtLeast(0),
+                    rotationDegrees = 0,
+                    name = displayName,
+                )
+            } else {
+                val probe = runCatching { MediaImportProbe.probe(file.absolutePath) }.getOrNull()
+                val retriever =
+                    runCatching {
+                        MediaMetadataRetriever().apply { setDataSource(file.absolutePath) }
+                    }.getOrNull()
+                val durationMs =
+                    probe?.durationUs?.let { it / 1000L }
+                        ?: retriever
+                            ?.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                            ?.toLongOrNull()
+                        ?: 0L
+                val width =
+                    probe?.width?.takeIf { it > 0 }
+                        ?: retriever
+                            ?.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)
+                            ?.toIntOrNull()
+                        ?: 0
+                val height =
+                    probe?.height?.takeIf { it > 0 }
+                        ?: retriever
+                            ?.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
+                            ?.toIntOrNull()
+                        ?: 0
+                val rotationDegrees = probe?.rotationDegrees ?: 0
+                val sourceFps =
+                    probe
+                        ?.fps
+                        ?.takeIf { it > 0.0 }
+                        ?.toInt()
+                        ?.coerceIn(1, 120)
+                        ?: runCatching { retriever?.extractMetadata(21)?.toIntOrNull() }
+                            .getOrNull()
+                            ?.takeIf { it in 1..120 }
+                        ?: 30
+                retriever?.runCatching { release() }
+                importedSourceFpsState.intValue = sourceFps
+                importedSourceVfrState.value = probe?.isVfr ?: false
+                importedSourceVideoMimeState.value = probe?.videoMime
+                MediaAssetDescriptor(
+                    assetId = "asset-${System.currentTimeMillis()}",
+                    uri = file.absolutePath,
+                    mimeType = mime.ifBlank { "video/mp4" },
+                    sizeBytes = file.length(),
+                    kind = AssetKind.VIDEO,
+                    fastFingerprint = probe?.fastFingerprint ?: MediaImportProbe.computeFastFingerprint(file),
+                    durationUs = if (probe != null) probe.durationUs else durationMs * 1000L,
+                    width = width,
+                    height = height,
+                    rotationDegrees = rotationDegrees,
+                    colorStandard = probe?.colorStandard ?: com.kinetix3d.model.ColorStandard.UNKNOWN,
+                    colorTransfer = probe?.colorTransfer ?: com.kinetix3d.model.ColorTransfer.UNKNOWN,
+                    colorRange = probe?.colorRange ?: com.kinetix3d.model.ColorRange.UNKNOWN,
+                    name = displayName,
+                )
+            }
+        }
+
+    /** Decide + start the all-intra proxy worker for [asset] (shared by both import paths). */
+    fun startProxyPipeline(
+        asset: MediaAssetDescriptor,
+        persistOnComplete: Boolean = false,
+    ) {
+        if (asset.kind != AssetKind.VIDEO || proxyBySourceState.value.containsKey(asset.uri)) return
+        val proxyFps = importedSourceFpsState.intValue.coerceIn(1, 120)
+        val profile = deviceProfileProvider() ?: DeviceCapabilityProfile.tier2Default()
+        val mimeForDecision = importedSourceVideoMimeState.value ?: asset.mimeType
+        val vMime =
+            when {
+                mimeForDecision.contains("hevc", ignoreCase = true) ||
+                    mimeForDecision.contains("h265", ignoreCase = true) -> VideoMime.HEVC
+
+                mimeForDecision.contains("av01", ignoreCase = true) ||
+                    mimeForDecision.contains("av1", ignoreCase = true) -> VideoMime.AV1
+
+                else -> VideoMime.H264
+            }
+        if (!ProxyDecisionPolicy.shouldProxy(
+                vfr = importedSourceVfrState.value,
+                width = asset.width,
+                height = asset.height,
+                fps = proxyFps.toDouble(),
+                mime = vMime,
+                profile = profile,
+            )
+        ) {
+            return
+        }
+        val (w, h) =
+            ProxyDecisionPolicy.targetSize(
+                asset.width,
+                asset.height,
+                profile.tier,
+                profile.largeMemoryClassMb,
+            )
+        val key = ProxyDecisionPolicy.cacheKey(asset.fastFingerprint ?: asset.assetId, h, proxyFps)
+        val cacheDir = File(context.getExternalFilesDir(null), "proxies")
+        cacheDir.mkdirs()
+        val out = File(cacheDir, "$key.mp4")
+        if (out.isFile) {
+            proxyBySourceState.value = proxyBySourceState.value + (asset.uri to out.absolutePath)
+            Log.d("KinetixProxy", "reuse cached proxy path=${out.absolutePath}")
+            importStatusState.value = "proxy ready"
+            return
+        }
+        Log.d("KinetixProxy", "proxy start source=${asset.uri} out=${out.absolutePath}")
+        proxyBuildingState.value = true
+        val worker =
+            AllIntraProxyWorker(
+                sourcePath = asset.uri,
+                targetWidth = w,
+                targetHeight = h,
+                cfrFps = proxyFps,
+                bitRate = ProxyDecisionPolicy.targetBitRate(proxyFps.toDouble()),
+                outputPath = out.absolutePath,
+                decoderPool = decoderPool,
+                canRun = canStartProxy,
+                onComplete = { path ->
+                    proxyBySourceState.value = proxyBySourceState.value + (asset.uri to path)
+                    val latest = projectStateProvider()
+                    val updatedState =
+                        latest.copy(
+                            mediaPool =
+                                latest.mediaPool.putting(
+                                    asset.assetId,
+                                    (latest.mediaPool[asset.assetId] ?: asset).copy(proxyUri = path),
+                                ),
+                        )
+                    latestStateSetter(updatedState)
+                    if (persistOnComplete) {
+                        projectStoreProvider()?.let { store ->
+                            scope.launch { runCatching { store.recordSnapshot(updatedState) } }
+                        }
+                    }
+                    proxyBuildingState.value = false
+                    proxyWorkerState.value?.let { onUnregisterProxyWorker(it) }
+                    proxyWorkerState.value = null
+                    importStatusState.value = "proxy ready"
+                    Log.d("KinetixProxy", "proxy ready path=$path")
+                },
+                onFailure = { err ->
+                    proxyBuildingState.value = false
+                    proxyWorkerState.value?.let { onUnregisterProxyWorker(it) }
+                    proxyWorkerState.value = null
+                    importStatusState.value = "proxy failed: ${err.message}"
+                    Log.w("KinetixProxy", "proxy failed", err)
+                },
+            )
+        proxyWorkerState.value?.let { onUnregisterProxyWorker(it) }
+        onRegisterProxyWorker(worker)
+        proxyWorkerState.value = worker
+        worker.start()
+    }
+
+    /** Drop proxy entries whose files disappeared. */
+    suspend fun verifyProxies() {
+        verifiedProxyBySourceState.value =
+            withContext(Dispatchers.IO) {
+                proxyBySourceState.value.filterValues { path -> File(path).isFile }
+            }
+    }
+
+    /** Decode thumbnails + generate/cache waveforms for every distinct asset. */
+    suspend fun generateThumbnailsAndWaveforms(
+        distinctAssets: List<Triple<String, String, String?>>,
+        cacheDir: File,
+    ) {
+        val peaksDir = File(cacheDir, "peaks")
+        val thumbUpdates = mutableMapOf<String, ImageBitmap>()
+        val waveUpdates = mutableMapOf<String, FloatArray>()
+        withContext(Dispatchers.IO) {
+            peaksDir.mkdirs()
+            for ((assetKey, uri, fastFingerprint) in distinctAssets) {
+                if (!thumbnailsByPathState.value.containsKey(uri)) {
+                    extractThumbnail(uri, 0L)?.let { thumbUpdates[uri] = it.asImageBitmap() }
+                }
+                if (!waveformsByPathState.value.containsKey(uri)) {
+                    val fp = fastFingerprint ?: assetKey
+                    waveUpdates[uri] = WaveformGenerator.generateOrLoadCached(uri, fp, peaksDir, 256)
+                }
+            }
+        }
+        if (thumbUpdates.isNotEmpty()) thumbnailsByPathState.value = thumbnailsByPathState.value + thumbUpdates
+        if (waveUpdates.isNotEmpty()) waveformsByPathState.value = waveformsByPathState.value + waveUpdates
+    }
+
+    private fun extractThumbnail(
+        path: String,
+        timeUs: Long,
+    ): android.graphics.Bitmap? =
+        try {
+            val retriever = MediaMetadataRetriever()
+            retriever.setDataSource(path)
+            val frame = retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+            retriever.release()
+            frame?.let { scaleThumbnail(it) }
+        } catch (_: Throwable) {
+            null
+        }
+
+    private fun scaleThumbnail(bitmap: android.graphics.Bitmap): android.graphics.Bitmap {
+        val height = 64
+        val width = (bitmap.width * height / bitmap.height).coerceAtLeast(1)
+        val scaled = android.graphics.Bitmap.createScaledBitmap(bitmap, width, height, true)
+        if (scaled !== bitmap) bitmap.recycle()
+        return scaled
+    }
+
+    /** SAF import entry point used by the OpenDocument launcher. */
+    fun handleImportUri(uri: android.net.Uri) {
+        proxyWorkerState.value?.cancel()
+        proxyWorkerState.value = null
+        proxyBuildingState.value = false
+        scope.launch {
+            val imported =
+                runCatching {
+                    withContext(Dispatchers.IO) {
+                        val mime = context.contentResolver.getType(uri).orEmpty()
+                        val extension =
+                            when {
+                                mime.contains("png") -> "png"
+                                mime.contains("jpeg") || mime.contains("jpg") -> "jpg"
+                                mime.contains("quicktime") -> "mov"
+                                else -> "mp4"
+                            }
+                        val target =
+                            File(
+                                context.getExternalFilesDir(null),
+                                "kinetix-import-${System.currentTimeMillis()}.$extension",
+                            )
+                        context.contentResolver.openInputStream(uri)?.use { input ->
+                            target.outputStream().use { output -> input.copyTo(output) }
+                        } ?: error("Unable to open the selected file")
+                        val displayName =
+                            context.contentResolver
+                                .query(
+                                    uri,
+                                    arrayOf(OpenableColumns.DISPLAY_NAME),
+                                    null,
+                                    null,
+                                    null,
+                                )?.use { cursor ->
+                                    if (cursor.moveToFirst()) cursor.getString(0) else null
+                                }?.takeIf { it.isNotBlank() }
+                                ?: target.name
+                        importTarget(target, displayName, mime)
+                    }
+                }
+            imported
+                .onSuccess { asset ->
+                    selectAssetForPreview(asset, persistToPrefs = true, persistToStore = true)
+                    importStatusState.value = "imported"
+                    Log.d(
+                        "KinetixProxy",
+                        "import kind=${asset.kind} ${asset.width}x${asset.height} " +
+                            "mime=${asset.mimeType} sourceFps=${importedSourceFpsState.intValue.coerceIn(1, 120)} " +
+                            "tier=${(deviceProfileProvider() ?: DeviceCapabilityProfile.tier2Default()).tier}",
+                    )
+                    startProxyPipeline(asset, persistOnComplete = true)
+                }.onFailure { error ->
+                    importStatusState.value = "import failed: ${error.message}"
+                }
+        }
+    }
+}
