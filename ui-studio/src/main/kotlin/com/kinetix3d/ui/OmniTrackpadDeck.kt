@@ -1,0 +1,226 @@
+package com.kinetix3d.ui
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import com.kinetix3d.model.TransientMutationManager
+import com.kinetix3d.model.TransientOverrideMap
+import com.kinetix3d.platform.api.HapticsAndInputApiManager
+import com.kinetix3d.ui.theme.InkPrimary
+import com.kinetix3d.ui.theme.InkSecondary
+import com.kinetix3d.ui.theme.KinetixAmber
+import com.kinetix3d.ui.theme.KinetixCyan
+import com.kinetix3d.ui.theme.KinetixTimecodeStyle
+import com.kinetix3d.ui.theme.ObsidianCard
+import com.kinetix3d.ui.theme.ObsidianHairline
+import com.kinetix3d.ui.theme.ObsidianPanel
+import com.kinetix3d.ui.theme.ObsidianPillBadge
+import com.kinetix3d.ui.theme.ObsidianSegmentedBar
+
+/** Full 6-mode OmniTrackpad deck. */
+enum class OmniTrackpadMode { MOVE, PIVOT, ROTATE, SCALE, CAMERA, PEN }
+
+/** Right-side 3rd-axis mapping per mode. */
+data class OmniThirdAxis(
+    val label: String,
+    val propertyPath: String,
+)
+
+/** Per-mode 3rd-axis mapping shown on the right of the mode strip. */
+val OmniTrackpadThirdAxis: Map<OmniTrackpadMode, OmniThirdAxis> =
+    mapOf(
+        OmniTrackpadMode.MOVE to OmniThirdAxis("Z-Position", "transform.pos.z"),
+        OmniTrackpadMode.PIVOT to OmniThirdAxis("Z-Anchor", "transform.anchor.z"),
+        OmniTrackpadMode.ROTATE to OmniThirdAxis("Z-Roll°", "transform.rotation.z"),
+        OmniTrackpadMode.SCALE to OmniThirdAxis("Z-Scale", "transform.scale.z"),
+        OmniTrackpadMode.CAMERA to OmniThirdAxis("Camera FOV/Dolly", "camera.fov"),
+        OmniTrackpadMode.PEN to OmniThirdAxis("Vertex Feather", "vertex.feather"),
+    )
+
+/** 3rd-axis mapping label for [mode]. */
+fun thirdAxisLabel(mode: OmniTrackpadMode): String = OmniTrackpadThirdAxis.getValue(mode).label
+
+/** Touch-target floors (StudioWindowLayout parity). */
+object OmniTrackpadTouchTargets {
+    /** Absolute floor. */
+    val ABSOLUTE_FLOOR = 24.dp
+
+    /** Primary target: COMPACT_PORTRAIT / MEDIUM_FOLDABLE / EXPANDED_DESKTOP. */
+    val PRIMARY = 44.dp
+
+    /** COMPACT_LANDSCAPE. */
+    val COMPACT_LANDSCAPE = 32.dp
+
+    /** VernierDrumRoller min touch target. */
+    val DRUM_MIN = 48.dp
+
+    /** PolygonPenOverlay action-pad min touch target. */
+    val PEN_ACTION_PAD_MIN = 48.dp
+
+    /** Draggable vertex / handle hit radius. */
+    val VERTEX_HIT_RADIUS = 28.dp
+
+    /** Graph Bezier handle hit radius. */
+    val GRAPH_HANDLE_HIT_RADIUS = 28.dp
+}
+
+/**
+ * Obsidian NLE OmniTrackpadDeck.
+ *
+ * - Full 6-mode [OmniTrackpadMode] [ObsidianSegmentedBar] strip, active cyan
+ *   indicator, right 3rd-axis mapping per mode.
+ * - Subtle [KinetixAmber] `"0.1x VERNIER"` [ObsidianPillBadge] while 2-finger
+ *   fine precision gear is active.
+ * - Exposes imperative [onTransientOverridesChanged] (so `4C` pushes
+ *   `TransientMutationManager.snapshot()` to `renderView?.setTransientOverrides`
+ *   with **zero 120 Hz Compose recomposition**), [onAxisLockChanged], and
+ *   [onTextInputOrModalActiveChange] (forwarded from [PrecisionValuePill]).
+ */
+@Composable
+fun OmniTrackpadDeck(
+    modifier: Modifier = Modifier,
+    onTransientOverridesChanged: (TransientOverrideMap) -> Unit = {},
+    onAxisLockChanged: (AxisLock) -> Unit = {},
+    onTextInputOrModalActiveChange: (Boolean) -> Unit = {},
+    canvasZoom: Float = 1f,
+    targetId: String = "",
+    hapticsAndInput: HapticsAndInputApiManager? = null,
+    transientMutationManager: TransientMutationManager = remember { TransientMutationManager() },
+) {
+    var mode by remember { mutableStateOf(OmniTrackpadMode.MOVE) }
+    var twoFinger by remember { mutableStateOf(false) }
+    var axisLock by remember { mutableStateOf(AxisLock.NONE) }
+
+    val haptics = hapticsAndInput ?: rememberHapticsAndInputApiManager()
+    val thirdAxis = OmniTrackpadThirdAxis.getValue(mode)
+
+    Column(
+        modifier =
+            modifier
+                .fillMaxWidth()
+                .background(ObsidianPanel, RoundedCornerShape(12.dp))
+                .border(1.dp, ObsidianHairline, RoundedCornerShape(12.dp))
+                .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        // Header row: title + 0.1x VERNIER badge
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(
+                text = "OMNI TRACKPAD",
+                color = InkPrimary,
+                fontWeight = FontWeight.SemiBold,
+                style = KinetixTimecodeStyle.copy(fontFeatureSettings = "tnum"),
+            )
+            if (twoFinger) {
+                ObsidianPillBadge(text = "0.1x VERNIER", statusColor = KinetixAmber)
+            }
+        }
+
+        // Mode strip + right 3rd-axis mapping
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            ObsidianSegmentedBar(
+                items = OmniTrackpadMode.entries.map { it.name },
+                selectedIndex = mode.ordinal,
+                onSelect = { idx -> mode = OmniTrackpadMode.entries[idx] },
+                modifier = Modifier.weight(1f),
+                minTouchTarget = OmniTrackpadTouchTargets.PRIMARY,
+            )
+            ThirdAxisChip(label = thirdAxis.label)
+        }
+
+        // Planar pad
+        Box(
+            modifier = Modifier.fillMaxWidth().height(180.dp).defaultMinSize(minHeight = 44.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            OmniPlanarPad(
+                x = 0f,
+                y = 0f,
+                modifier = Modifier.fillMaxWidth().height(180.dp),
+                targetId = targetId,
+                canvasZoom = canvasZoom,
+                transientMutationManager = transientMutationManager,
+                hapticsAndInput = haptics,
+                onTransientOverridesChanged = onTransientOverridesChanged,
+                onAxisLockChanged = { lock ->
+                    axisLock = lock
+                    onAxisLockChanged(lock)
+                },
+                onTwoFingerGearChanged = { twoFinger = it },
+            )
+        }
+
+        // Right-3rd-axis drum + numeric pill
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            VernierDrumRoller(
+                value = 0f,
+                onValueChange = {},
+                label = thirdAxis.label,
+                modifier = Modifier.weight(1f),
+                hapticsAndInput = haptics,
+            )
+            PrecisionValuePill(
+                label = thirdAxis.label,
+                valueText = "0.00",
+                onTextInputOrModalActiveChange = onTextInputOrModalActiveChange,
+            )
+        }
+
+        Spacer(Modifier.height(2.dp))
+    }
+}
+
+@Composable
+private fun ThirdAxisChip(label: String) {
+    Box(
+        modifier =
+            Modifier
+                .defaultMinSize(
+                    minWidth = OmniTrackpadTouchTargets.ABSOLUTE_FLOOR,
+                    minHeight = OmniTrackpadTouchTargets.ABSOLUTE_FLOOR,
+                ).background(ObsidianCard, RoundedCornerShape(6.dp))
+                .border(1.dp, ObsidianHairline, RoundedCornerShape(6.dp))
+                .padding(horizontal = 8.dp, vertical = 4.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            color = if (axisIsCyan(label)) KinetixCyan else InkSecondary,
+            style = KinetixTimecodeStyle.copy(fontFeatureSettings = "tnum"),
+            maxLines = 1,
+        )
+    }
+}
+
+private fun axisIsCyan(label: String): Boolean = label.isNotEmpty()
