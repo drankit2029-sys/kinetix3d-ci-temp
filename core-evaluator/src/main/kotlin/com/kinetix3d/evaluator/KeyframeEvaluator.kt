@@ -9,6 +9,7 @@ import com.kinetix3d.model.Color4f
 import com.kinetix3d.model.Easing
 import com.kinetix3d.model.Extrapolation
 import com.kinetix3d.model.KeyframeCurve
+import com.kinetix3d.model.OklabColor
 import com.kinetix3d.model.Quaternion
 import com.kinetix3d.model.Vec2
 import com.kinetix3d.model.Vec3
@@ -107,6 +108,24 @@ object Color4fKeyframeLerp : KeyframeValueLerp<Color4f> {
     ): Color4f = from.lerp(to, t)
 }
 
+/** Perceptual Oklab interpolation; see [OklabColor.lerpOklab]. Linear alpha, NaN-safe, gamut-clamped. */
+object OklabColor4fKeyframeLerp : KeyframeValueLerp<Color4f> {
+    override fun lerp(
+        from: Color4f,
+        to: Color4f,
+        t: Float,
+    ): Color4f = OklabColor.lerpOklab(from, to, t)
+}
+
+/** Color interpolation space for [KeyframeEvaluator.evaluateColor]. */
+enum class ColorInterpolationSpace {
+    /** Component-wise linear-light sRGBA (default; backwards compatible). */
+    LINEAR_RGBA,
+
+    /** Perceptual Oklab (linear alpha). */
+    OKLAB,
+}
+
 /** Best-effort spline morph: vertex counts must match, otherwise a step is used. */
 object SplineVerticesKeyframeLerp : KeyframeValueLerp<List<BezierVertex>> {
     override fun lerp(
@@ -199,6 +218,17 @@ object KeyframeEvaluator {
         curve: KeyframeCurve<Color4f>,
         timeUs: Long,
     ): Color4f = evaluate(curve, timeUs, Color4fKeyframeLerp)
+
+    fun evaluateColor(
+        curve: KeyframeCurve<Color4f>,
+        timeUs: Long,
+        space: ColorInterpolationSpace = ColorInterpolationSpace.LINEAR_RGBA,
+    ): Color4f =
+        evaluate(
+            curve,
+            timeUs,
+            if (space == ColorInterpolationSpace.OKLAB) OklabColor4fKeyframeLerp else Color4fKeyframeLerp,
+        )
 
     fun evaluateSplineVertices(
         curve: KeyframeCurve<List<BezierVertex>>,
