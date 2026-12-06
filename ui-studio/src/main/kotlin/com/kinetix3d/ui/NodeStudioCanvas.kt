@@ -1,0 +1,1187 @@
+/*
+ * Kinetix3D Studio — :ui-studio
+ * Obsidian NLE **Node Studio** interactive infinite pan/zoom canvas.
+ *
+ * - Single Unified awaitEachGesture (NO rememberTransformableState conflict):
+ *   2+ pointers pan/zoom around centroid; 1 pointer priority
+ *   socket drag/snap (>= 28.dp) -> node drag + live wire-splice highlight ->
+ *   empty canvas pan; desktop PointerEventType.Scroll zooms around cursor.
+ * - 0-Recomp 120 Hz Canvas state: panOffsetState, zoomScaleState, dragState are
+ *   non-delegated MutableState read ONLY inside draw / layout / graphicsLayer.
+ * - NodeGraph nodes rendered ObsidianCard-styled with category accent header,
+ *   color-coded cubic-Bezier wires, accessible single-letter socket badges
+ *   (I blue, M orange, P green, G purple, T teal), KinetixCyan selection
+ *   highlight, bypass + delete controls.
+ * - Toggleable 160.dp x 90.dp mini-PiP preview anchor slot at Alignment.TopEnd,
+ *   clear of the 48.dp + Add Node FAB at Alignment.BottomEnd.
+ * - Pure callbacks only; zero Android Activity coupling.
+ *
+ * Obsidian NLE only: KinetixTheme + Obsidian tokens + Obsidian* + StudioIcons.
+ */
+
+package com.kinetix3d.ui
+
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.PointerEvent
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.PointerInputChange
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextMeasurer
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.drawText
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.kinetix3d.model.KinetixOperatorCatalog
+import com.kinetix3d.model.NodeGraph
+import com.kinetix3d.model.NodeInput
+import com.kinetix3d.model.OperatorCategory
+import com.kinetix3d.model.SocketDataType
+import com.kinetix3d.model.SocketDirection
+import com.kinetix3d.model.SocketSpec
+import com.kinetix3d.model.Vec2
+import com.kinetix3d.ui.theme.InkMuted
+import com.kinetix3d.ui.theme.InkSecondary
+import com.kinetix3d.ui.theme.KinetixCyan
+import com.kinetix3d.ui.theme.KinetixDanger
+import com.kinetix3d.ui.theme.KinetixOnCyan
+import com.kinetix3d.ui.theme.ObsidianCanvas
+import com.kinetix3d.ui.theme.ObsidianCard
+import com.kinetix3d.ui.theme.ObsidianHairline
+import com.kinetix3d.ui.theme.ObsidianIconButton
+import com.kinetix3d.ui.theme.ObsidianPanel
+import com.kinetix3d.ui.theme.StudioIcons
+import kotlin.math.hypot
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.sqrt
+
+/** Toggleable mini-PiP preview slot width. */
+val NODE_STUDIO_PIP_WIDTH = 160.dp
+
+/** Toggleable mini-PiP preview slot height. */
+val NODE_STUDIO_PIP_HEIGHT = 90.dp
+
+/** + Add Node FAB size (>= 48.dp FAB / primary-port contract). */
+val NODE_STUDIO_ADD_FAB_SIZE = 48.dp
+
+/** Socket hit radius (>= 28.dp). */
+val NODE_STUDIO_SOCKET_HIT_RADIUS = 28.dp
+
+private const val NODE_WIDTH_DP = 220f
+private const val NODE_HEADER_DP = 32f
+private const val NODE_PADDING_DP = 8f
+private const val NODE_SOCKET_ROW_DP = 24f
+private const val NODE_MIN_HEIGHT_DP = 72f
+private const val NODE_CORNER_DP = 10f
+private const val SOCKET_DRAW_RADIUS_DP = 6f
+private const val WIRE_STROKE_DP = 2f
+private const val SPLICE_THRESHOLD_DP = 32f
+private const val CONTROL_DRAW_DP = 24f
+
+/** Adaptive min touch target per [StudioLayoutMode]; absolute floor 24.dp; >= 32.dp compact landscape; 44.dp primary. */
+fun nodeStudioMinTouchTargetDp(layoutMode: StudioLayoutMode): Float =
+    when (layoutMode) {
+        StudioLayoutMode.COMPACT_LANDSCAPE -> NodeStudioMath.COMPACT_LANDSCAPE_TOUCH_TARGET_DP
+        else -> NodeStudioMath.PRIMARY_TOUCH_TARGET_DP
+    }.coerceAtLeast(NodeStudioMath.MIN_TOUCH_TARGET_FLOOR_DP)
+
+/** Category accent header color (Obsidian palette + canonical socket accents). */
+fun categoryAccent(category: OperatorCategory): Color =
+    when (category) {
+        OperatorCategory.GROUP -> Color(0xFF94A3B8)
+        OperatorCategory.FILTER -> Color(0xFF38BDF8)
+        OperatorCategory.DISTORT -> Color(0xFFC084FC)
+        OperatorCategory.LIGHT -> Color(0xFFF59E0B)
+        OperatorCategory.TIME -> Color(0xFF2DD4BF)
+        OperatorCategory.COLOR -> Color(0xFFF472B6)
+        OperatorCategory.KEYING -> Color(0xFF4ADE80)
+        OperatorCategory.GEOMETRY -> Color(0xFFA78BFA)
+        OperatorCategory.UTILITY -> Color(0xFFF1F5F9)
+    }
+
+// ----------------------------------------------------------------------
+// Drag state (non-delegated MutableState; read only in draw/layout/graphicsLayer)
+// ----------------------------------------------------------------------
+
+/** What the single active pointer is currently doing. */
+enum class NodeDragMode { NONE, PAN, NODE, SOCKET, PAN_ZOOM, CONTROL }
+
+/** One socket reference. */
+data class SocketRef(
+    val nodeId: String,
+    val socketName: String,
+    val isOutput: Boolean,
+    val dataType: SocketDataType,
+)
+
+/** Live canvas drag state. */
+data class NodeDragState(
+    val mode: NodeDragMode = NodeDragMode.NONE,
+    val nodeId: String? = null,
+    val nodeDragDeltaWorld: Vec2 = Vec2.ZERO,
+    val socket: SocketRef? = null,
+    val socketCurrentScreenPx: Vec2 = Vec2.ZERO,
+    val snapSocket: SocketRef? = null,
+    val spliceCandidate: WireGeometry? = null,
+    val controlHit: ControlHit? = null,
+    val downScreenPx: Vec2 = Vec2.ZERO,
+    val lastScreenPx: Vec2 = Vec2.ZERO,
+)
+
+/** Tappable in-canvas control. */
+enum class NodeControl { BYPASS, DELETE }
+
+/** Control hit record. */
+data class ControlHit(
+    val nodeId: String,
+    val control: NodeControl,
+)
+
+private data class SocketHit(
+    val ref: SocketRef,
+    val centerScreenPx: Vec2,
+)
+
+private data class NodeGeom(
+    val nodeId: String,
+    val topLeftWorld: Vec2,
+    val widthWorld: Float,
+    val heightWorld: Float,
+    val inputs: List<SocketSpec>,
+    val outputs: List<SocketSpec>,
+    val displayName: String,
+    val accent: Color,
+    val enabled: Boolean,
+    val connectedInputs: Set<String>,
+)
+
+/**
+ * Obsidian Node Studio canvas.
+ *
+ * @param graph node graph (nodes positioned by [com.kinetix3d.model.GraphNode.canvasPosition] world units)
+ * @param selectedNodeId KinetixCyan-highlighted node id
+ * @param layoutMode adaptive form-factor for touch targets
+ * @param pipPreview optional mini-PiP content in the 160x90 anchor slot
+ * @param onRequestAddNode +Add Node FAB; world position at viewport center
+ * @param onConnectNodes (fromNodeId, fromSocket, toNodeId, toSocket) output -> input; cycle-guarded
+ * @param onDisconnectEdge (toNodeId, toSocket)
+ * @param onSpliceNode drag-node-onto-wire auto-splice
+ * @param onToggleBypass bypass/fx toggle
+ * @param onDeleteNode delete
+ * @param onNodeMoved optional persist node drag (world units)
+ */
+@Suppress("LongParameterList")
+@Composable
+fun NodeStudioCanvas(
+    graph: NodeGraph,
+    modifier: Modifier = Modifier,
+    selectedNodeId: String? = null,
+    layoutMode: StudioLayoutMode = StudioLayoutMode.EXPANDED_DESKTOP,
+    pipPreview: (@Composable BoxScope.() -> Unit)? = null,
+    onRequestAddNode: (worldPosition: Vec2) -> Unit = {},
+    onSelectNode: (nodeId: String?) -> Unit = {},
+    onConnectNodes: (
+        fromNodeId: String,
+        fromSocket: String,
+        toNodeId: String,
+        toSocket: String,
+    ) -> Unit = { _, _, _, _ -> },
+    onDisconnectEdge: (toNodeId: String, toSocket: String) -> Unit = { _, _ -> },
+    onSpliceNode: (wire: NodeWire, nodeId: String) -> Unit = { _, _ -> },
+    onToggleBypass: (nodeId: String) -> Unit = {},
+    onDeleteNode: (nodeId: String) -> Unit = {},
+    onNodeMoved: (nodeId: String, worldPosition: Vec2) -> Unit = { _, _ -> },
+) {
+    val density = LocalDensity.current
+    val densityPx = density.density
+    val textMeasurer = rememberTextMeasurer()
+
+    // Non-delegated MutableState — read ONLY inside draw / layout / graphicsLayer (+ event handlers).
+    val panOffsetState = remember { mutableStateOf(Offset.Zero) }
+    val zoomScaleState = remember { mutableStateOf(NodeStudioMath.ZOOM_DEFAULT) }
+    val dragState = remember { mutableStateOf(NodeDragState()) }
+    val canvasSizeState = remember { mutableStateOf(IntSize.Zero) }
+
+    var pipVisible by remember { mutableStateOf(true) }
+
+    val graphState = rememberUpdatedState(graph)
+    val selectedNodeIdState = rememberUpdatedState(selectedNodeId)
+    val onRequestAddNodeState = rememberUpdatedState(onRequestAddNode)
+    val onSelectNodeState = rememberUpdatedState(onSelectNode)
+    val onConnectNodesState = rememberUpdatedState(onConnectNodes)
+    val onDisconnectEdgeState = rememberUpdatedState(onDisconnectEdge)
+    val onSpliceNodeState = rememberUpdatedState(onSpliceNode)
+    val onToggleBypassState = rememberUpdatedState(onToggleBypass)
+    val onDeleteNodeState = rememberUpdatedState(onDeleteNode)
+    val onNodeMovedState = rememberUpdatedState(onNodeMoved)
+
+    val minTouchDp = nodeStudioMinTouchTargetDp(layoutMode)
+    val spliceThresholdPx = with(density) { SPLICE_THRESHOLD_DP.dp.toPx() }
+    val controlPx = with(density) { max(minTouchDp, CONTROL_DRAW_DP).dp.toPx() }
+    val nodeWidthWorld = NODE_WIDTH_DP * densityPx
+
+    Box(
+        modifier =
+            modifier
+                .fillMaxSize()
+                .background(ObsidianCanvas)
+                .semantics { contentDescription = "Node Studio canvas" }
+                .onSizeChanged { canvasSizeState.value = it }
+                .pointerInput(Unit) {
+                    fun pan(): Offset = panOffsetState.value
+
+                    fun zoom(): Float = NodeStudioMath.clampZoom(zoomScaleState.value)
+
+                    fun worldToScreenPx(world: Vec2): Vec2 =
+                        NodeStudioMath.worldToScreen(world, pan().x, pan().y, zoom())
+
+                    fun nodePosWorld(nodeId: String): Vec2 {
+                        val node = graphState.value.nodes[nodeId] ?: return Vec2.ZERO
+                        val base = node.canvasPosition
+                        val drag = dragState.value
+                        return if (drag.mode == NodeDragMode.NODE && drag.nodeId == nodeId) {
+                            Vec2(base.x + drag.nodeDragDeltaWorld.x, base.y + drag.nodeDragDeltaWorld.y)
+                        } else {
+                            base
+                        }
+                    }
+
+                    fun nodeGeom(nodeId: String): NodeGeom? {
+                        val node = graphState.value.nodes[nodeId] ?: return null
+                        val schema = KinetixOperatorCatalog.byId(node.schemaId)
+                        val inputs = schema?.sockets.orEmpty().filter { it.direction == SocketDirection.INPUT }
+                        val outputs = schema?.sockets.orEmpty().filter { it.direction == SocketDirection.OUTPUT }
+                        val rows = max(inputs.size, outputs.size)
+                        val heightWorld =
+                            max(NODE_MIN_HEIGHT_DP, NODE_HEADER_DP + 2f * NODE_PADDING_DP + rows * NODE_SOCKET_ROW_DP) *
+                                densityPx
+                        return NodeGeom(
+                            nodeId = nodeId,
+                            topLeftWorld = nodePosWorld(nodeId),
+                            widthWorld = nodeWidthWorld,
+                            heightWorld = heightWorld,
+                            inputs = inputs,
+                            outputs = outputs,
+                            displayName = schema?.displayName ?: node.schemaId,
+                            accent = schema?.let { categoryAccent(it.category) } ?: InkSecondary,
+                            enabled = node.enabled,
+                            connectedInputs =
+                                node.inputs.entries
+                                    .filter { it.value is NodeInput.FromNode }
+                                    .map { it.key }
+                                    .toSet(),
+                        )
+                    }
+
+                    fun socketWorld(
+                        geom: NodeGeom,
+                        isOutput: Boolean,
+                        index: Int,
+                    ): Vec2 {
+                        val y =
+                            geom.topLeftWorld.y +
+                                (NODE_HEADER_DP + NODE_PADDING_DP + (index + 0.5f) * NODE_SOCKET_ROW_DP) * densityPx
+                        val x = if (isOutput) geom.topLeftWorld.x + geom.widthWorld else geom.topLeftWorld.x
+                        return Vec2(x, y)
+                    }
+
+                    fun allSockets(): List<SocketHit> {
+                        val hits = ArrayList<SocketHit>()
+                        for (nodeId in graphState.value.nodes.keys
+                            .sorted()) {
+                            val geom = nodeGeom(nodeId) ?: continue
+                            geom.inputs.forEachIndexed { index, spec ->
+                                hits.add(
+                                    SocketHit(
+                                        SocketRef(nodeId, spec.name, isOutput = false, spec.dataType),
+                                        worldToScreenPx(socketWorld(geom, false, index)),
+                                    ),
+                                )
+                            }
+                            geom.outputs.forEachIndexed { index, spec ->
+                                hits.add(
+                                    SocketHit(
+                                        SocketRef(nodeId, spec.name, isOutput = true, spec.dataType),
+                                        worldToScreenPx(socketWorld(geom, true, index)),
+                                    ),
+                                )
+                            }
+                        }
+                        return hits
+                    }
+
+                    fun hitSocket(screen: Vec2): SocketHit? =
+                        allSockets()
+                            .filter { NodeStudioMath.isSocketHit(screen, it.centerScreenPx, densityPx) }
+                            .minByOrNull { distance(screen, it.centerScreenPx) }
+
+                    fun controlRects(geom: NodeGeom): Pair<Rect, Rect> {
+                        val topLeft = worldToScreenPx(geom.topLeftWorld)
+                        val z = zoom()
+                        val headerRight = topLeft.x + geom.widthWorld * z
+                        val controlY = topLeft.y + 2f * densityPx * z
+                        val deleteRect =
+                            Rect(
+                                headerRight - controlPx - 4f,
+                                controlY,
+                                headerRight - 4f,
+                                controlY + controlPx,
+                            )
+                        val bypassRect =
+                            Rect(
+                                deleteRect.left - controlPx - 4f,
+                                controlY,
+                                deleteRect.left - 4f,
+                                controlY + controlPx,
+                            )
+                        return bypassRect to deleteRect
+                    }
+
+                    fun hitControl(screen: Vec2): ControlHit? {
+                        for (nodeId in graphState.value.nodes.keys
+                            .sorted()
+                            .reversed()) {
+                            val geom = nodeGeom(nodeId) ?: continue
+                            val (bypass, delete) = controlRects(geom)
+                            if (delete.contains(
+                                    Offset(screen.x, screen.y),
+                                )
+                            ) {
+                                return ControlHit(nodeId, NodeControl.DELETE)
+                            }
+                            if (bypass.contains(
+                                    Offset(screen.x, screen.y),
+                                )
+                            ) {
+                                return ControlHit(nodeId, NodeControl.BYPASS)
+                            }
+                        }
+                        return null
+                    }
+
+                    fun nodeScreenRect(geom: NodeGeom): Rect {
+                        val topLeft = worldToScreenPx(geom.topLeftWorld)
+                        val z = zoom()
+                        return Rect(
+                            topLeft.x,
+                            topLeft.y,
+                            topLeft.x + geom.widthWorld * z,
+                            topLeft.y + geom.heightWorld * z,
+                        )
+                    }
+
+                    fun hitNode(screen: Vec2): String? {
+                        for (nodeId in graphState.value.nodes.keys
+                            .sorted()
+                            .reversed()) {
+                            val geom = nodeGeom(nodeId) ?: continue
+                            if (nodeScreenRect(geom).contains(Offset(screen.x, screen.y))) return nodeId
+                        }
+                        return null
+                    }
+
+                    fun screenWires(excludeNodeId: String? = null): List<WireGeometry> {
+                        val wires = NodeStudioMath.wiresOf(graphState.value)
+                        return wires.mapNotNull { wire ->
+                            if (excludeNodeId != null &&
+                                (wire.fromNodeId == excludeNodeId || wire.toNodeId == excludeNodeId)
+                            ) {
+                                return@mapNotNull null
+                            }
+                            val fromGeom = nodeGeom(wire.fromNodeId) ?: return@mapNotNull null
+                            val toGeom = nodeGeom(wire.toNodeId) ?: return@mapNotNull null
+                            val fromIndex =
+                                fromGeom.outputs.indexOfFirst { it.name == wire.fromSocket }.coerceAtLeast(
+                                    0,
+                                )
+                            val toIndex = toGeom.inputs.indexOfFirst { it.name == wire.toSocket }.coerceAtLeast(0)
+                            WireGeometry.between(
+                                wire.wireId,
+                                worldToScreenPx(socketWorld(fromGeom, true, fromIndex)),
+                                worldToScreenPx(socketWorld(toGeom, false, toIndex)),
+                            )
+                        }
+                    }
+
+                    fun applyZoomAround(
+                        pivotScreen: Vec2,
+                        newZoom: Float,
+                    ) {
+                        val currentPan = pan()
+                        val panOffset =
+                            NodeStudioMath.panOffsetForZoomAround(
+                                currentPan.x,
+                                currentPan.y,
+                                zoom(),
+                                pivotScreen,
+                                newZoom,
+                            )
+                        panOffsetState.value = Offset(panOffset.x, panOffset.y)
+                        zoomScaleState.value = NodeStudioMath.clampZoom(newZoom)
+                    }
+
+                    fun onScroll(event: PointerEvent) {
+                        val change = event.changes.firstOrNull() ?: return
+                        val scrollY = event.changes.sumOf { it.scrollDelta.y.toDouble() }.toFloat()
+                        if (scrollY == 0f) return
+                        val cursor = Vec2(change.position.x, change.position.y)
+                        val factor = 1f + (-scrollY * 0.0015f)
+                        applyZoomAround(cursor, zoom() * factor)
+                        change.consume()
+                    }
+
+                    // ------------------------------ single unified awaitEachGesture ------------------------------
+
+                    awaitEachGesture {
+                        // Observe everything; scroll passes through; await a pressed pointer.
+                        var event = awaitPointerEvent()
+                        while (event.changes.none { it.pressed }) {
+                            if (event.type == PointerEventType.Scroll) onScroll(event)
+                            event = awaitPointerEvent()
+                        }
+
+                        val down = event.changes.firstOrNull { it.pressed } ?: return@awaitEachGesture
+                        val downScreen = Vec2(down.position.x, down.position.y)
+                        down.consume()
+
+                        var mode = NodeDragMode.PAN
+                        var socketStart: SocketHit? = null
+                        var nodeStart: NodeGeom? = null
+                        var controlStart: ControlHit? = null
+
+                        // 1-pointer priority: socket drag/snap -> node drag + splice -> empty canvas pan.
+                        val socketHit = hitSocket(downScreen)
+                        val controlHit = hitControl(downScreen)
+                        when {
+                            socketHit != null -> {
+                                mode = NodeDragMode.SOCKET
+                                socketStart = socketHit
+                                if (!socketHit.ref.isOutput) {
+                                    val node = graphState.value.nodes[socketHit.ref.nodeId]
+                                    if (node?.inputs?.get(socketHit.ref.socketName) is NodeInput.FromNode) {
+                                        onDisconnectEdgeState.value(socketHit.ref.nodeId, socketHit.ref.socketName)
+                                    }
+                                }
+                            }
+
+                            controlHit != null -> {
+                                mode = NodeDragMode.CONTROL
+                                controlStart = controlHit
+                            }
+
+                            else -> {
+                                val nodeId = hitNode(downScreen)
+                                if (nodeId != null) {
+                                    mode = NodeDragMode.NODE
+                                    nodeStart = nodeGeom(nodeId)
+                                    onSelectNodeState.value(nodeId)
+                                } else {
+                                    onSelectNodeState.value(null)
+                                }
+                            }
+                        }
+
+                        dragState.value =
+                            NodeDragState(
+                                mode = mode,
+                                nodeId = nodeStart?.nodeId ?: socketStart?.ref?.nodeId,
+                                socket = socketStart?.ref,
+                                socketCurrentScreenPx = downScreen,
+                                controlHit = controlStart,
+                                downScreenPx = downScreen,
+                                lastScreenPx = downScreen,
+                            )
+
+                        var lastScreen = downScreen
+                        var lastCentroid = downScreen
+                        var lastSpread = 0f
+                        var multi = false
+                        var moved = false
+
+                        while (true) {
+                            val ev = awaitPointerEvent()
+                            if (ev.type == PointerEventType.Scroll) {
+                                onScroll(ev)
+                                continue
+                            }
+                            val pressed = ev.changes.filter { it.pressed }
+
+                            if (pressed.size >= 2) {
+                                // multi-pointer pan/zoom around centroid
+                                if (!multi) {
+                                    multi = true
+                                    mode = NodeDragMode.PAN_ZOOM
+                                    dragState.value =
+                                        dragState.value.copy(mode = NodeDragMode.PAN_ZOOM, spliceCandidate = null)
+                                }
+                                val centroid =
+                                    Vec2(
+                                        pressed.map { it.position.x }.average().toFloat(),
+                                        pressed.map { it.position.y }.average().toFloat(),
+                                    )
+                                val spread = spreadOf(pressed)
+                                if (lastSpread > 0f &&
+                                    spread > 0f
+                                ) {
+                                    applyZoomAround(centroid, zoom() * (spread / lastSpread))
+                                }
+                                val delta = Offset(centroid.x - lastCentroid.x, centroid.y - lastCentroid.y)
+                                if (delta != Offset.Zero) panOffsetState.value = panOffsetState.value + delta
+                                lastCentroid = centroid
+                                lastSpread = spread
+                                ev.changes.forEach { it.consume() }
+                            } else if (pressed.size == 1) {
+                                val change = pressed.first()
+                                val screen = Vec2(change.position.x, change.position.y)
+                                val prev = Vec2(change.previousPosition.x, change.previousPosition.y)
+                                if (multi) {
+                                    multi = false
+                                    lastSpread = 0f
+                                    lastScreen = screen
+                                    lastCentroid = screen
+                                    dragState.value = dragState.value.copy(mode = mode, spliceCandidate = null)
+                                    change.consume()
+                                    continue
+                                }
+                                val deltaScreen = Vec2(screen.x - prev.x, screen.y - prev.y)
+                                if (screen != lastScreen) moved = true
+
+                                when (mode) {
+                                    NodeDragMode.SOCKET -> {
+                                        val snap = hitSocket(screen)
+                                        dragState.value =
+                                            dragState.value.copy(
+                                                socketCurrentScreenPx = screen,
+                                                snapSocket = snap?.ref?.takeIf { it != socketStart?.ref },
+                                                lastScreenPx = screen,
+                                            )
+                                    }
+
+                                    NodeDragMode.NODE -> {
+                                        val z = zoom()
+                                        val current = dragState.value
+                                        val acc = current.nodeDragDeltaWorld
+                                        val next = Vec2(acc.x + deltaScreen.x / z, acc.y + deltaScreen.y / z)
+                                        val nodeId = current.nodeId
+                                        val centerScreen =
+                                            nodeStart?.let { geom ->
+                                                val topLeft = worldToScreenPx(geom.topLeftWorld)
+                                                Vec2(
+                                                    topLeft.x + geom.widthWorld * z / 2f + next.x * z,
+                                                    topLeft.y + geom.heightWorld * z / 2f + next.y * z,
+                                                )
+                                            } ?: screen
+                                        val splice =
+                                            nodeId?.let { id ->
+                                                NodeStudioMath.findSpliceWire(
+                                                    centerScreen,
+                                                    screenWires(excludeNodeId = id),
+                                                    spliceThresholdPx,
+                                                )
+                                            }
+                                        dragState.value =
+                                            dragState.value.copy(
+                                                nodeDragDeltaWorld = next,
+                                                spliceCandidate = splice,
+                                                lastScreenPx = screen,
+                                            )
+                                    }
+
+                                    NodeDragMode.PAN -> {
+                                        panOffsetState.value =
+                                            panOffsetState.value + Offset(deltaScreen.x, deltaScreen.y)
+                                    }
+
+                                    else -> {
+                                        Unit
+                                    }
+                                }
+                                lastScreen = screen
+                                change.consume()
+                            }
+
+                            if (pressed.isEmpty()) {
+                                when (mode) {
+                                    NodeDragMode.SOCKET -> {
+                                        val start = socketStart
+                                        val snap =
+                                            hitSocket(lastScreen)
+                                                ?: dragState.value.snapSocket?.let { ref ->
+                                                    allSockets().firstOrNull {
+                                                        it.ref ==
+                                                            ref
+                                                    }
+                                                }
+                                        if (start != null && snap != null && snap.ref != start.ref) {
+                                            val (fromRef, toRef) =
+                                                if (start.ref.isOutput) {
+                                                    start.ref to snap.ref
+                                                } else {
+                                                    snap.ref to
+                                                        start.ref
+                                                }
+                                            if (fromRef.isOutput && !toRef.isOutput &&
+                                                !NodeStudioMath.wouldCreateCycle(
+                                                    graphState.value,
+                                                    fromRef.nodeId,
+                                                    toRef.nodeId,
+                                                )
+                                            ) {
+                                                onConnectNodesState.value(
+                                                    fromRef.nodeId,
+                                                    fromRef.socketName,
+                                                    toRef.nodeId,
+                                                    toRef.socketName,
+                                                )
+                                            }
+                                        }
+                                    }
+
+                                    NodeDragMode.NODE -> {
+                                        val drag = dragState.value
+                                        val nodeId = drag.nodeId
+                                        if (nodeId != null) {
+                                            drag.spliceCandidate?.let { splice ->
+                                                NodeStudioMath
+                                                    .wiresOf(graphState.value)
+                                                    .firstOrNull { it.wireId == splice.id }
+                                                    ?.let { wire -> onSpliceNodeState.value(wire, nodeId) }
+                                            }
+                                            nodeStart?.let { geom ->
+                                                onNodeMovedState.value(
+                                                    nodeId,
+                                                    Vec2(
+                                                        geom.topLeftWorld.x + drag.nodeDragDeltaWorld.x,
+                                                        geom.topLeftWorld.y + drag.nodeDragDeltaWorld.y,
+                                                    ),
+                                                )
+                                            }
+                                        }
+                                    }
+
+                                    NodeDragMode.CONTROL -> {
+                                        val hit = controlStart
+                                        if (hit != null && !multi && !moved) {
+                                            when (hit.control) {
+                                                NodeControl.BYPASS -> onToggleBypassState.value(hit.nodeId)
+                                                NodeControl.DELETE -> onDeleteNodeState.value(hit.nodeId)
+                                            }
+                                        }
+                                    }
+
+                                    else -> {
+                                        Unit
+                                    }
+                                }
+                                ev.changes.forEach { it.consume() }
+                                break
+                            }
+                        }
+
+                        dragState.value = NodeDragState()
+                    }
+                },
+    ) {
+        // ------------------------------ wires + nodes (0-recomp: reads inside draw) ------------------------------
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val pan = panOffsetState.value
+            val z = NodeStudioMath.clampZoom(zoomScaleState.value)
+            val drag = dragState.value
+            val socketRadiusWorld = SOCKET_DRAW_RADIUS_DP * densityPx
+
+            fun w2s(world: Vec2): Offset = Offset(world.x * z + pan.x, world.y * z + pan.y)
+
+            fun geomOf(nodeId: String): NodeGeom? = drawNodeGeom(graph, nodeId, drag, densityPx, nodeWidthWorld)
+
+            // color-coded cubic-Bezier wires
+            for (wire in NodeStudioMath.wiresOf(graph)) {
+                val fromGeom = geomOf(wire.fromNodeId) ?: continue
+                val toGeom = geomOf(wire.toNodeId) ?: continue
+                val fromIndex = fromGeom.outputs.indexOfFirst { it.name == wire.fromSocket }.coerceAtLeast(0)
+                val toIndex = toGeom.inputs.indexOfFirst { it.name == wire.toSocket }.coerceAtLeast(0)
+                val color = socketColor(fromGeom.outputs.getOrNull(fromIndex)?.dataType ?: SocketDataType.IMAGE)
+                val fromScreen = w2s(drawSocketWorld(fromGeom, isOutput = true, fromIndex, densityPx))
+                val toScreen = w2s(drawSocketWorld(toGeom, isOutput = false, toIndex, densityPx))
+                drawWire(WireGeometry.between(wire.wireId, fromScreen.toVec2(), toScreen.toVec2()), color, z, densityPx)
+            }
+
+            // live wire-splice highlight
+            drag.spliceCandidate?.let { drawWire(it, KinetixCyan, z, densityPx, highlight = true) }
+
+            // socket-drag temp wire + snap
+            if (drag.mode == NodeDragMode.SOCKET && drag.socket != null) {
+                val socketRef = drag.socket
+                val fromGeom = geomOf(socketRef.nodeId)
+                if (fromGeom != null) {
+                    val indexList = if (socketRef.isOutput) fromGeom.outputs else fromGeom.inputs
+                    val index = indexList.indexOfFirst { it.name == socketRef.socketName }.coerceAtLeast(0)
+                    val anchor = w2s(drawSocketWorld(fromGeom, socketRef.isOutput, index, densityPx))
+                    val cursor = Offset(drag.socketCurrentScreenPx.x, drag.socketCurrentScreenPx.y)
+                    val color = socketColor(socketRef.dataType)
+                    val geometry =
+                        if (socketRef.isOutput) {
+                            WireGeometry.between("drag", anchor.toVec2(), cursor.toVec2())
+                        } else {
+                            WireGeometry.between("drag", cursor.toVec2(), anchor.toVec2())
+                        }
+                    drawWire(geometry, color, z, densityPx, highlight = true)
+                    drag.snapSocket?.let { snap ->
+                        val snapGeom = geomOf(snap.nodeId)
+                        if (snapGeom != null) {
+                            val list = if (snap.isOutput) snapGeom.outputs else snapGeom.inputs
+                            val snapIndex = list.indexOfFirst { it.name == snap.socketName }.coerceAtLeast(0)
+                            drawCircle(
+                                color = KinetixCyan,
+                                radius = SOCKET_DRAW_RADIUS_DP * densityPx * z + 4f * densityPx,
+                                center = w2s(drawSocketWorld(snapGeom, snap.isOutput, snapIndex, densityPx)),
+                                style = Stroke(width = 2f * densityPx),
+                            )
+                        }
+                    }
+                }
+            }
+
+            // ObsidianCard-styled nodes
+            for (nodeId in graph.nodes.keys.sorted()) {
+                val geom = geomOf(nodeId) ?: continue
+                drawNode(
+                    geom = geom,
+                    selected = nodeId == selectedNodeIdState.value,
+                    topLeft = w2s(geom.topLeftWorld),
+                    z = z,
+                    densityPx = densityPx,
+                    socketRadiusWorld = socketRadiusWorld,
+                    textMeasurer = textMeasurer,
+                )
+            }
+        }
+
+        // ------------------------------ toggleable 160x90 mini-PiP anchor slot (TopEnd) ------------------------------
+        Box(modifier = Modifier.align(Alignment.TopEnd).padding(12.dp)) {
+            Box(modifier = Modifier.size(NODE_STUDIO_PIP_WIDTH, NODE_STUDIO_PIP_HEIGHT)) {
+                if (pipVisible) {
+                    Box(
+                        modifier =
+                            Modifier
+                                .fillMaxSize()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(ObsidianPanel)
+                                .border(1.dp, ObsidianHairline, RoundedCornerShape(10.dp)),
+                    ) {
+                        if (pipPreview != null) {
+                            pipPreview()
+                        } else {
+                            Text(
+                                text = "PiP",
+                                color = InkMuted,
+                                fontSize = 11.sp,
+                                modifier = Modifier.align(Alignment.Center),
+                            )
+                        }
+                    }
+                }
+            }
+            ObsidianIconButton(
+                icon = if (pipVisible) StudioIcons.FullscreenExit else StudioIcons.Fullscreen,
+                contentDescription = if (pipVisible) "Hide mini preview" else "Show mini preview",
+                onClick = { pipVisible = !pipVisible },
+                minTouchTarget = minTouchDp.dp,
+                modifier = Modifier.align(Alignment.TopEnd).offset(x = 4.dp, y = (-4).dp),
+            )
+        }
+
+        // ------------------------------ 48.dp + Add Node FAB (BottomEnd) ------------------------------
+        ObsidianIconButton(
+            icon = StudioIcons.Add,
+            contentDescription = "Add Node",
+            onClick = {
+                val panNow = panOffsetState.value
+                val zNow = NodeStudioMath.clampZoom(zoomScaleState.value)
+                val size = canvasSizeState.value
+                val world =
+                    NodeStudioMath.screenToWorld(
+                        Vec2(size.width / 2f, size.height / 2f),
+                        panNow.x,
+                        panNow.y,
+                        zNow,
+                    )
+                onRequestAddNodeState.value(world)
+            },
+            minTouchTarget = NODE_STUDIO_ADD_FAB_SIZE,
+            tint = KinetixOnCyan,
+            modifier =
+                Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(16.dp)
+                    .size(NODE_STUDIO_ADD_FAB_SIZE)
+                    .background(KinetixCyan, RoundedCornerShape(14.dp)),
+        )
+    }
+}
+
+// ----------------------------------------------------------------------
+// helpers
+// ----------------------------------------------------------------------
+
+private fun spreadOf(pressed: List<PointerInputChange>): Float {
+    if (pressed.size < 2) return 0f
+    val a = pressed[0].position
+    val b = pressed[1].position
+    val dx = a.x - b.x
+    val dy = a.y - b.y
+    return sqrt(dx * dx + dy * dy)
+}
+
+private fun distance(
+    a: Vec2,
+    b: Vec2,
+): Float = hypot((a.x - b.x).toDouble(), (a.y - b.y).toDouble()).toFloat()
+
+private fun Offset.toVec2(): Vec2 = Vec2(x, y)
+
+private fun socketColor(type: SocketDataType): Color = Color(NodeStudioMath.socketBadgeFor(type).argb)
+
+// ----------------------------------------------------------------------
+// drawing
+// ----------------------------------------------------------------------
+
+private fun drawNodeGeom(
+    graph: NodeGraph,
+    nodeId: String,
+    drag: NodeDragState,
+    densityPx: Float,
+    nodeWidthWorld: Float,
+): NodeGeom? {
+    val node = graph.nodes[nodeId] ?: return null
+    val schema = KinetixOperatorCatalog.byId(node.schemaId)
+    val inputs = schema?.sockets.orEmpty().filter { it.direction == SocketDirection.INPUT }
+    val outputs = schema?.sockets.orEmpty().filter { it.direction == SocketDirection.OUTPUT }
+    val rows = max(inputs.size, outputs.size)
+    val heightWorld =
+        max(NODE_MIN_HEIGHT_DP, NODE_HEADER_DP + 2f * NODE_PADDING_DP + rows * NODE_SOCKET_ROW_DP) * densityPx
+    val base = node.canvasPosition
+    val pos =
+        if (drag.mode == NodeDragMode.NODE && drag.nodeId == nodeId) {
+            Vec2(base.x + drag.nodeDragDeltaWorld.x, base.y + drag.nodeDragDeltaWorld.y)
+        } else {
+            base
+        }
+    return NodeGeom(
+        nodeId = nodeId,
+        topLeftWorld = pos,
+        widthWorld = nodeWidthWorld,
+        heightWorld = heightWorld,
+        inputs = inputs,
+        outputs = outputs,
+        displayName = schema?.displayName ?: node.schemaId,
+        accent = schema?.let { categoryAccent(it.category) } ?: InkSecondary,
+        enabled = node.enabled,
+        connectedInputs =
+            node.inputs.entries
+                .filter { it.value is NodeInput.FromNode }
+                .map { it.key }
+                .toSet(),
+    )
+}
+
+private fun drawSocketWorld(
+    geom: NodeGeom,
+    isOutput: Boolean,
+    index: Int,
+    densityPx: Float,
+): Vec2 {
+    val y = geom.topLeftWorld.y + (NODE_HEADER_DP + NODE_PADDING_DP + (index + 0.5f) * NODE_SOCKET_ROW_DP) * densityPx
+    val x = if (isOutput) geom.topLeftWorld.x + geom.widthWorld else geom.topLeftWorld.x
+    return Vec2(x, y)
+}
+
+private fun DrawScope.drawWire(
+    geometry: WireGeometry,
+    color: Color,
+    z: Float,
+    densityPx: Float,
+    highlight: Boolean = false,
+) {
+    val path =
+        Path().apply {
+            moveTo(geometry.p0.x, geometry.p0.y)
+            cubicTo(geometry.p1.x, geometry.p1.y, geometry.p2.x, geometry.p2.y, geometry.p3.x, geometry.p3.y)
+        }
+    drawPath(
+        path = path,
+        color = color.copy(alpha = if (highlight) 1f else 0.85f),
+        style =
+            Stroke(
+                width =
+                    (if (highlight) WIRE_STROKE_DP * 1.75f else WIRE_STROKE_DP) * densityPx * min(1.5f, max(0.5f, z)),
+            ),
+    )
+}
+
+@Suppress("LongParameterList")
+private fun DrawScope.drawNode(
+    geom: NodeGeom,
+    selected: Boolean,
+    topLeft: Offset,
+    z: Float,
+    densityPx: Float,
+    socketRadiusWorld: Float,
+    textMeasurer: TextMeasurer,
+) {
+    val w = geom.widthWorld * z
+    val h = geom.heightWorld * z
+    val corner = CornerRadius(NODE_CORNER_DP * densityPx * z, NODE_CORNER_DP * densityPx * z)
+    val headerH = NODE_HEADER_DP * densityPx * z
+    val alpha = if (geom.enabled) 1f else 0.45f
+
+    // ObsidianCard-styled node body
+    drawRoundRect(color = ObsidianCard.copy(alpha = alpha), topLeft = topLeft, size = Size(w, h), cornerRadius = corner)
+    drawRoundRect(
+        color = ObsidianHairline,
+        topLeft = topLeft,
+        size = Size(w, h),
+        cornerRadius = corner,
+        style = Stroke(width = densityPx),
+    )
+    // category accent header
+    drawRoundRect(
+        color = geom.accent.copy(alpha = alpha),
+        topLeft = topLeft,
+        size = Size(w, headerH),
+        cornerRadius = corner,
+    )
+    drawRect(
+        color = geom.accent.copy(alpha = alpha),
+        topLeft = Offset(topLeft.x, topLeft.y + headerH / 2f),
+        size =
+            Size(
+                w,
+                headerH / 2f,
+            ),
+    )
+    drawLine(
+        color = ObsidianHairline,
+        start = Offset(topLeft.x, topLeft.y + headerH),
+        end =
+            Offset(
+                topLeft.x + w,
+                topLeft.y + headerH,
+            ),
+        strokeWidth = densityPx,
+    )
+    // KinetixCyan selection highlight
+    if (selected) {
+        drawRoundRect(
+            color = KinetixCyan,
+            topLeft = Offset(topLeft.x - 2f, topLeft.y - 2f),
+            size = Size(w + 4f, h + 4f),
+            cornerRadius = corner,
+            style = Stroke(width = 2f * densityPx),
+        )
+    }
+    // title
+    drawText(
+        textMeasurer = textMeasurer,
+        text = geom.displayName,
+        topLeft = Offset(topLeft.x + 8f * densityPx * z, topLeft.y + 8f * densityPx * z),
+        style = TextStyle(color = KinetixOnCyan, fontSize = 11.sp, fontWeight = FontWeight.SemiBold),
+        size = Size(max(0f, w - 96f * densityPx * z), headerH),
+        maxLines = 1,
+    )
+    // bypass + delete controls (Obsidian-drawn; >=24.dp floor hit targets in gesture layer)
+    val controlDraw = CONTROL_DRAW_DP * densityPx * z
+    val controlTop = topLeft.y + 4f * densityPx * z
+    val deleteLeft = topLeft.x + w - controlDraw - 4f * densityPx * z
+    val bypassLeft = deleteLeft - controlDraw - 4f * densityPx * z
+    drawDeleteGlyph(deleteLeft, controlTop, controlDraw, densityPx, KinetixDanger)
+    drawBypassGlyph(
+        bypassLeft,
+        controlTop,
+        controlDraw,
+        densityPx,
+        if (geom.enabled) KinetixCyan else InkMuted,
+        textMeasurer,
+    )
+    // sockets + accessible single-letter badges
+    geom.inputs.forEachIndexed {
+        index,
+        spec,
+        ->
+        drawSocket(geom, false, index, spec, topLeft, z, densityPx, socketRadiusWorld, textMeasurer)
+    }
+    geom.outputs.forEachIndexed {
+        index,
+        spec,
+        ->
+        drawSocket(geom, true, index, spec, topLeft, z, densityPx, socketRadiusWorld, textMeasurer)
+    }
+}
+
+private fun DrawScope.drawDeleteGlyph(
+    left: Float,
+    top: Float,
+    size: Float,
+    densityPx: Float,
+    color: Color,
+) {
+    drawRoundRect(
+        color = ObsidianPanel,
+        topLeft = Offset(left, top),
+        size = Size(size, size),
+        cornerRadius =
+            CornerRadius(6f * densityPx, 6f * densityPx),
+    )
+    drawRoundRect(
+        color = color.copy(alpha = 0.9f),
+        topLeft = Offset(left, top),
+        size = Size(size, size),
+        cornerRadius =
+            CornerRadius(6f * densityPx, 6f * densityPx),
+        style = Stroke(width = 1.5f * densityPx),
+    )
+    val pad = size * 0.28f
+    drawLine(
+        color,
+        Offset(left + pad, top + pad),
+        Offset(left + size - pad, top + size - pad),
+        strokeWidth =
+            1.5f * densityPx,
+    )
+    drawLine(
+        color,
+        Offset(left + size - pad, top + pad),
+        Offset(left + pad, top + size - pad),
+        strokeWidth =
+            1.5f * densityPx,
+    )
+}
+
+private fun DrawScope.drawBypassGlyph(
+    left: Float,
+    top: Float,
+    size: Float,
+    densityPx: Float,
+    color: Color,
+    textMeasurer: TextMeasurer,
+) {
+    drawRoundRect(
+        color = ObsidianPanel,
+        topLeft = Offset(left, top),
+        size = Size(size, size),
+        cornerRadius =
+            CornerRadius(6f * densityPx, 6f * densityPx),
+    )
+    drawRoundRect(
+        color = color.copy(alpha = 0.9f),
+        topLeft = Offset(left, top),
+        size = Size(size, size),
+        cornerRadius =
+            CornerRadius(6f * densityPx, 6f * densityPx),
+        style = Stroke(width = 1.5f * densityPx),
+    )
+    drawText(
+        textMeasurer = textMeasurer,
+        text = "fx",
+        topLeft = Offset(left + size * 0.14f, top + size * 0.12f),
+        style = TextStyle(color = color, fontSize = 9.sp, fontWeight = FontWeight.Bold),
+    )
+}
+
+@Suppress("LongParameterList")
+private fun DrawScope.drawSocket(
+    geom: NodeGeom,
+    isOutput: Boolean,
+    index: Int,
+    spec: SocketSpec,
+    topLeft: Offset,
+    z: Float,
+    densityPx: Float,
+    socketRadiusWorld: Float,
+    textMeasurer: TextMeasurer,
+) {
+    val socketWorld = drawSocketWorld(geom, isOutput, index, densityPx)
+    val rel = Offset(socketWorld.x - geom.topLeftWorld.x, socketWorld.y - geom.topLeftWorld.y)
+    val screenCenter = Offset(topLeft.x + rel.x * z, topLeft.y + rel.y * z)
+    val badge = NodeStudioMath.socketBadgeFor(spec.dataType)
+    val color = Color(badge.argb)
+    val radius = socketRadiusWorld * z
+    drawCircle(color = ObsidianCanvas, radius = radius + 1.5f * densityPx, center = screenCenter)
+    drawCircle(color = color, radius = radius, center = screenCenter)
+    // accessible single-letter badge
+    val badgeSize = 12f * densityPx * z
+    val badgeOffset =
+        if (isOutput) {
+            Offset(screenCenter.x + radius + 2f, screenCenter.y - badgeSize / 2f)
+        } else {
+            Offset(screenCenter.x - radius - badgeSize - 2f, screenCenter.y - badgeSize / 2f)
+        }
+    drawRoundRect(
+        color = ObsidianCanvas,
+        topLeft = badgeOffset,
+        size = Size(badgeSize, badgeSize),
+        cornerRadius =
+            CornerRadius(3f * densityPx, 3f * densityPx),
+    )
+    drawText(
+        textMeasurer = textMeasurer,
+        text = badge.letter,
+        topLeft = Offset(badgeOffset.x + badgeSize * 0.18f, badgeOffset.y + badgeSize * 0.05f),
+        style = TextStyle(color = color, fontSize = 9.sp, fontWeight = FontWeight.Bold),
+    )
+    // socket name (accessibility + clarity)
+    val nameOffset =
+        if (isOutput) {
+            Offset(screenCenter.x + radius + badgeSize + 4f, screenCenter.y - 5f * densityPx)
+        } else {
+            Offset(screenCenter.x + radius + 4f, screenCenter.y - 5f * densityPx)
+        }
+    drawText(
+        textMeasurer = textMeasurer,
+        text = spec.name,
+        topLeft = nameOffset,
+        style = TextStyle(color = InkSecondary, fontSize = 8.sp),
+    )
+    if (!isOutput && geom.connectedInputs.contains(spec.name)) {
+        drawCircle(
+            color = ObsidianHairline,
+            radius = radius + 2f * densityPx,
+            center = screenCenter,
+            style = Stroke(width = densityPx),
+        )
+    }
+}

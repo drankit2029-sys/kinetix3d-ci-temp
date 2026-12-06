@@ -1,0 +1,304 @@
+/*
+ * Kinetix3D Studio — :ui-studio
+ * Obsidian NLE **OperatorDeepSearchSheet**: dark instant prefix/fuzzy operator
+ * search powered directly by 5A's [OperatorSearchIndex].
+ *
+ * - Instant search field with Modifier.onFocusChanged wired to
+ *   onTextInputOrModalActiveChange: (Boolean) -> Unit — emits true while the
+ *   sheet / field is active, false on dismiss / dispose (ready for 5D's
+ *   hasModalDialog & isTextInputFocused guard).
+ * - Horizontally scrollable category filter bar (ObsidianSegmentedBar).
+ * - Mode-aware result rows: operator name + matched-mode ObsidianPillBadge
+ *   (e.g. "Blur" + "Bokeh DoF"); 1-tap onInsertOperator(schemaId, modeId?).
+ * - ObsidianBottomSheet or side-panel hostable; zero Android Activity coupling.
+ */
+
+package com.kinetix3d.ui
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.kinetix3d.model.OperatorCategory
+import com.kinetix3d.model.OperatorSearchHit
+import com.kinetix3d.model.OperatorSearchIndex
+import com.kinetix3d.ui.theme.InkMuted
+import com.kinetix3d.ui.theme.InkPrimary
+import com.kinetix3d.ui.theme.InkSecondary
+import com.kinetix3d.ui.theme.KinetixCyan
+import com.kinetix3d.ui.theme.ObsidianBottomSheet
+import com.kinetix3d.ui.theme.ObsidianCard
+import com.kinetix3d.ui.theme.ObsidianHairline
+import com.kinetix3d.ui.theme.ObsidianPanel
+import com.kinetix3d.ui.theme.ObsidianPillBadge
+import com.kinetix3d.ui.theme.ObsidianSegmentedBar
+import com.kinetix3d.ui.theme.StudioIcons
+
+/** Category filter; null = All. */
+data class OperatorCategoryFilter(
+    val label: String,
+    val category: OperatorCategory?,
+)
+
+/** All + every [OperatorCategory]. */
+fun operatorCategoryFilters(): List<OperatorCategoryFilter> =
+    buildList {
+        add(OperatorCategoryFilter("All", null))
+        OperatorCategory.values().forEach {
+            add(
+                OperatorCategoryFilter(
+                    it.name.lowercase().replaceFirstChar { c ->
+                        c.uppercase()
+                    },
+                    it,
+                ),
+            )
+        }
+    }
+
+/** Search + optional category filter; pure. */
+fun searchOperators(
+    searchIndex: OperatorSearchIndex,
+    query: String,
+    category: OperatorCategory?,
+): List<OperatorSearchHit> {
+    val hits = searchIndex.search(query)
+    return if (category == null) hits else hits.filter { it.schema.category == category }
+}
+
+/** Matched-mode label for [hit]; null if operator-level match. */
+fun matchedModeLabel(hit: OperatorSearchHit): String? {
+    val modeId = hit.matchedModeId ?: return null
+    return hit.schema.modes
+        .firstOrNull { it.modeId == modeId }
+        ?.label ?: modeId
+}
+
+/**
+ * Obsidian operator deep-search sheet.
+ *
+ * @param searchIndex 5A [OperatorSearchIndex]
+ * @param onInsertOperator (schemaId, modeId?) 1-tap
+ * @param onDismiss dismiss; always emits onTextInputOrModalActiveChange(false)
+ * @param onTextInputOrModalActiveChange true while sheet/field active, false on dismiss/dispose
+ * @param visible ObsidianBottomSheet show flag; side-panel hosts can pass true
+ * @param sheetHosted wrap in ObsidianBottomSheet; false = raw panel content
+ */
+@Composable
+fun OperatorDeepSearchSheet(
+    searchIndex: OperatorSearchIndex,
+    onInsertOperator: (schemaId: String, modeId: String?) -> Unit,
+    onDismiss: () -> Unit,
+    onTextInputOrModalActiveChange: (Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+    visible: Boolean = true,
+    sheetHosted: Boolean = true,
+    title: String = "Add Operator",
+) {
+    val activeChangeState = rememberUpdatedState(onTextInputOrModalActiveChange)
+    var query by remember { mutableStateOf("") }
+    var fieldFocused by remember { mutableStateOf(false) }
+    var categoryFilter by remember { mutableStateOf<OperatorCategory?>(null) }
+
+    fun emitActive() {
+        activeChangeState.value(visible || fieldFocused)
+    }
+
+    // true while sheet active
+    LaunchedEffect(visible) {
+        activeChangeState.value(visible || fieldFocused)
+    }
+    // false on dispose
+    DisposableEffect(Unit) {
+        onDispose { activeChangeState.value(false) }
+    }
+
+    fun dismiss() {
+        activeChangeState.value(false)
+        onDismiss()
+    }
+
+    val filters = remember { operatorCategoryFilters() }
+    val selectedCategoryIndex = filters.indexOfFirst { it.category == categoryFilter }.coerceAtLeast(0)
+    val results = remember(query, categoryFilter, searchIndex) { searchOperators(searchIndex, query, categoryFilter) }
+
+    val content: @Composable () -> Unit = {
+        Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            // instant prefix/fuzzy search field + onFocusChanged
+            Box(
+                modifier =
+                    Modifier
+                        .fillMaxWidth()
+                        .defaultMinSize(minHeight = 44.dp)
+                        .background(ObsidianCard, RoundedCornerShape(8.dp))
+                        .border(1.dp, ObsidianHairline, RoundedCornerShape(8.dp))
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                contentAlignment = Alignment.CenterStart,
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        imageVector = StudioIcons.Search,
+                        contentDescription = null,
+                        tint = InkSecondary,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Box(modifier = Modifier.fillMaxWidth()) {
+                        if (query.isEmpty()) {
+                            Text("Search operators…", color = InkMuted, fontSize = 13.sp, maxLines = 1)
+                        }
+                        BasicTextField(
+                            value = query,
+                            onValueChange = { query = it },
+                            singleLine = true,
+                            textStyle = TextStyle(color = InkPrimary, fontSize = 13.sp),
+                            cursorBrush = SolidColor(KinetixCyan),
+                            modifier =
+                                Modifier
+                                    .fillMaxWidth()
+                                    .semantics { contentDescription = "Operator search field" }
+                                    .onFocusChanged { focus ->
+                                        fieldFocused = focus.isFocused
+                                        emitActive()
+                                    },
+                        )
+                    }
+                }
+            }
+
+            // horizontally scrollable category filter bar
+            ObsidianSegmentedBar(
+                items = filters.map { it.label },
+                selectedIndex = selectedCategoryIndex,
+                onSelect = { index -> categoryFilter = filters[index].category },
+                modifier = Modifier.fillMaxWidth(),
+                minTouchTarget = 44.dp,
+            )
+
+            // mode-aware results
+            LazyColumn(
+                modifier = Modifier.fillMaxWidth().heightIn(max = 420.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                items(results, key = { it.schema.id + ":" + (it.matchedModeId ?: "") }) { hit ->
+                    OperatorResultRow(
+                        hit = hit,
+                        onInsert = { onInsertOperator(hit.schema.id, hit.matchedModeId) },
+                    )
+                }
+                if (results.isEmpty() && query.isNotBlank()) {
+                    item {
+                        Text(
+                            text = "No operators match \"$query\"",
+                            color = InkMuted,
+                            fontSize = 12.sp,
+                            modifier = Modifier.padding(vertical = 12.dp, horizontal = 4.dp),
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    if (sheetHosted) {
+        ObsidianBottomSheet(
+            show = visible,
+            onDismiss = ::dismiss,
+            title = title,
+        ) {
+            Box(modifier = modifier) { content() }
+        }
+    } else {
+        if (!visible) return
+        Column(
+            modifier =
+                modifier
+                    .fillMaxWidth()
+                    .background(ObsidianPanel)
+                    .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(title, color = InkPrimary, fontWeight = FontWeight.SemiBold)
+            content()
+            Spacer(Modifier.height(8.dp))
+        }
+    }
+}
+
+@Composable
+private fun OperatorResultRow(
+    hit: OperatorSearchHit,
+    onInsert: () -> Unit,
+) {
+    val modeLabel = matchedModeLabel(hit)
+    Row(
+        modifier =
+            Modifier
+                .fillMaxWidth()
+                .defaultMinSize(minHeight = 44.dp)
+                .background(ObsidianCard, RoundedCornerShape(8.dp))
+                .border(1.dp, ObsidianHairline, RoundedCornerShape(8.dp))
+                .clickable(role = Role.Button, onClick = onInsert)
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = hit.schema.displayName,
+                color = InkPrimary,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = hit.schema.category.name,
+                color = InkSecondary,
+                fontSize = 10.sp,
+                maxLines = 1,
+            )
+        }
+        if (modeLabel != null) {
+            // matched mode badge (e.g. Blur -> Bokeh DoF)
+            ObsidianPillBadge(text = modeLabel, statusColor = KinetixCyan)
+        }
+    }
+}
