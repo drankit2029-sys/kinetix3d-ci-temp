@@ -22,4 +22,8 @@ data class RenderTicket(
     val onionSkinConfig: OnionSkinConfig = OnionSkinConfig(),
     val loupeSpec: LoupeSpec = LoupeSpec(),
     val polygons: Map<String, PolygonShape> = emptyMap(),
+    /** Phase 5B A/B split: compare node id (null disables split). */
+    val compareNodeId: String? = null,
+    /** Phase 5B A/B split fraction in [0,1]. */
+    val splitFraction: Float = 1f,
 )

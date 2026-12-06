@@ -6,6 +6,7 @@
 
 package com.kinetix3d.render
 
+import android.opengl.GLES30
 import android.os.Handler
 import android.os.HandlerThread
 import android.util.Log
@@ -105,6 +106,7 @@ class RenderThread(
     /** Releases transient Phase 4 caches (onion-skin rasters, etc.). Safe on render thread. */
     fun trimTransientCaches() {
         handler.post {
+            executor?.trimCaches()
             executor?.onionSkinPass?.trimCaches()
             pool?.trim()
         }
@@ -331,6 +333,19 @@ class RenderThread(
     }
 
     private fun renderFrame() {
+        // Single-fence pacing: at most one GLES30.glFenceSync per frame; always glDeleteSync in finally.
+        var sync: Long = 0L
+        try {
+            renderFrameInternal()
+            if (eglCore != null) {
+                sync = GLES30.glFenceSync(GLES30.GL_SYNC_GPU_COMMANDS_COMPLETE, 0)
+            }
+        } finally {
+            if (sync != 0L) GLES30.glDeleteSync(sync)
+        }
+    }
+
+    private fun renderFrameInternal() {
         val core = eglCore ?: return
         val pattern = renderer ?: return
         val fboPool = pool ?: return
@@ -371,6 +386,10 @@ class RenderThread(
                             targetFboId = targetFboId,
                             polygons = ticket.polygons,
                             overrides = ticket.overrides,
+                            compareNodeId = ticket.compareNodeId,
+                            splitFraction = ticket.splitFraction,
+                            profile = profile ?: DeviceCapabilityProfile.tier2Default(),
+                            export = false,
                         ) ?: false
                     if (rendered) {
                         if (compositeHandle != null) {

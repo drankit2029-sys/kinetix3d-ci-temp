@@ -44,6 +44,8 @@ class KinetixRenderView
         private var onionSkinConfig: OnionSkinConfig = OnionSkinConfig()
         private var loupeSpec: LoupeSpec = LoupeSpec()
         private var polygons: Map<String, com.kinetix3d.model.PolygonShape> = emptyMap()
+        private var viewerCompareNodeId: String? = null
+        private var viewerSplitFraction: Float = 1f
         private val released = AtomicBoolean(false)
 
         /** Preview telemetry callback, delivered on the UI thread. */
@@ -94,6 +96,16 @@ class KinetixRenderView
         fun setLoupeSpec(spec: LoupeSpec) {
             loupeSpec = spec
             renderThread.setLoupeSpec(spec)
+            if (ticketPosted) postDemoTicket()
+        }
+
+        /** Phase 5B A/B split: compare node id + split fraction. */
+        fun setViewerSplit(
+            compareNodeId: String?,
+            splitFraction: Float,
+        ) {
+            viewerCompareNodeId = compareNodeId
+            viewerSplitFraction = splitFraction.coerceIn(0f, 1f)
             if (ticketPosted) postDemoTicket()
         }
 
@@ -202,6 +214,8 @@ class KinetixRenderView
                     onionSkinConfig = onionSkinConfig,
                     loupeSpec = loupeSpec,
                     polygons = polygons,
+                    compareNodeId = viewerCompareNodeId,
+                    splitFraction = viewerSplitFraction,
                 ),
             )
         }
