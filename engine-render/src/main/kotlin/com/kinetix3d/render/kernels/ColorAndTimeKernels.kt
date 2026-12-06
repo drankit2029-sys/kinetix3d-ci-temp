@@ -145,14 +145,15 @@ class ColorAndTimeKernels(
         stepSeconds: Float,
         echoCount: Int,
         timeSeconds: Float,
+        tier: HardwareTier = profile.tier,
     ) {
         // maintain temporal history ring
-        ensureRing(width, height)
-        pushHistory(inputTexture, width, height)
+        ensureRing(width, height, tier)
+        pushHistory(inputTexture, width, height, tier)
 
         val slots =
             TimeFxBudgetPolicy.maxSlots(
-                tier = tier(),
+                tier = tier,
                 export = false,
                 width = width,
                 height = height,
@@ -248,13 +249,12 @@ class ColorAndTimeKernels(
     }
 
     // ===================== internals =====================
-    private fun tier(): HardwareTier = profile.tier
-
     private fun ensureRing(
         width: Int,
         height: Int,
+        tier: HardwareTier = profile.tier,
     ) {
-        val (w, h) = TimeFxBudgetPolicy.clampFrame(tier(), width, height)
+        val (w, h) = TimeFxBudgetPolicy.clampFrame(tier, width, height)
         if (ringWidth == w && ringHeight == h && historyFbo != 0) return
         clearHistory()
         ringWidth = w
@@ -269,9 +269,10 @@ class ColorAndTimeKernels(
         inputTexture: Int,
         width: Int,
         height: Int,
+        tier: HardwareTier = profile.tier,
     ) {
         val slots =
-            TimeFxBudgetPolicy.maxSlots(tier(), export = false, width = ringWidth, height = ringHeight)
+            TimeFxBudgetPolicy.maxSlots(tier, export = false, width = ringWidth, height = ringHeight)
         // copy current frame into a new ring texture
         val tex = IntArray(1)
         GLES20.glGenTextures(1, tex, 0)

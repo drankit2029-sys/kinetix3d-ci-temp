@@ -694,6 +694,7 @@ class DagRenderExecutor(
                                 stepSeconds = param(graph, pass.nodeId, "stepSeconds", 0.1f),
                                 echoCount = param(graph, pass.nodeId, "echoCount", 3f).toInt().coerceIn(1, 32),
                                 timeSeconds = ptsUs / 1_000_000f,
+                                tier = profile.tier,
                             )
                         }
                         currentHandle?.let { pool.release(it) }
@@ -721,6 +722,7 @@ class DagRenderExecutor(
                             floorY = param(graph, pass.nodeId, "floorY", 0.85f),
                             restitution = param(graph, pass.nodeId, "restitution", 0.5f),
                             export = export,
+                            tier = profile.tier,
                         )
                         currentHandle?.let { pool.release(it) }
                         currentHandle = out

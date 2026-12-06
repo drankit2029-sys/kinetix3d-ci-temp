@@ -64,7 +64,7 @@ class Particles2DKernel(
         return true
     }
 
-    fun maxParticles(export: Boolean): Int = ParticleBudgetPolicy.maxParticles(tier(), export)
+    fun maxParticles(export: Boolean): Int = ParticleBudgetPolicy.maxParticles(profile.tier, export)
 
     /**
      * Render [count] particles (clamped by [ParticleBudgetPolicy]) into [outputFramebuffer].
@@ -86,9 +86,10 @@ class Particles2DKernel(
         floorY: Float,
         restitution: Float,
         export: Boolean = false,
+        tier: HardwareTier = profile.tier,
     ) {
         if (!ready) return
-        val n = ParticleBudgetPolicy.clampCount(count, tier(), export)
+        val n = ParticleBudgetPolicy.clampCount(count, tier, export)
         if (n <= 0) return
 
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, outputFramebuffer)
@@ -140,8 +141,6 @@ class Particles2DKernel(
         }
         ready = false
     }
-
-    private fun tier(): HardwareTier = profile.tier
 
     private fun compileProgram(
         vertexSrc: String,
