@@ -369,4 +369,56 @@ object ProjectEditor {
             index++
         }
     }
+
+    fun upsertPolygon(
+        state: ProjectState,
+        polygon: PolygonShape,
+    ): ProjectState {
+        val composition = state.activeComposition()
+        val updated = composition.copy(polygons = composition.polygons.putting(polygon.polygonId, polygon))
+        return state.copy(compositions = state.compositions.putting(composition.compositionId, updated))
+    }
+
+    fun removePolygon(
+        state: ProjectState,
+        polygonId: String,
+    ): ProjectState {
+        val composition = state.activeComposition()
+        if (polygonId !in composition.polygons) return state
+        val updated = composition.copy(polygons = composition.polygons.remove(polygonId))
+        return state.copy(compositions = state.compositions.putting(composition.compositionId, updated))
+    }
+
+    fun updateClipTransform(
+        state: ProjectState,
+        clipId: String,
+        transform: (TransformBlock) -> TransformBlock,
+    ): ProjectState {
+        val composition = state.activeComposition()
+        val clip = composition.clips[clipId] ?: return state
+        val updatedClip = clip.copy(transform = transform(clip.transform))
+        val updated = composition.copy(clips = composition.clips.putting(clipId, updatedClip))
+        return state.copy(compositions = state.compositions.putting(composition.compositionId, updated))
+    }
+
+    fun upsertParamKeyframe(
+        state: ProjectState,
+        clipId: String,
+        nodeId: String,
+        paramKey: String,
+        keyframe: Keyframe<Float>,
+    ): ProjectState {
+        val composition = state.activeComposition()
+        val clip = composition.clips[clipId] ?: return state
+        val node = clip.nodeGraph.nodes[nodeId] ?: return state
+        val existing = node.params[paramKey] ?: ParamChannel.constant(0f)
+        val curve = existing.curve ?: KeyframeCurve()
+        val replaced = curve.keyframes.filterNot { it.timeUs == keyframe.timeUs } + keyframe
+        val updatedCurve = curve.copy(keyframes = replaced.sortedBy { it.timeUs })
+        val updatedNode = node.copy(params = node.params.putting(paramKey, existing.copy(curve = updatedCurve)))
+        val updatedGraph = clip.nodeGraph.copy(nodes = clip.nodeGraph.nodes.putting(nodeId, updatedNode))
+        val updatedClip = clip.copy(nodeGraph = updatedGraph)
+        val updated = composition.copy(clips = composition.clips.putting(clipId, updatedClip))
+        return state.copy(compositions = state.compositions.putting(composition.compositionId, updated))
+    }
 }

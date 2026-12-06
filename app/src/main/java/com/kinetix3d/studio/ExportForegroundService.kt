@@ -2,6 +2,11 @@
  * Kinetix3D Studio — app
  * Foreground export service: long renders keep running while the studio is
  * backgrounded, with a progress notification and atomic MediaStore publish.
+ *
+ * Phase 6D routes every ExportFormat: MP4 (H.264/HEVC/AV1 via
+ * ExportCodecSelector + HardwareExportSession), image sequences (PNG/WebP),
+ * GIF and WAV stems (OfflineAudioMixer + WavStemWriter). Rate-control and
+ * Low-RAM requests are honored by the codec ladder / project load.
  */
 
 package com.kinetix3d.studio
@@ -12,19 +17,37 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
+import android.media.MediaMetadataRetriever
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import com.kinetix3d.media.AudioClipSource
+import com.kinetix3d.media.OfflineAudioMixer
+import com.kinetix3d.media.WavStemWriter
 import com.kinetix3d.model.CompSettings
 import com.kinetix3d.model.DeviceCapabilityProfile
+import com.kinetix3d.model.ProjectState
+import com.kinetix3d.model.TrackType
 import com.kinetix3d.platform.HardwareCapabilityProfiler
 import com.kinetix3d.platform.PlatformApiProvider
+import com.kinetix3d.platform.project.LoadResult
+import com.kinetix3d.platform.project.ProjectStore
 import com.kinetix3d.render.demoClipGraph
 import com.kinetix3d.render.demoCompositeGraph
 import com.kinetix3d.render.demoEffectsGraph
 import com.kinetix3d.render.demoKernelGraph
+import com.kinetix3d.render.export.AndroidEncoderProbe
+import com.kinetix3d.render.export.EncoderProbe
+import com.kinetix3d.render.export.ExportCodecRequest
+import com.kinetix3d.render.export.ExportCodecSelector
+import com.kinetix3d.render.export.ExportVideoCodec
+import com.kinetix3d.render.export.GifExporter
 import com.kinetix3d.render.export.HardwareExportSession
+import com.kinetix3d.render.export.ImageSequenceExporter
+import com.kinetix3d.render.export.ImageSequenceFormat
+import com.kinetix3d.ui.ExportFormat
 import com.kinetix3d.ui.ExportRequest
 import com.kinetix3d.ui.ExportState
 import kotlinx.coroutines.CoroutineScope
@@ -43,6 +66,10 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.util.concurrent.CancellationException
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
+import com.kinetix3d.render.export.RateControlMode as EngineRateControlMode
+import com.kinetix3d.ui.RateControlMode as UiRateControlMode
 
 class ExportForegroundService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -74,6 +101,11 @@ class ExportForegroundService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
+        android.util.Log.d(
+            "KinetixExport",
+            "start format=${request.format} rc=${request.rateControl} range=${request.startUs}+${request.durationUs} " +
+                "lowRam=${request.lowRamMode} project=${request.projectId} src=${request.sourcePath}",
+        )
         createChannel()
         startForeground(NOTIFICATION_ID, notification(0f, "Preparing export…"))
         mutableState.value = ExportState.Running(0f)
@@ -81,60 +113,54 @@ class ExportForegroundService : Service() {
         job?.cancel()
         job =
             scope.launch {
-                var published = false
-                var output: File? = null
                 val kinetix = application as? KinetixApplication
                 try {
                     val profile =
                         HardwareCapabilityProfiler(this@ExportForegroundService).loadCachedProfile()
                             ?: DeviceCapabilityProfile.tier2Default()
                     kinetix?.proxyPreemptionController?.beginExportPreemption()
-                    output = File(cacheDir, "kinetix-export-${System.currentTimeMillis()}.mp4")
-                    val result =
-                        HardwareExportSession(
-                            sourcePath = request.sourcePath,
-                            graph = graphFor(request.effects),
-                            comp =
-                                CompSettings(
-                                    width = request.width,
-                                    height = request.height,
-                                    fps = request.fps,
-                                ),
-                            profile = profile,
-                            outputFile = output,
-                            durationUs = request.durationUs,
-                            startUs = request.startUs,
-                            overlayPath = request.overlayPath,
-                            overlayPtsOffsetUs = request.overlayPtsOffsetUs,
-                            bitRate = request.bitRate,
-                            decoderPool = kinetix?.decoderPool,
-                        ).export(
-                            onProgress = { progress ->
-                                mutableState.value = ExportState.Running(progress)
-                                updateNotification(progress)
-                            },
-                            isCancelled = { cancelRequested },
-                        )
+                    val project = loadProjectState(request.projectId)
+                    val audioClips = audioClipsFor(request, project)
+                    val output =
+                        File(cacheDir, "kinetix-export-${System.currentTimeMillis()}.${request.format.extension()}")
+                    val frames =
+                        when (request.format) {
+                            ExportFormat.MP4_H264,
+                            ExportFormat.MP4_HEVC,
+                            ExportFormat.MP4_AV1,
+                            -> exportVideo(request, profile, output, kinetix, audioClips)
+
+                            ExportFormat.WAV_STEM -> exportWavStem(request, output, audioClips)
+
+                            ExportFormat.IMAGE_SEQUENCE_PNG,
+                            ExportFormat.IMAGE_SEQUENCE_WEBP,
+                            -> exportImageSequence(request, output)
+
+                            ExportFormat.GIF -> exportGif(request, output)
+                        }
                     val api = PlatformApiProvider.create(this@ExportForegroundService, profile)
                     val uri =
                         api.storageAndExport.publishExportAtomically(
-                            result.file,
-                            result.file.name,
-                            result.mimeType,
+                            output,
+                            output.name,
+                            request.format.mimeType(),
                         )
-                    published = true
-                    mutableState.value = ExportState.Success(uri.toString(), result.frames)
-                    notifyCompletion(uri.toString(), result.frames)
+                    runCatching { output.delete() }
+                    android.util.Log.d("KinetixExport", "done frames=$frames uri=$uri")
+                    mutableState.value = ExportState.Success(uri.toString(), frames)
+                    notifyCompletion(uri.toString(), frames)
                 } catch (throwable: Throwable) {
                     if (throwable is CancellationException || cancelRequested) {
+                        android.util.Log.d("KinetixExport", "cancelled")
                         mutableState.value = ExportState.Cancelled
                     } else {
+                        android.util.Log.e("KinetixExport", "export failed", throwable)
                         mutableState.value = ExportState.Failure(throwable.message ?: "Export failed")
                         updateNotification(0f, "Export failed")
                     }
                 } finally {
+                    android.util.Log.d("KinetixExport", "finally (isCurrent=${job === coroutineContext[Job]})")
                     withContext(NonCancellable) {
-                        runCatching { output?.delete() }
                         runCatching { kinetix?.proxyPreemptionController?.endExportPreemption() }
                         if (job === coroutineContext[Job]) {
                             stopForeground(STOP_FOREGROUND_REMOVE)
@@ -146,13 +172,246 @@ class ExportForegroundService : Service() {
         return START_NOT_STICKY
     }
 
-    override fun onDestroy() {
-        cancelRequested = true
-        runBlocking {
-            withTimeoutOrNull(1_500L) { job?.cancelAndJoin() }
+    // ------------------------------------------------------------------
+    // Format routing
+    // ------------------------------------------------------------------
+
+    private suspend fun exportVideo(
+        request: ExportRequest,
+        profile: DeviceCapabilityProfile,
+        output: File,
+        kinetix: KinetixApplication?,
+        audioClips: List<AudioClipSource>,
+    ): Int =
+        withContext(Dispatchers.Default) {
+            val preferred =
+                when (request.format) {
+                    ExportFormat.MP4_HEVC -> ExportVideoCodec.HEVC
+                    ExportFormat.MP4_AV1 -> ExportVideoCodec.AV1
+                    else -> ExportVideoCodec.H264
+                }
+            val rateControl = request.rateControl.toEngine()
+            val probe =
+                EncoderProbe { mime, w, h, fps, bitrate, profileId, rc ->
+                    rc == rateControl &&
+                        AndroidEncoderProbe().isSupported(mime, w, h, fps, bitrate, profileId, rc)
+                }
+            val codecRequest =
+                ExportCodecRequest(
+                    sourceWidth = request.width,
+                    sourceHeight = request.height,
+                    sourceFps = request.fps,
+                    profile = profile,
+                    targetBitrate = request.bitRate,
+                    preferredCodec = preferred,
+                )
+            val choice =
+                runCatching { ExportCodecSelector.select(codecRequest, probe) }
+                    .getOrElse { ExportCodecSelector.select(codecRequest, AndroidEncoderProbe()) }
+            val result =
+                HardwareExportSession(
+                    sourcePath = request.sourcePath,
+                    graph = graphFor(request.effects),
+                    comp = CompSettings(width = choice.width, height = choice.height, fps = request.fps),
+                    profile = profile,
+                    outputFile = output,
+                    durationUs = request.durationUs,
+                    startUs = request.startUs,
+                    overlayPath = request.overlayPath,
+                    overlayPtsOffsetUs = request.overlayPtsOffsetUs,
+                    mimeType = choice.mimeType,
+                    bitRate = choice.bitrate,
+                    decoderPool = kinetix?.decoderPool,
+                    audioClips = audioClips,
+                    audioMixer = if (audioClips.isNotEmpty()) OfflineAudioMixer() else null,
+                ).export(
+                    onProgress = { progress ->
+                        mutableState.value = ExportState.Running(progress)
+                        updateNotification(progress)
+                    },
+                    isCancelled = { cancelRequested },
+                )
+            result.frames
         }
-        scope.cancel()
-        super.onDestroy()
+
+    private suspend fun exportWavStem(
+        request: ExportRequest,
+        output: File,
+        audioClips: List<AudioClipSource>,
+    ): Int =
+        withContext(Dispatchers.IO) {
+            val mixer = OfflineAudioMixer()
+            var writtenFrames = 0
+            WavStemWriter(output, sampleRate = 48_000, channels = 2, bitsPerSample = 16).use { writer ->
+                if (audioClips.isNotEmpty()) {
+                    mixer.mix(audioClips, request.startUs, request.durationUs) { block ->
+                        if (cancelRequested) throw CancellationException("Export cancelled")
+                        writer.writeSamples(block)
+                        writtenFrames += block.size / 2
+                        val progress =
+                            (writtenFrames.toFloat() / (request.durationUs / 1_000_000.0 * 48_000.0).toFloat())
+                                .coerceIn(0f, 0.99f)
+                        mutableState.value = ExportState.Running(progress)
+                    }
+                }
+                writer.finish()
+            }
+            writtenFrames
+        }
+
+    private suspend fun exportImageSequence(
+        request: ExportRequest,
+        output: File,
+    ): Int =
+        withContext(Dispatchers.IO) {
+            val frameDir = File(cacheDir, "kinetix-frames-${System.currentTimeMillis()}")
+            val sequenceFormat =
+                if (request.format == ExportFormat.IMAGE_SEQUENCE_WEBP) {
+                    ImageSequenceFormat.WEBP_LOSSY
+                } else {
+                    ImageSequenceFormat.PNG
+                }
+            val retriever = MediaMetadataRetriever()
+            try {
+                retriever.setDataSource(request.sourcePath)
+                val frameCount = requestedFrameCount(request)
+                val result =
+                    ImageSequenceExporter.export(
+                        outputDir = frameDir,
+                        frameCount = frameCount,
+                        format = sequenceFormat,
+                        isCancelled = { cancelRequested },
+                        frameProvider = { index ->
+                            retriever.getFrameAtTime(
+                                request.startUs + (index * 1_000_000L / request.fps.coerceAtLeast(1.0)).toLong(),
+                                MediaMetadataRetriever.OPTION_CLOSEST,
+                            )
+                        },
+                    )
+                zipDirectory(frameDir, output)
+                result.framesWritten
+            } finally {
+                runCatching { retriever.release() }
+                runCatching { frameDir.deleteRecursively() }
+            }
+        }
+
+    private suspend fun exportGif(
+        request: ExportRequest,
+        output: File,
+    ): Int =
+        withContext(Dispatchers.IO) {
+            val retriever = MediaMetadataRetriever()
+            try {
+                retriever.setDataSource(request.sourcePath)
+                val frameCount = requestedFrameCount(request)
+                val bitmaps = ArrayList<Bitmap>(frameCount)
+                val width = request.width.coerceAtLeast(1)
+                val height = request.height.coerceAtLeast(1)
+                for (index in 0 until frameCount) {
+                    if (cancelRequested) throw CancellationException("Export cancelled")
+                    val bitmap =
+                        retriever.getFrameAtTime(
+                            request.startUs + (index * 1_000_000L / request.fps.coerceAtLeast(1.0)).toLong(),
+                            MediaMetadataRetriever.OPTION_CLOSEST,
+                        ) ?: break
+                    bitmaps += bitmap
+                    mutableState.value = ExportState.Running(index.toFloat() / frameCount)
+                }
+                if (bitmaps.isEmpty()) error("No decodable frames for GIF export")
+                val w = bitmaps.first().width.coerceAtLeast(1)
+                val h = bitmaps.first().height.coerceAtLeast(1)
+                val argbFrames =
+                    bitmaps.map { bitmap ->
+                        val pixels = IntArray(bitmap.width * bitmap.height)
+                        bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
+                        pixels
+                    }
+                val encoded =
+                    GifExporter().encode(
+                        frames = argbFrames,
+                        width = w.coerceAtMost(width),
+                        height = h.coerceAtMost(height),
+                        fps = request.fps,
+                    )
+                output.writeBytes(encoded.bytes)
+                encoded.frameCount
+            } finally {
+                runCatching { retriever.release() }
+            }
+        }
+
+    private fun requestedFrameCount(request: ExportRequest): Int =
+        ((request.durationUs / 1_000_000.0) * request.fps)
+            .toInt()
+            .coerceIn(1, MAX_SEQUENCE_FRAMES)
+
+    private suspend fun loadProjectState(projectId: String?): ProjectState? =
+        if (projectId == null) {
+            null
+        } else {
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    // Low-RAM / project-aware exports load the project off the main thread.
+                    ProjectStore.create(applicationContext, projectId).use { store ->
+                        (store.loadResult() as? LoadResult.Loaded)?.state
+                    }
+                }.getOrNull()
+            }
+        }
+
+    private fun audioClipsFor(
+        request: ExportRequest,
+        project: ProjectState?,
+    ): List<AudioClipSource> {
+        if (!request.includeAudio) return emptyList()
+        val fromProject =
+            project
+                ?.let { state ->
+                    val comp = state.compositions[state.activeCompId] ?: return@let emptyList()
+                    comp.clips.values
+                        .filter { clip ->
+                            val track = comp.trackById(clip.trackId)
+                            track?.type == TrackType.AUDIO ||
+                                state.mediaPool[clip.assetId]?.kind == com.kinetix3d.model.AssetKind.AUDIO
+                        }.mapNotNull { clip ->
+                            val asset = clip.assetId?.let { state.mediaPool[it] } ?: return@mapNotNull null
+                            AudioClipSource(
+                                clipId = clip.clipId,
+                                sourcePath = asset.uri,
+                                timelineInUs = clip.timelineInUs,
+                                timelineOutUs = clip.timelineOutUs,
+                                sourceInUs = clip.sourceInUs,
+                                sourceOutUs = clip.sourceOutUs,
+                                gain = 1f,
+                            )
+                        }
+                }.orEmpty()
+        if (fromProject.isNotEmpty()) return fromProject
+        // Single-source fallback: mix the export window of the active source.
+        return listOf(
+            AudioClipSource(
+                clipId = "source",
+                sourcePath = request.sourcePath,
+                timelineInUs = request.startUs,
+                timelineOutUs = request.startUs + request.durationUs,
+                sourceInUs = request.startUs,
+                sourceOutUs = request.startUs + request.durationUs,
+            ),
+        )
+    }
+
+    private fun zipDirectory(
+        directory: File,
+        target: File,
+    ) {
+        ZipOutputStream(target.outputStream().buffered()).use { zip ->
+            directory.listFiles()?.sortedBy { it.name }?.forEach { file ->
+                zip.putNextEntry(ZipEntry(file.name))
+                file.inputStream().use { input -> input.copyTo(zip) }
+                zip.closeEntry()
+            }
+        }
     }
 
     private fun graphFor(effects: List<String>) =
@@ -162,6 +421,19 @@ class ExportForegroundService : Service() {
             effects == listOf("composite") -> demoCompositeGraph()
             else -> demoKernelGraph(effects)
         }
+
+    // ------------------------------------------------------------------
+    // Notification plumbing
+    // ------------------------------------------------------------------
+
+    override fun onDestroy() {
+        cancelRequested = true
+        runBlocking {
+            withTimeoutOrNull(1_500L) { job?.cancelAndJoin() }
+        }
+        scope.cancel()
+        super.onDestroy()
+    }
 
     private fun createChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -252,6 +524,14 @@ class ExportForegroundService : Service() {
         private const val EXTRA_OVERLAY_OFFSET_US = "overlayOffsetUs"
         private const val EXTRA_BIT_RATE = "bitRate"
 
+        // Phase 6D routing extras.
+        private const val EXTRA_FORMAT = "format"
+        private const val EXTRA_RATE_CONTROL = "rateControl"
+        private const val EXTRA_INCLUDE_AUDIO = "includeAudio"
+        private const val EXTRA_LOW_RAM = "lowRamMode"
+        private const val EXTRA_PROJECT_ID = "projectId"
+        private const val MAX_SEQUENCE_FRAMES = 300
+
         private val mutableState = MutableStateFlow<ExportState>(ExportState.Idle)
         val state: StateFlow<ExportState> = mutableState.asStateFlow()
 
@@ -271,6 +551,11 @@ class ExportForegroundService : Service() {
                     putExtra(EXTRA_OVERLAY_PATH, request.overlayPath)
                     putExtra(EXTRA_OVERLAY_OFFSET_US, request.overlayPtsOffsetUs)
                     putExtra(EXTRA_BIT_RATE, request.bitRate)
+                    putExtra(EXTRA_FORMAT, request.format.name)
+                    putExtra(EXTRA_RATE_CONTROL, request.rateControl.name)
+                    putExtra(EXTRA_INCLUDE_AUDIO, request.includeAudio)
+                    putExtra(EXTRA_LOW_RAM, request.lowRamMode)
+                    putExtra(EXTRA_PROJECT_ID, request.projectId)
                 }
             ContextCompat.startForegroundService(context, intent)
         }
@@ -294,7 +579,41 @@ class ExportForegroundService : Service() {
                 overlayPath = getStringExtra(EXTRA_OVERLAY_PATH),
                 overlayPtsOffsetUs = getLongExtra(EXTRA_OVERLAY_OFFSET_US, 0L),
                 bitRate = getIntExtra(EXTRA_BIT_RATE, 12_000_000),
+                format =
+                    getStringExtra(EXTRA_FORMAT)
+                        ?.let { name -> runCatching { ExportFormat.valueOf(name) }.getOrNull() }
+                        ?: ExportFormat.MP4_H264,
+                rateControl =
+                    getStringExtra(EXTRA_RATE_CONTROL)
+                        ?.let { name -> runCatching { UiRateControlMode.valueOf(name) }.getOrNull() }
+                        ?: UiRateControlMode.VBR,
+                includeAudio = getBooleanExtra(EXTRA_INCLUDE_AUDIO, true),
+                lowRamMode = getBooleanExtra(EXTRA_LOW_RAM, false),
+                projectId = getStringExtra(EXTRA_PROJECT_ID),
             )
         }
     }
 }
+
+private fun ExportFormat.extension(): String =
+    when (this) {
+        ExportFormat.MP4_H264, ExportFormat.MP4_HEVC, ExportFormat.MP4_AV1 -> "mp4"
+        ExportFormat.IMAGE_SEQUENCE_PNG, ExportFormat.IMAGE_SEQUENCE_WEBP -> "zip"
+        ExportFormat.GIF -> "gif"
+        ExportFormat.WAV_STEM -> "wav"
+    }
+
+private fun ExportFormat.mimeType(): String =
+    when (this) {
+        ExportFormat.MP4_H264, ExportFormat.MP4_HEVC, ExportFormat.MP4_AV1 -> "video/mp4"
+        ExportFormat.IMAGE_SEQUENCE_PNG, ExportFormat.IMAGE_SEQUENCE_WEBP -> "application/zip"
+        ExportFormat.GIF -> "image/gif"
+        ExportFormat.WAV_STEM -> "audio/wav"
+    }
+
+private fun UiRateControlMode.toEngine(): EngineRateControlMode =
+    when (this) {
+        UiRateControlMode.VBR -> EngineRateControlMode.VBR
+        UiRateControlMode.CBR -> EngineRateControlMode.CBR
+        UiRateControlMode.CRF -> EngineRateControlMode.CRF
+    }

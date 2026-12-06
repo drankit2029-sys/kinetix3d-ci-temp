@@ -45,6 +45,26 @@ class ProjectStore(
             }
         }
 
+    /**
+     * Typed recovery API. Keeps [load] intact. On `.kproj` deserialization
+     * failure, renames the corrupt file to `<name>.kproj.corrupt` (never
+     * silently overwriting it) and returns [LoadResult.Corrupt].
+     */
+    suspend fun loadResult(): LoadResult =
+        withContext(Dispatchers.IO) {
+            mutex.withLock {
+                if (!projectFile.isFile) return@withLock LoadResult.NotFound
+                try {
+                    val state = ProjectFileCodec.decode(projectFile.readBytes())
+                    LoadResult.Loaded(state)
+                } catch (t: Throwable) {
+                    val backupFile = File(directory, projectFile.name + ".corrupt")
+                    renameCorruptAside(projectFile, backupFile)
+                    LoadResult.Corrupt(backupFile, t)
+                }
+            }
+        }
+
     suspend fun save(state: ProjectState): File =
         withContext(Dispatchers.IO) {
             mutex.withLock {
@@ -87,6 +107,8 @@ class ProjectStore(
         wal.append(ProjectMutationCodec.updateClip(compositionId, left))
         val seq = wal.append(ProjectMutationCodec.addClip(compositionId, right))
         save(state)
+        wal.markApplied(seq)
+        wal.checkpoint(KEEP_LAST)
         return seq
     }
 
@@ -96,6 +118,8 @@ class ProjectStore(
     ): Long {
         val seq = wal.append(ProjectMutationCodec.removeClip(state.activeCompId, clipId))
         save(state)
+        wal.markApplied(seq)
+        wal.checkpoint(KEEP_LAST)
         return seq
     }
 
@@ -103,6 +127,8 @@ class ProjectStore(
     suspend fun recordSnapshot(state: ProjectState): Long {
         val seq = wal.append(ProjectMutationCodec.replaceState(state))
         save(state)
+        wal.markApplied(seq)
+        wal.checkpoint(KEEP_LAST)
         return seq
     }
 
@@ -120,6 +146,25 @@ class ProjectStore(
 
     override fun close() {
         (wal as? AutoCloseable)?.close()
+    }
+
+    private fun renameCorruptAside(
+        source: File,
+        backup: File,
+    ) {
+        // Preserve corrupt bytes by renaming; never silently destroy `source`.
+        // If a previous `<name>.kproj.corrupt` exists, keep it aside, not clobbered.
+        if (backup.exists()) {
+            val preserved = File(backup.absolutePath + "." + System.currentTimeMillis())
+            runCatching { Files.move(backup.toPath(), preserved.toPath(), StandardCopyOption.REPLACE_EXISTING) }
+        }
+        runCatching {
+            try {
+                Files.move(source.toPath(), backup.toPath())
+            } catch (_: Throwable) {
+                check(source.renameTo(backup)) { "Failed to rename corrupt project file" }
+            }
+        }
     }
 
     private fun publish(
@@ -155,4 +200,20 @@ class ProjectStore(
                 projectId = projectId,
             )
     }
+}
+
+/**
+ * Typed recovery result for [ProjectStore.loadResult].
+ */
+sealed interface LoadResult {
+    data object NotFound : LoadResult
+
+    data class Loaded(
+        val state: ProjectState,
+    ) : LoadResult
+
+    data class Corrupt(
+        val backupFile: File,
+        val cause: Throwable,
+    ) : LoadResult
 }

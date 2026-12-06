@@ -1,0 +1,374 @@
+/*
+ * Kinetix3D Studio — :ui-studio
+ * Obsidian 3D stage inspector: .glb import trigger, camera FOV/near/far/
+ * aperture, PBR key/fill/rim light rig, Auto-IBL and the WBOIT vs Tier-3
+ * depth-sort transparency status.
+ */
+
+package com.kinetix3d.ui
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.kinetix3d.ui.theme.InkMuted
+import com.kinetix3d.ui.theme.InkPrimary
+import com.kinetix3d.ui.theme.InkSecondary
+import com.kinetix3d.ui.theme.KinetixAmber
+import com.kinetix3d.ui.theme.KinetixCyan
+import com.kinetix3d.ui.theme.ObsidianCard
+import com.kinetix3d.ui.theme.ObsidianElevated
+import com.kinetix3d.ui.theme.ObsidianHairline
+import com.kinetix3d.ui.theme.ObsidianPillBadge
+import com.kinetix3d.ui.theme.StudioIcons
+import kotlin.math.roundToInt
+
+/** Hoisted inspector values for the 3D stage. */
+data class Stage3DInspectorState(
+    val fovDeg: Float = 45f,
+    val nearPlane: Float = 0.1f,
+    val farPlane: Float = 100f,
+    val aperture: Float = 2.8f,
+    val keyLight: Float = 1f,
+    val fillLight: Float = 0.45f,
+    val rimLight: Float = 0.7f,
+    val autoIbl: Boolean = true,
+    val wboitEnabled: Boolean = true,
+)
+
+/**
+ * Obsidian 3D stage inspector. Self-contained state initialized from [initial]
+ * and reported through [onStateChange].
+ *
+ * @param onImportGlb .glb import trigger callback
+ * @param isTier3 Tier-3 device: WBOIT unavailable, depth-sort fallback shown
+ */
+@Composable
+fun Stage3DInspectorPanel(
+    modifier: Modifier = Modifier,
+    initial: Stage3DInspectorState = Stage3DInspectorState(),
+    isTier3: Boolean = false,
+    layoutMode: StudioLayoutMode = StudioLayoutMode.COMPACT_PORTRAIT,
+    onStateChange: (Stage3DInspectorState) -> Unit = {},
+    onImportGlb: () -> Unit = {},
+) {
+    val touchTarget = Stage3DViewportMath.touchTarget(layoutMode, 0)
+    var state by remember { mutableStateOf(initial) }
+
+    fun update(next: Stage3DInspectorState) {
+        state = next
+        onStateChange(next)
+    }
+    val effectiveWboit = state.wboitEnabled && !isTier3
+
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        ObsidianCard {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                SectionLabel("STAGE 3D")
+                Spacer(Modifier.weight(1f))
+                ObsidianPillBadge(
+                    text = if (isTier3) "TIER-3" else "TIER-1",
+                    statusColor = if (isTier3) KinetixAmber else KinetixCyan,
+                )
+            }
+            Row(
+                modifier =
+                    Modifier
+                        .fillMaxWidth()
+                        .defaultMinSize(minHeight = touchTarget)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(ObsidianElevated)
+                        .border(1.dp, ObsidianHairline, RoundedCornerShape(8.dp))
+                        .clickable(role = Role.Button, onClick = onImportGlb)
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(
+                    imageVector = StudioIcons.Add,
+                    contentDescription = null,
+                    tint = KinetixCyan,
+                    modifier = Modifier.size(16.dp),
+                )
+                Text(
+                    text = "Import .glb",
+                    color = InkPrimary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Spacer(Modifier.weight(1f))
+                ObsidianPillBadge(text = "GLTF 2.0")
+            }
+        }
+
+        ObsidianCard {
+            SectionLabel("CAMERA")
+            InspectorSliderRow(
+                label = "FOV",
+                valueText = "${state.fovDeg.roundToInt()}°",
+                value = state.fovDeg,
+                valueRange = 10f..120f,
+                onValueChange = { update(state.copy(fovDeg = it)) },
+                minTouchTarget = touchTarget,
+            )
+            InspectorSliderRow(
+                label = "Near",
+                valueText = String.format(java.util.Locale.US, "%.2f", state.nearPlane),
+                value = state.nearPlane,
+                valueRange = 0.01f..1f,
+                onValueChange = { update(state.copy(nearPlane = it)) },
+                minTouchTarget = touchTarget,
+            )
+            InspectorSliderRow(
+                label = "Far",
+                valueText = "${state.farPlane.roundToInt()}",
+                value = state.farPlane,
+                valueRange = 10f..500f,
+                onValueChange = { update(state.copy(farPlane = it)) },
+                minTouchTarget = touchTarget,
+            )
+            InspectorSliderRow(
+                label = "Aperture",
+                valueText = String.format(java.util.Locale.US, "f/%.1f", state.aperture),
+                value = state.aperture,
+                valueRange = 1.4f..16f,
+                onValueChange = { update(state.copy(aperture = it)) },
+                minTouchTarget = touchTarget,
+            )
+        }
+
+        ObsidianCard {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                SectionLabel("PBR LIGHT RIG")
+                Spacer(Modifier.weight(1f))
+                ObsidianPillBadge(
+                    text = if (state.autoIbl) "AUTO-IBL" else "MANUAL IBL",
+                    statusColor = if (state.autoIbl) KinetixCyan else InkMuted,
+                )
+            }
+            InspectorSliderRow(
+                label = "Key",
+                valueText = "${(state.keyLight * 100).roundToInt()}%",
+                value = state.keyLight,
+                valueRange = 0f..2f,
+                onValueChange = { update(state.copy(keyLight = it)) },
+                minTouchTarget = touchTarget,
+            )
+            InspectorSliderRow(
+                label = "Fill",
+                valueText = "${(state.fillLight * 100).roundToInt()}%",
+                value = state.fillLight,
+                valueRange = 0f..2f,
+                onValueChange = { update(state.copy(fillLight = it)) },
+                minTouchTarget = touchTarget,
+            )
+            InspectorSliderRow(
+                label = "Rim",
+                valueText = "${(state.rimLight * 100).roundToInt()}%",
+                value = state.rimLight,
+                valueRange = 0f..2f,
+                onValueChange = { update(state.copy(rimLight = it)) },
+                minTouchTarget = touchTarget,
+            )
+            InspectorToggleRow(
+                label = "Auto-IBL probe",
+                checked = state.autoIbl,
+                onCheckedChange = { update(state.copy(autoIbl = it)) },
+                minTouchTarget = touchTarget,
+            )
+        }
+
+        ObsidianCard {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                SectionLabel("TRANSPARENCY")
+                Spacer(Modifier.weight(1f))
+                ObsidianPillBadge(
+                    text = if (effectiveWboit) "WBOIT" else "TIER-3 DEPTH-SORT",
+                    statusColor = if (effectiveWboit) KinetixCyan else KinetixAmber,
+                )
+            }
+            InspectorToggleRow(
+                label = "WBOIT (weighted blended OIT)",
+                checked = effectiveWboit,
+                onCheckedChange = { update(state.copy(wboitEnabled = it)) },
+                enabled = !isTier3,
+                supporting =
+                    if (isTier3) {
+                        "Tier-3 falls back to depth-sorted transparency."
+                    } else {
+                        "Order-independent transparency at 8 samples."
+                    },
+                minTouchTarget = touchTarget,
+            )
+        }
+    }
+}
+
+@Composable
+private fun SectionLabel(text: String) {
+    Text(
+        text = text,
+        color = InkSecondary,
+        fontSize = 10.sp,
+        fontWeight = FontWeight.SemiBold,
+        letterSpacing = 0.8.sp,
+    )
+}
+
+@Composable
+private fun InspectorToggleRow(
+    label: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    minTouchTarget: Dp,
+    enabled: Boolean = true,
+    supporting: String? = null,
+) {
+    Row(
+        modifier =
+            Modifier
+                .fillMaxWidth()
+                .defaultMinSize(minHeight = minTouchTarget)
+                .clip(RoundedCornerShape(8.dp))
+                .clickable(enabled = enabled, role = Role.Switch) { onCheckedChange(!checked) }
+                .padding(horizontal = 4.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = label,
+                color = if (enabled) InkPrimary else InkMuted,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+            )
+            if (supporting != null) {
+                Text(text = supporting, color = InkSecondary, fontSize = 10.sp, maxLines = 2)
+            }
+        }
+        ObsidianPillBadge(
+            text = if (checked) "ON" else "OFF",
+            statusColor = if (checked) KinetixCyan else InkMuted,
+        )
+    }
+}
+
+@Composable
+private fun InspectorSliderRow(
+    label: String,
+    valueText: String,
+    value: Float,
+    valueRange: ClosedFloatingPointRange<Float>,
+    onValueChange: (Float) -> Unit,
+    minTouchTarget: Dp,
+) {
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(text = label, color = InkPrimary, fontSize = 12.sp)
+            Spacer(Modifier.weight(1f))
+            ObsidianPillBadge(text = valueText)
+        }
+        InspectorSlider(
+            value = value,
+            valueRange = valueRange,
+            onValueChange = onValueChange,
+            minTouchTarget = minTouchTarget,
+        )
+    }
+}
+
+@Composable
+private fun InspectorSlider(
+    value: Float,
+    valueRange: ClosedFloatingPointRange<Float>,
+    onValueChange: (Float) -> Unit,
+    minTouchTarget: Dp,
+) {
+    val span = (valueRange.endInclusive - valueRange.start).coerceAtLeast(0.0001f)
+    val fraction = ((value - valueRange.start) / span).coerceIn(0f, 1f)
+    BoxWithConstraints(
+        modifier =
+            Modifier
+                .fillMaxWidth()
+                .defaultMinSize(minHeight = minTouchTarget)
+                .pointerInput(valueRange) {
+                    awaitEachGesture {
+                        val widthPx = size.width.coerceAtLeast(1).toFloat()
+                        val down = awaitFirstDown(requireUnconsumed = false)
+
+                        fun emit(x: Float) {
+                            val raw = valueRange.start + (x / widthPx).coerceIn(0f, 1f) * span
+                            onValueChange(raw.coerceIn(valueRange.start, valueRange.endInclusive))
+                        }
+                        emit(down.position.x)
+                        down.consume()
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull() ?: break
+                            if (!change.pressed) break
+                            emit(change.position.x)
+                            change.consume()
+                        }
+                    }
+                },
+        contentAlignment = Alignment.CenterStart,
+    ) {
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .height(4.dp)
+                .background(ObsidianHairline, RoundedCornerShape(2.dp)),
+        )
+        Box(
+            Modifier
+                .fillMaxWidth(fraction)
+                .height(4.dp)
+                .background(KinetixCyan, RoundedCornerShape(2.dp)),
+        )
+        Box(
+            Modifier
+                .offset {
+                    IntOffset(
+                        x = (maxWidth.toPx() * fraction - 7.dp.toPx()).roundToInt(),
+                        y = 0,
+                    )
+                }.size(14.dp)
+                .background(KinetixCyan, CircleShape),
+        )
+    }
+}

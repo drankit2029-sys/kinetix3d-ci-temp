@@ -19,6 +19,30 @@ enum class StudioFocusMode {
     BALANCED,
     FOCUS_TIMELINE,
     FOCUS_PREVIEW,
+    FOCUS_DECK,
+}
+
+/**
+ * Phase 5D workspace mode. TIMELINE keeps the classic NLE shell; NODE_STUDIO
+ * swaps the timeline slot for the Obsidian [NodeStudioCanvas] while keeping
+ * the single permanently mounted preview surface (0x0 parking, zero
+ * SurfaceView detach / EGL teardown) and the hoisted PlaybackClock intact.
+ */
+enum class StudioWorkspaceMode {
+    TIMELINE,
+    NODE_STUDIO,
+}
+
+/**
+ * Phase 6D: single mutually-exclusive Layer-1 viewport overlay mode. Replaces
+ * Phase 5D's independent boolean flags so at most one interactive overlay owns
+ * the preview surface at a time.
+ */
+enum class ViewportOverlayMode {
+    NONE,
+    POLYGON_PEN,
+    VIEWER_SPLIT,
+    STAGE_3D_CAMERA,
 }
 
 fun classifyStudioLayout(

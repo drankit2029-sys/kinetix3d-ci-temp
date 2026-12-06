@@ -18,7 +18,11 @@ import com.kinetix3d.model.DeviceCapabilityProfile
 import com.kinetix3d.model.NodeGraph
 import com.kinetix3d.model.ProjectState
 import com.kinetix3d.model.TransientOverrideMap
+import com.kinetix3d.render.glsl.GlslError
 import kotlinx.collections.immutable.persistentMapOf
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -40,14 +44,30 @@ class KinetixRenderView
         private var isPlaying = false
         private var previewScale = 0.25f
         private var overlayPtsUs = 0L
+        private var transientOverrides: TransientOverrideMap = TransientOverrideMap.EMPTY
+        private var onionSkinConfig: OnionSkinConfig = OnionSkinConfig()
+        private var loupeSpec: LoupeSpec = LoupeSpec()
+        private var polygons: Map<String, com.kinetix3d.model.PolygonShape> = emptyMap()
+        private var viewerCompareNodeId: String? = null
+        private var viewerSplitFraction: Float = 1f
         private val released = AtomicBoolean(false)
 
         /** Preview telemetry callback, delivered on the UI thread. */
         var onStats: ((RenderStats) -> Unit)? = null
 
+        /** Human-readable media/source error, delivered on the UI thread; null clears it. */
+        var onSourceError: ((String?) -> Unit)? = null
+
+        private val glslErrorsMutable = MutableStateFlow<List<GlslError>>(emptyList())
+
+        /** Structured live-GLSL compile errors from the last sandbox compile. */
+        val glslErrors: StateFlow<List<GlslError>> = glslErrorsMutable.asStateFlow()
+
         init {
             renderThread.setSourcePath(findTestMedia(context))
             renderThread.setStatsListener { stats -> post { onStats?.invoke(stats) } }
+            renderThread.setSourceErrorListener { message -> post { onSourceError?.invoke(message) } }
+            renderThread.setGlslErrorsListener { errors -> glslErrorsMutable.value = errors }
             holder.addCallback(this)
             holder.setFormat(PixelFormat.RGBX_8888)
         }
@@ -73,6 +93,43 @@ class KinetixRenderView
             this.profile = profile
             renderThread.setProfile(profile)
             if (ticketPosted) postDemoTicket()
+        }
+
+        fun setTransientOverrides(overrides: TransientOverrideMap) {
+            transientOverrides = overrides
+            renderThread.setTransientOverrides(overrides)
+            if (ticketPosted) postDemoTicket()
+        }
+
+        fun setOnionSkinConfig(config: OnionSkinConfig) {
+            onionSkinConfig = config
+            renderThread.setOnionSkinConfig(config)
+            if (ticketPosted) postDemoTicket()
+        }
+
+        fun setLoupeSpec(spec: LoupeSpec) {
+            loupeSpec = spec
+            renderThread.setLoupeSpec(spec)
+            if (ticketPosted) postDemoTicket()
+        }
+
+        /** Phase 5B A/B split: compare node id + split fraction. */
+        fun setViewerSplit(
+            compareNodeId: String?,
+            splitFraction: Float,
+        ) {
+            viewerCompareNodeId = compareNodeId
+            viewerSplitFraction = splitFraction.coerceIn(0f, 1f)
+            if (ticketPosted) postDemoTicket()
+        }
+
+        fun setPolygons(polygons: Map<String, com.kinetix3d.model.PolygonShape>) {
+            this.polygons = polygons
+            if (ticketPosted) postDemoTicket()
+        }
+
+        fun trimMemory() {
+            renderThread.trimTransientCaches()
         }
 
         fun setProjectState(
@@ -130,6 +187,7 @@ class KinetixRenderView
             if (!released.compareAndSet(false, true)) return
             holder.removeCallback(this)
             onStats = null
+            onSourceError = null
             renderThread.close()
         }
 
@@ -161,13 +219,18 @@ class KinetixRenderView
             renderThread.setTicket(
                 RenderTicket(
                     state = state,
-                    overrides = TransientOverrideMap.EMPTY,
+                    overrides = transientOverrides,
                     ptsUs = playheadUs,
                     previewScale = previewScale,
                     generation = 1L,
                     graph = projectGraph ?: demoClipGraph(),
                     playing = isPlaying,
                     overlayPtsUs = overlayPtsUs,
+                    onionSkinConfig = onionSkinConfig,
+                    loupeSpec = loupeSpec,
+                    polygons = polygons,
+                    compareNodeId = viewerCompareNodeId,
+                    splitFraction = viewerSplitFraction,
                 ),
             )
         }

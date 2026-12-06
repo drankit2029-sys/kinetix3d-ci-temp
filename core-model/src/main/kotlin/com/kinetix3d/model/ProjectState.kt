@@ -375,6 +375,8 @@ data class CompositionGraph(
     val tracks: PersistentList<TrackNode> = persistentListOf(),
     @Serializable(with = PersistentListSerializer::class)
     val transitions: PersistentList<CutTransition> = persistentListOf(),
+    @Serializable(with = PersistentMapSerializer::class)
+    val polygons: PersistentMap<String, PolygonShape> = persistentMapOf(),
 ) {
     /** Timeline duration = right-most clip edge (0 for an empty comp). */
     fun durationUs(): Long = clips.values.maxOfOrNull { it.timelineOutUs } ?: 0L

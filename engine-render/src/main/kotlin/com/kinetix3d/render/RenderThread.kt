@@ -6,6 +6,8 @@
 
 package com.kinetix3d.render
 
+import android.opengl.GLES20
+import android.opengl.GLES30
 import android.os.Handler
 import android.os.HandlerThread
 import android.util.Log
@@ -45,6 +47,12 @@ class RenderThread(
     @Volatile
     private var pausedForExport = false
 
+    /** Last created source; used for honest backend/latched telemetry. */
+    private var activeSource: SourceTexture? = null
+
+    @Volatile
+    private var sourceErrorListener: ((String?) -> Unit)? = null
+
     private var lastTicket: RenderTicket? = null
 
     private var eglCore: EglCore? = null
@@ -71,6 +79,18 @@ class RenderThread(
         statsListener = listener
     }
 
+    /** Receives human-readable source failures (null when a source is clean/absent). */
+    fun setSourceErrorListener(listener: ((String?) -> Unit)?) {
+        sourceErrorListener = listener
+    }
+
+    @Volatile
+    private var glslErrorsListener: ((List<com.kinetix3d.render.glsl.GlslError>) -> Unit)? = null
+
+    fun setGlslErrorsListener(listener: ((List<com.kinetix3d.render.glsl.GlslError>) -> Unit)?) {
+        glslErrorsListener = listener
+    }
+
     fun setProfile(profile: DeviceCapabilityProfile) {
         this.profile = profile
         requestRender()
@@ -78,6 +98,37 @@ class RenderThread(
 
     fun setSharedDecoderPool(pool: DecoderPool) {
         sharedDecoderPool = pool
+    }
+
+    @Volatile private var transientOverrides: com.kinetix3d.model.TransientOverrideMap =
+        com.kinetix3d.model.TransientOverrideMap.EMPTY
+
+    @Volatile private var onionSkinConfig: OnionSkinConfig = OnionSkinConfig()
+
+    @Volatile private var loupeSpec: LoupeSpec = LoupeSpec()
+
+    fun setTransientOverrides(overrides: com.kinetix3d.model.TransientOverrideMap) {
+        transientOverrides = overrides
+        requestRender()
+    }
+
+    fun setOnionSkinConfig(config: OnionSkinConfig) {
+        onionSkinConfig = config
+        requestRender()
+    }
+
+    fun setLoupeSpec(spec: LoupeSpec) {
+        loupeSpec = spec
+        requestRender()
+    }
+
+    /** Releases transient Phase 4 caches (onion-skin rasters, etc.). Safe on render thread. */
+    fun trimTransientCaches() {
+        handler.post {
+            executor?.trimCaches()
+            executor?.onionSkinPass?.trimCaches()
+            pool?.trim()
+        }
     }
 
     fun pauseForExport(timeoutMs: Long = 1_500L) {
@@ -123,6 +174,7 @@ class RenderThread(
             executor?.close()
             executor = null
             createSource()
+            hasRenderedTicket = false
             lastTicket?.let { pendingTicket.set(it) }
             renderFrame()
         }
@@ -136,6 +188,7 @@ class RenderThread(
             executor?.close()
             executor = null
             createSource()
+            hasRenderedTicket = false
             lastTicket?.let { pendingTicket.set(it) }
             renderFrame()
         }
@@ -261,20 +314,20 @@ class RenderThread(
             return
         }
         val path = sourcePath
+        if (path == null) {
+            // Clean Obsidian empty canvas: never a synthetic checkerboard pattern.
+            executor?.close()
+            executor = null
+            activeSource = null
+            sourceErrorListener?.invoke(null)
+            return
+        }
         val decoderLeases = ensureDecoderPool()
         val source =
-            when {
-                path == null -> {
-                    ProceduralSource()
-                }
-
-                path.endsWith(".mp4", true) || path.endsWith(".mov", true) -> {
-                    MediaCodecSource(path, decoderLeases) { requestFrame() }
-                }
-
-                else -> {
-                    MediaSource(path)
-                }
+            if (isVideoPath(path)) {
+                MediaCodecSource(path, decoderLeases) { requestFrame() }
+            } else {
+                MediaSource(path)
             }
         val overlayPath = overlaySourcePath
         val overlay =
@@ -283,7 +336,7 @@ class RenderThread(
                     null
                 }
 
-                overlayPath.endsWith(".mp4", true) || overlayPath.endsWith(".mov", true) -> {
+                isVideoPath(overlayPath) -> {
                     MediaCodecSource(overlayPath, decoderLeases) { requestFrame() }
                 }
 
@@ -291,21 +344,62 @@ class RenderThread(
                     MediaSource(overlayPath)
                 }
             }
-        val dag = DagRenderExecutor(fboPool, source, overlay)
+        val dag =
+            DagRenderExecutor(
+                fboPool,
+                source,
+                overlay,
+                eglCore = core,
+                profile = profile ?: DeviceCapabilityProfile.tier2Default(),
+                onGlslErrors = { errors -> glslErrorsListener?.invoke(errors) },
+            )
         if (runCatching { dag.initialize() }.getOrDefault(false)) {
             executor = dag
+            activeSource = source
+            sourceErrorListener?.invoke(null)
         } else {
             Log.e(TAG, "DAG executor initialization failed; using test pattern")
+            sourceErrorListener?.invoke("Could not initialize media pipeline for ${File(path).name}")
+            activeSource = null
             dag.close()
         }
     }
 
     private fun renderFrame() {
+        renderFrameInternal()
+    }
+
+    private fun renderFrameInternal() {
         val core = eglCore ?: return
         val pattern = renderer ?: return
         val fboPool = pool ?: return
+        // Phase 5B hardening: makeCurrent BEFORE any GL; single fence inside; always glDeleteSync in finally.
         if (!core.makeCurrent()) return
+        var sync: Long = 0L
+        try {
+            renderFrameContent(core, pattern, fboPool)
+            // Single-fence pacing: at most one GLES30.glFenceSync per frame; guard on ES3 context.
+            if (core.isEs3) {
+                sync = GLES30.glFenceSync(GLES30.GL_SYNC_GPU_COMMANDS_COMPLETE, 0)
+            }
+        } finally {
+            if (sync != 0L) GLES30.glDeleteSync(sync)
+        }
+    }
+
+    private fun renderFrameContent(
+        core: EglCore,
+        pattern: TestPatternRenderer,
+        fboPool: ReferenceCountedFboPool,
+    ) {
         val startNanos = System.nanoTime()
+        // Phase 6D: every rendered frame advances the breadcrumb generation exactly once.
+        generation = (generation + 1L).coerceAtLeast(1L)
+
+        if (sourcePath == null) {
+            renderEmptyCanvas(core, startNanos)
+            return
+        }
 
         val ticket = pendingTicket.getAndSet(null)
         if (ticket != null) {
@@ -319,21 +413,110 @@ class RenderThread(
                     )
                 }.getOrNull()
             if (plan != null) {
-                val rendered =
-                    executor?.render(
-                        plan = plan,
-                        graph = ticket.graph,
-                        windowWidth = width,
-                        windowHeight = height,
-                        ptsUs = ticket.ptsUs,
-                        playing = ticket.playing,
-                        overlayPtsUs = ticket.overlayPtsUs,
-                    ) ?: false
-                if (rendered && core.swapBuffers()) {
-                    hasRenderedTicket = true
-                    runCatching { renderLock.clearAfterSwap() }
-                    recordFrame(startNanos, plan)
-                    return
+                val needsCompositeFbo =
+                    (ticket.loupeSpec.active || ticket.onionSkinConfig.enabled)
+                val compositeHandle =
+                    if (needsCompositeFbo) {
+                        fboPool.acquire(width, height)
+                    } else {
+                        null
+                    }
+                val targetFboId = compositeHandle?.framebufferId ?: 0
+                try {
+                    // Phase 6D: breadcrumb + Safe Recovery auto-bypass around the DAG frame.
+                    runCatching {
+                        renderLock.beginFrame(
+                            generation,
+                            ticket.compareNodeId?.hashCode()?.toLong() ?: 0L,
+                        )
+                    }
+                    val rendered =
+                        executor?.render(
+                            plan = plan,
+                            graph = ticket.graph,
+                            windowWidth = width,
+                            windowHeight = height,
+                            ptsUs = ticket.ptsUs,
+                            playing = ticket.playing,
+                            overlayPtsUs = ticket.overlayPtsUs,
+                            targetFboId = targetFboId,
+                            polygons = ticket.polygons,
+                            overrides = ticket.overrides,
+                            compareNodeId = ticket.compareNodeId,
+                            splitFraction = ticket.splitFraction,
+                            profile = profile ?: DeviceCapabilityProfile.tier2Default(),
+                            export = false,
+                        ) ?: false
+                    if (rendered) {
+                        if (compositeHandle != null) {
+                            // Bind FBO 0 for preview overlays/output.
+                            android.opengl.GLES20.glBindFramebuffer(android.opengl.GLES20.GL_FRAMEBUFFER, 0)
+                            android.opengl.GLES20.glViewport(0, 0, width, height)
+                            android.opengl.GLES20.glDisable(android.opengl.GLES20.GL_SCISSOR_TEST)
+                            android.opengl.GLES20.glClearColor(0f, 0f, 0f, 1f)
+                            android.opengl.GLES20.glClear(android.opengl.GLES20.GL_COLOR_BUFFER_BIT)
+
+                            // Blit composite to window (base image).
+                            android.opengl.GLES30.glBindFramebuffer(
+                                android.opengl.GLES30.GL_READ_FRAMEBUFFER,
+                                compositeHandle.framebufferId,
+                            )
+                            android.opengl.GLES30.glBindFramebuffer(android.opengl.GLES30.GL_DRAW_FRAMEBUFFER, 0)
+                            android.opengl.GLES30.glBlitFramebuffer(
+                                0,
+                                0,
+                                width,
+                                height,
+                                0,
+                                0,
+                                width,
+                                height,
+                                android.opengl.GLES20.GL_COLOR_BUFFER_BIT,
+                                android.opengl.GLES20.GL_LINEAR,
+                            )
+                            android.opengl.GLES30.glBindFramebuffer(android.opengl.GLES30.GL_READ_FRAMEBUFFER, 0)
+                            android.opengl.GLES30.glBindFramebuffer(android.opengl.GLES30.GL_DRAW_FRAMEBUFFER, 0)
+
+                            // Onion skin overlay (analytical-only when budget <= 18MB).
+                            val onionPlan =
+                                OnionSkinPolicy.plan(
+                                    config = ticket.onionSkinConfig,
+                                    isExport = false,
+                                    safeVramBudgetMb =
+                                        (profile ?: DeviceCapabilityProfile.tier2Default())
+                                            .safeVramBudgetMb,
+                                )
+                            if (onionPlan.enabled) {
+                                // Analytical-only mode: no raster snapshots drawn (0 MB extra VRAM).
+                                // Raster slots (when enabled by policy) would be drawn here.
+                                executor?.onionSkinPass?.ensureCreated()
+                            }
+
+                            // Loupe overlay samples the compositeFbo texture.
+                            executor?.loupeOverlayPass?.render(
+                                sourceTextureId = compositeHandle.textureId,
+                                spec = ticket.loupeSpec,
+                                viewportWidthPx = width,
+                                viewportHeightPx = height,
+                                isExport = false,
+                            )
+                        }
+                        if (core.swapBuffers()) {
+                            hasRenderedTicket = true
+                            runCatching { renderLock.clearAfterSwap() }
+                            recordFrame(
+                                startNanos = startNanos,
+                                plan = plan,
+                                backend = backendFor(activeSource),
+                                latched = activeSource?.isFrameReady ?: false,
+                                sourceName = sourceName(),
+                                passCount = plan.passes.size,
+                            )
+                            return
+                        }
+                    }
+                } finally {
+                    compositeHandle?.let { fboPool.release(it) }
                 }
             }
         }
@@ -348,20 +531,68 @@ class RenderThread(
                 ((now - lastFrameNanos) / 1_000_000_000f).coerceAtMost(10f)
             }
         lastFrameNanos = now
-        generation = (generation + 1L).coerceAtLeast(1L)
         runCatching { renderLock.beginFrame(generation, 0L) }
         val drawn = pattern.drawToWindow(fboPool, width, height, timeSeconds, core.isEs3)
         if (drawn && core.swapBuffers()) {
             runCatching { renderLock.clearAfterSwap() }
-            recordFrame(startNanos, null)
+            recordFrame(
+                startNanos = startNanos,
+                plan = null,
+                backend = RenderBackend.TEST_PATTERN,
+                latched = false,
+                sourceName = sourceName(),
+                passCount = 0,
+            )
         } else {
             Log.w(TAG, "frame draw/swap failed")
         }
     }
 
+    /**
+     * Clean Obsidian empty canvas for sourcePath == null: clears the window
+     * surface to #0A0B0E, swaps, and reports backend=EMPTY latched=false.
+     */
+    private fun renderEmptyCanvas(
+        core: EglCore,
+        startNanos: Long,
+    ) {
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+        GLES20.glViewport(0, 0, width, height)
+        GLES20.glDisable(GLES20.GL_SCISSOR_TEST)
+        GLES20.glClearColor(0.039f, 0.043f, 0.055f, 1.0f)
+        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+        runCatching { renderLock.beginFrame(generation, 0L) }
+        if (core.swapBuffers()) {
+            runCatching { renderLock.clearAfterSwap() }
+            recordFrame(
+                startNanos = startNanos,
+                plan = null,
+                backend = RenderBackend.EMPTY,
+                latched = false,
+                sourceName = "none",
+                passCount = 0,
+            )
+        } else {
+            Log.w(TAG, "empty canvas swap failed")
+        }
+    }
+
+    private fun backendFor(source: SourceTexture?): RenderBackend =
+        when (source) {
+            is MediaCodecSource -> RenderBackend.DAG_VIDEO
+            is MediaSource -> RenderBackend.DAG_IMAGE
+            else -> RenderBackend.EMPTY
+        }
+
+    private fun sourceName(): String = sourcePath?.let { File(it).name } ?: "none"
+
     private fun recordFrame(
         startNanos: Long,
         plan: RenderPlan?,
+        backend: RenderBackend,
+        latched: Boolean,
+        sourceName: String,
+        passCount: Int,
     ) {
         val now = System.nanoTime()
         val frameNanos = (now - startNanos).coerceAtLeast(0L)
@@ -384,7 +615,8 @@ class RenderThread(
             "KinetixRenderStats",
             "frames=$totalRenderedFrames fps=${String.format(java.util.Locale.US, "%.1f", emaFps)} " +
                 "frameMs=${String.format(java.util.Locale.US, "%.2f", emaFrameNanos / 1_000_000.0)} " +
-                "tiles=${plan?.tiles?.size ?: 0}",
+                "tiles=${plan?.tiles?.size ?: 0} backend=${backend.name} latched=$latched " +
+                "source=$sourceName passes=$passCount",
         )
         statsListener?.invoke(
             RenderStats(
@@ -398,8 +630,12 @@ class RenderThread(
 
     private fun releaseGl() {
         runCatching { eglCore?.makeCurrent() }
+        // Phase 6D: Filament stage must be destroyed while the EGL context is current,
+        // strictly BEFORE eglCore.destroy().
+        runCatching { executor?.destroyStage3D() }
         executor?.close()
         executor = null
+        activeSource = null
         renderer?.release()
         renderer = null
         pool?.close()
@@ -425,4 +661,18 @@ class RenderThread(
         private const val STATS_INTERVAL_NANOS = 250_000_000L
         private const val SURFACE_DESTROY_TIMEOUT_MS = 1_500L
     }
+}
+
+/** Honest classification of the output actually presented for a frame. */
+enum class RenderBackend { DAG_VIDEO, DAG_IMAGE, EMPTY, TEST_PATTERN }
+
+/** Case-insensitive video container check shared across source selection. */
+fun isVideoPath(path: String): Boolean {
+    val p = path.lowercase()
+    return p.endsWith(".mp4") ||
+        p.endsWith(".mov") ||
+        p.endsWith(".m4v") ||
+        p.endsWith(".mkv") ||
+        p.endsWith(".webm") ||
+        p.endsWith(".3gp")
 }

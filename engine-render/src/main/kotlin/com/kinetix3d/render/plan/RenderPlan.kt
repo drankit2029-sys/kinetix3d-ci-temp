@@ -34,6 +34,8 @@ data class RenderPlan(
     val safeSinglePassBytes: Long,
     val maxApronPx: Int,
     val reducedResolution: Boolean,
+    /** Phase 5B VRAM-safe internal render scale in (0,1]; tiles rebuilt against scaled dims. */
+    val internalScale: Float = 1f,
 )
 
 class RenderPlanException(

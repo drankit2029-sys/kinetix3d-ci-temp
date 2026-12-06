@@ -44,15 +44,22 @@ fun StudioShellRouter(
     bottomSheetSlot: @Composable () -> Unit = {},
     mediaPoolSlot: @Composable (Modifier) -> Unit = {},
     bottomDockSlot: (@Composable (Modifier) -> Unit)? = null,
+    workspaceMode: StudioWorkspaceMode = StudioWorkspaceMode.TIMELINE,
+    nodeStudioSlot: @Composable (Modifier) -> Unit = {},
 ) {
     val compactChrome = useCompactTimelineChrome(layoutMode, heightDp)
+    // Phase 5D: NODE_STUDIO routes the workspace slot to NodeStudioCanvas across
+    // COMPACT_PORTRAIT, COMPACT_LANDSCAPE, MEDIUM_FOLDABLE (16.dp center
+    // spacer preserved) and EXPANDED_DESKTOP; preview stays mounted.
+    val effectiveTimelineSlot: @Composable (Modifier) -> Unit =
+        if (workspaceMode == StudioWorkspaceMode.NODE_STUDIO) nodeStudioSlot else timelineSlot
     when (layoutMode) {
         StudioLayoutMode.COMPACT_LANDSCAPE -> {
             CompactLandscapeShell(
                 focusMode = focusMode,
                 compactChrome = compactChrome,
                 previewSlot = previewSlot,
-                timelineSlot = timelineSlot,
+                timelineSlot = effectiveTimelineSlot,
                 sidePanelSlot = sidePanelSlot,
             )
         }
@@ -62,7 +69,7 @@ fun StudioShellRouter(
                 compactChrome = compactChrome,
                 focusMode = focusMode,
                 previewSlot = previewSlot,
-                timelineSlot = timelineSlot,
+                timelineSlot = effectiveTimelineSlot,
                 topBarSlot = topBarSlot,
                 telemetrySlot = telemetrySlot,
                 bottomSheetSlot = bottomSheetSlot,
@@ -73,7 +80,7 @@ fun StudioShellRouter(
         StudioLayoutMode.MEDIUM_FOLDABLE -> {
             MediumFoldableShell(
                 previewSlot = previewSlot,
-                timelineSlot = timelineSlot,
+                timelineSlot = effectiveTimelineSlot,
                 sidePanelSlot = sidePanelSlot,
                 topBarSlot = topBarSlot,
             )
@@ -82,7 +89,7 @@ fun StudioShellRouter(
         StudioLayoutMode.EXPANDED_DESKTOP -> {
             ExpandedDesktopShell(
                 previewSlot = previewSlot,
-                timelineSlot = timelineSlot,
+                timelineSlot = effectiveTimelineSlot,
                 sidePanelSlot = sidePanelSlot,
                 topBarSlot = topBarSlot,
                 mediaPoolSlot = mediaPoolSlot,
@@ -114,6 +121,7 @@ fun CompactLandscapeShell(
             StudioFocusMode.BALANCED -> 0.48f
             StudioFocusMode.FOCUS_TIMELINE -> 0.72f
             StudioFocusMode.FOCUS_PREVIEW -> 0.28f
+            StudioFocusMode.FOCUS_DECK -> 0.72f
         }
     Column(modifier = Modifier.fillMaxSize()) {
         Row(
@@ -154,7 +162,12 @@ fun CompactPortraitShell(
     bottomSheetSlot: @Composable () -> Unit,
     bottomDockSlot: (@Composable (Modifier) -> Unit)? = null,
 ) {
-    val previewWeight = if (focusMode == StudioFocusMode.FOCUS_PREVIEW) 0.48f else 0.36f
+    val previewWeight =
+        when (focusMode) {
+            StudioFocusMode.FOCUS_PREVIEW -> 0.48f
+            StudioFocusMode.FOCUS_DECK -> 0.28f
+            else -> 0.36f
+        }
     Column(modifier = Modifier.fillMaxSize()) {
         topBarSlot(
             Modifier

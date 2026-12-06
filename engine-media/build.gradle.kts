@@ -95,6 +95,12 @@ fun registerCargoBuild(buildType: String, release: Boolean): TaskProvider<Exec> 
             .include("**/*.rs", "**/Cargo.toml", "**/Cargo.lock")
             .exclude("target/**"))
         inputs.property("rustAbis", rustAbis)
+        // Per-target 16 KB ELF page alignment for Android 15+ 16 KB pages.
+        // Target-specific RUSTFLAGS env (NEVER global RUSTFLAGS, which would
+        // break host build scripts or 32-bit armeabi-v7a).
+        environment("CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS", "-C link-arg=-Wl,-z,max-page-size=16384")
+        environment("CARGO_TARGET_X86_64_LINUX_ANDROID_RUSTFLAGS", "-C link-arg=-Wl,-z,max-page-size=16384")
+        inputs.property("rustPageSize16k", true)
         outputs.dir(outDir)
         doFirst {
             outDir.deleteRecursively()

@@ -70,6 +70,15 @@ class AllIntraProxyWorker(
             val tmp = File(outputPath + ".tmp")
             var lease: DecoderPool.Lease? = null
             var transcoderStarted = false
+            // Shared idempotent lease release: AtomicBoolean(false) + release-once
+            // callback shared between AllIntraProxyWorker and ProxyEglTranscoder's
+            // finally block. Guarantees neither double-release nor missed-release.
+            val released = AtomicBoolean(false)
+            val releaseLeaseOnce: () -> Unit = {
+                if (released.compareAndSet(false, true)) {
+                    lease?.let { current -> decoderPool?.release(current) }
+                }
+            }
             val transcoder =
                 ProxyEglTranscoder(
                     sourcePath = sourcePath,
@@ -78,6 +87,7 @@ class AllIntraProxyWorker(
                     cfrFps = cfrFps,
                     bitRate = bitRate,
                     outputPath = outputPath,
+                    releaseLeaseOnce = releaseLeaseOnce,
                 )
             activeTranscoder = transcoder
             try {
@@ -111,12 +121,20 @@ class AllIntraProxyWorker(
                 withContext(NonCancellable) {
                     activeTranscoder?.cancel()
                     if (transcoderStarted) {
-                        runCatching {
-                            transcoder.teardownDone.await(1_500L, TimeUnit.MILLISECONDS)
-                        }
+                        // Invoke releaseLeaseOnce() in AllIntraProxyWorker ONLY when
+                        // transcoder.teardownDone.await(1_500L ms) returns true;
+                        // otherwise rely on ProxyEglTranscoder's finally block to
+                        // invoke releaseLeaseOnce() after decoder?.release().
+                        val teardownComplete =
+                            runCatching {
+                                transcoder.teardownDone.await(1_500L, TimeUnit.MILLISECONDS)
+                            }.getOrDefault(false)
+                        if (teardownComplete) releaseLeaseOnce()
+                    } else {
+                        // Cancellation before transcoderStarted = true: the transcoder's
+                        // finally block never runs, so release the lease here.
+                        releaseLeaseOnce()
                     }
-                    lease?.let { decoderPool?.release(it) }
-                    lease = null
                     activeTranscoder = null
                 }
             }

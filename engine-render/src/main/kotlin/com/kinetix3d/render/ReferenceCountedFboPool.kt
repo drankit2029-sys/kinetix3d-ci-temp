@@ -20,6 +20,29 @@ class ReferenceCountedFboPool(
         val bytes: Long,
     )
 
+    /** FBO with a color attachment + a DEPTH16 attachment. */
+    data class DepthFboHandle(
+        val framebufferId: Int,
+        val colorTextureId: Int,
+        val depthTextureId: Int,
+        val width: Int,
+        val height: Int,
+        /** Exact VRAM: color (RGBA8=4) + depth (DEPTH16=2) per pixel. */
+        val bytes: Long,
+    )
+
+    /** WBOIT MRT: accum + revealage + DEPTH16. */
+    data class WboitMrtHandle(
+        val framebufferId: Int,
+        val accumTextureId: Int,
+        val revealageTextureId: Int,
+        val depthTextureId: Int,
+        val width: Int,
+        val height: Int,
+        /** Exact VRAM: accum(4) + revealage(4) + depth(2) per pixel. */
+        val bytes: Long,
+    )
+
     private val free = mutableListOf<Handle>()
     private val inUse = mutableSetOf<Handle>()
     private var allocatedBytes = 0L
@@ -128,8 +151,259 @@ class ReferenceCountedFboPool(
         allocatedBytes -= handle.bytes
     }
 
+    // ---- Phase 6B depth + WBOIT MRT handles ----
+
+    private val depthFree = mutableListOf<DepthFboHandle>()
+    private val depthInUse = mutableSetOf<DepthFboHandle>()
+    private val wboitFree = mutableListOf<WboitMrtHandle>()
+    private val wboitInUse = mutableSetOf<WboitMrtHandle>()
+
+    /** Acquire an RGBA8 + DEPTH16 FBO. GL_FRAMEBUFFER_COMPLETE guard. */
+    fun acquireDepth(
+        width: Int,
+        height: Int,
+    ): DepthFboHandle? {
+        if (closed || width <= 0 || height <= 0) return null
+        val bytes = width.toLong() * height.toLong() * DEPTH_FBO_BYTES_PER_PIXEL
+        depthFree.firstOrNull { it.width == width && it.height == height }?.let { h ->
+            depthFree.remove(h)
+            depthInUse.add(h)
+            return h
+        }
+        if (allocatedBytes + bytes > budgetBytes) {
+            trim()
+            if (allocatedBytes + bytes > budgetBytes) return null
+        }
+        val handle = createDepth(width, height, bytes) ?: return null
+        allocatedBytes += bytes
+        depthInUse.add(handle)
+        return handle
+    }
+
+    fun release(handle: DepthFboHandle) {
+        if (closed) return
+        if (depthInUse.remove(handle)) depthFree.add(handle)
+    }
+
+    /** Acquire a WBOIT MRT (accum + revealage + DEPTH16). GL_FRAMEBUFFER_COMPLETE guard. */
+    fun acquireWboitMrt(
+        width: Int,
+        height: Int,
+    ): WboitMrtHandle? {
+        if (closed || width <= 0 || height <= 0) return null
+        val bytes = width.toLong() * height.toLong() * WBOIT_MRT_BYTES_PER_PIXEL
+        wboitFree.firstOrNull { it.width == width && it.height == height }?.let { h ->
+            wboitFree.remove(h)
+            wboitInUse.add(h)
+            return h
+        }
+        if (allocatedBytes + bytes > budgetBytes) {
+            trim()
+            if (allocatedBytes + bytes > budgetBytes) return null
+        }
+        val handle = createWboitMrt(width, height, bytes) ?: return null
+        allocatedBytes += bytes
+        wboitInUse.add(handle)
+        return handle
+    }
+
+    fun release(handle: WboitMrtHandle) {
+        if (closed) return
+        if (wboitInUse.remove(handle)) wboitFree.add(handle)
+    }
+
+    /** Current allocated VRAM bytes (all handle types). */
+    val allocatedVramBytes: Long get() = allocatedBytes
+
+    /** Tier-3 VRAM budget in bytes (18 MB). */
+    val tier3VramBudgetBytes: Long get() = TIER3_VRAM_BUDGET_MB.toLong() * 1024L * 1024L
+
+    private fun createDepth(
+        width: Int,
+        height: Int,
+        bytes: Long,
+    ): DepthFboHandle? {
+        val framebuffers = IntArray(1)
+        val color = IntArray(1)
+        val depth = IntArray(1)
+        GLES20.glGenFramebuffers(1, framebuffers, 0)
+        GLES20.glGenTextures(1, color, 0)
+        GLES20.glGenTextures(1, depth, 0)
+        val fb = framebuffers[0]
+        val ct = color[0]
+        val dt = depth[0]
+        if (fb == 0 || ct == 0 || dt == 0) {
+            cleanup(fb, ct, dt)
+            return null
+        }
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, ct)
+        GLES20.glTexImage2D(
+            GLES20.GL_TEXTURE_2D,
+            0,
+            GLES20.GL_RGBA,
+            width,
+            height,
+            0,
+            GLES20.GL_RGBA,
+            GLES20.GL_UNSIGNED_BYTE,
+            null,
+        )
+        texParamsLinear()
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, dt)
+        GLES20.glTexImage2D(
+            GLES20.GL_TEXTURE_2D,
+            0,
+            GL_DEPTH_COMPONENT16,
+            width,
+            height,
+            0,
+            GLES20.GL_DEPTH_COMPONENT,
+            GLES20.GL_UNSIGNED_SHORT,
+            null,
+        )
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_NEAREST)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_NEAREST)
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fb)
+        GLES20.glFramebufferTexture2D(GLES20.GL_FRAMEBUFFER, GLES20.GL_COLOR_ATTACHMENT0, GLES20.GL_TEXTURE_2D, ct, 0)
+        GLES20.glFramebufferTexture2D(GLES20.GL_FRAMEBUFFER, GLES20.GL_DEPTH_ATTACHMENT, GLES20.GL_TEXTURE_2D, dt, 0)
+        val status = GLES20.glCheckFramebufferStatus(GLES20.GL_FRAMEBUFFER)
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
+        if (status !=
+            GLES20.GL_FRAMEBUFFER_COMPLETE
+        ) {
+            Log.w(TAG, "Depth FBO incomplete 0x${Integer.toHexString(status)}")
+            cleanup(fb, ct, dt)
+            return null
+        }
+        return DepthFboHandle(fb, ct, dt, width, height, bytes)
+    }
+
+    private fun createWboitMrt(
+        width: Int,
+        height: Int,
+        bytes: Long,
+    ): WboitMrtHandle? {
+        val framebuffers = IntArray(1)
+        val accum = IntArray(1)
+        val revealage = IntArray(1)
+        val depth = IntArray(1)
+        GLES20.glGenFramebuffers(1, framebuffers, 0)
+        GLES20.glGenTextures(1, accum, 0)
+        GLES20.glGenTextures(1, revealage, 0)
+        GLES20.glGenTextures(1, depth, 0)
+        val fb = framebuffers[0]
+        val at = accum[0]
+        val rt = revealage[0]
+        val dt = depth[0]
+        if (fb == 0 || at == 0 || rt == 0 || dt == 0) {
+            cleanup(fb, at, rt, dt)
+            return null
+        }
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, at)
+        GLES20.glTexImage2D(
+            GLES20.GL_TEXTURE_2D,
+            0,
+            GLES20.GL_RGBA,
+            width,
+            height,
+            0,
+            GLES20.GL_RGBA,
+            GLES20.GL_UNSIGNED_BYTE,
+            null,
+        )
+        texParamsLinear()
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, rt)
+        GLES20.glTexImage2D(
+            GLES20.GL_TEXTURE_2D,
+            0,
+            GLES20.GL_RGBA,
+            width,
+            height,
+            0,
+            GLES20.GL_RGBA,
+            GLES20.GL_UNSIGNED_BYTE,
+            null,
+        )
+        texParamsLinear()
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, dt)
+        GLES20.glTexImage2D(
+            GLES20.GL_TEXTURE_2D,
+            0,
+            GL_DEPTH_COMPONENT16,
+            width,
+            height,
+            0,
+            GLES20.GL_DEPTH_COMPONENT,
+            GLES20.GL_UNSIGNED_SHORT,
+            null,
+        )
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_NEAREST)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_NEAREST)
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fb)
+        GLES20.glFramebufferTexture2D(GLES20.GL_FRAMEBUFFER, GLES20.GL_COLOR_ATTACHMENT0, GLES20.GL_TEXTURE_2D, at, 0)
+        GLES20.glFramebufferTexture2D(GLES20.GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GLES20.GL_TEXTURE_2D, rt, 0)
+        GLES20.glFramebufferTexture2D(GLES20.GL_FRAMEBUFFER, GLES20.GL_DEPTH_ATTACHMENT, GLES20.GL_TEXTURE_2D, dt, 0)
+        // Draw buffers (GLES3.0); guard via runCatching for safety.
+        runCatching {
+            android.opengl.GLES30.glDrawBuffers(
+                2,
+                intArrayOf(GLES20.GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1),
+                0,
+            )
+        }
+        val status = GLES20.glCheckFramebufferStatus(GLES20.GL_FRAMEBUFFER)
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
+        if (status !=
+            GLES20.GL_FRAMEBUFFER_COMPLETE
+        ) {
+            Log.w(TAG, "WBOIT FBO incomplete 0x${Integer.toHexString(status)}")
+            cleanup(fb, at, rt, dt)
+            return null
+        }
+        return WboitMrtHandle(fb, at, rt, dt, width, height, bytes)
+    }
+
+    private fun texParamsLinear() {
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+    }
+
+    private fun cleanup(
+        fb: Int,
+        vararg textures: Int,
+    ) {
+        if (fb != 0) GLES20.glDeleteFramebuffers(1, intArrayOf(fb), 0)
+        val ids = textures.filter { it != 0 }.toIntArray()
+        if (ids.isNotEmpty()) GLES20.glDeleteTextures(ids.size, ids, 0)
+    }
+
     companion object {
         private const val TAG = "KinetixFboPool"
         private const val BYTES_PER_PIXEL = 4L
+
+        /** DEPTH16 = 2 bytes/px. */
+        private const val DEPTH_BYTES_PER_PIXEL = 2L
+
+        /** color RGBA8(4) + depth DEPTH16(2). */
+        private const val DEPTH_FBO_BYTES_PER_PIXEL = 4L + DEPTH_BYTES_PER_PIXEL
+
+        /** accum(4) + revealage(4) + depth(2). */
+        private const val WBOIT_MRT_BYTES_PER_PIXEL = 4L + 4L + DEPTH_BYTES_PER_PIXEL
+
+        /** GL_DEPTH_COMPONENT16 (GLES30; literal for minSdk safety). */
+        private const val GL_DEPTH_COMPONENT16: Int = 0x81A5
+
+        /** GL_COLOR_ATTACHMENT1 (GLES30; literal for minSdk safety). */
+        private const val GL_COLOR_ATTACHMENT1: Int = 0x8CE1
+
+        /** Tier-3 VRAM budget (MB). */
+        const val TIER3_VRAM_BUDGET_MB: Int = 18
+
+        /** Tier-3 VRAM budget (bytes). */
+        const val TIER3_VRAM_BUDGET_BYTES: Long = TIER3_VRAM_BUDGET_MB.toLong() * 1024L * 1024L
     }
 }

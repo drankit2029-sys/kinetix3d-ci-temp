@@ -253,8 +253,8 @@ object KinetixOperatorCatalog {
             modes =
                 listOf(
                     ModeSpec("gaussian", "Gaussian", visibleParams = listOf("radius", "quality")),
-                    ModeSpec("kawase", "Kawase Dual Filter", visibleParams = listOf("radius", "quality")),
-                    ModeSpec("bokeh_dof", "Bokeh DoF", visibleParams = listOf("radius", "quality")),
+                    ModeSpec("kawase", "Kawase Dual Filter", visibleParams = listOf("radius", "quality", "mipLevels")),
+                    ModeSpec("bokeh_dof", "Bokeh DoF", visibleParams = listOf("radius", "quality", "apertureBlades")),
                     ModeSpec("box", "Box", visibleParams = listOf("radius", "quality")),
                     ModeSpec(
                         "directional_motion",
@@ -296,6 +296,8 @@ object KinetixOperatorCatalog {
                         unit = UnitType.DEGREES,
                     ),
                     ParamSpec.IntParam("quality", "Quality", default = 2, min = 1, max = 4),
+                    ParamSpec.IntParam("mipLevels", "Mip Levels", default = 4, min = 1, max = 6),
+                    ParamSpec.FloatParam("apertureBlades", "Aperture Blades", default = 6f, min = 5f, max = 8f),
                 ),
             tiling = TilingCapability.LocalNeighborhood(0.5f),
             searchSynonyms =
@@ -323,24 +325,28 @@ object KinetixOperatorCatalog {
                     ModeSpec(
                         "optical_mip",
                         "Optical Mip-Chain",
-                        visibleParams = listOf("threshold", "intensity", "radius"),
+                        visibleParams = listOf("threshold", "intensity", "radius", "mipLevels", "tint"),
                     ),
-                    ModeSpec("saber", "Neon Saber Rim", visibleParams = listOf("threshold", "intensity", "radius")),
+                    ModeSpec(
+                        "saber",
+                        "Neon Saber Rim",
+                        visibleParams = listOf("threshold", "intensity", "radius", "tint"),
+                    ),
                     ModeSpec(
                         "outer_edge",
                         "Outer Edge Glow",
-                        visibleParams = listOf("threshold", "intensity", "radius"),
+                        visibleParams = listOf("threshold", "intensity", "radius", "tint"),
                     ),
-                    ModeSpec("inner", "Inner Glow", visibleParams = listOf("threshold", "intensity", "radius")),
+                    ModeSpec("inner", "Inner Glow", visibleParams = listOf("threshold", "intensity", "radius", "tint")),
                     ModeSpec(
                         "anamorphic_streak",
                         "Anamorphic Streak",
-                        visibleParams = listOf("threshold", "intensity", "radius"),
+                        visibleParams = listOf("threshold", "intensity", "radius", "tint"),
                     ),
                     ModeSpec(
                         "film_halation",
                         "35mm Film Halation",
-                        visibleParams = listOf("threshold", "intensity", "radius"),
+                        visibleParams = listOf("threshold", "intensity", "radius", "tint"),
                     ),
                 ),
             params =
@@ -356,6 +362,8 @@ object KinetixOperatorCatalog {
                         step = 0.001f,
                         unit = UnitType.COMP_HEIGHT_NORM,
                     ),
+                    ParamSpec.IntParam("mipLevels", "Mip Levels", default = 6, min = 2, max = 6),
+                    ParamSpec.Color4fParam("tint", "Tint", defaultR = 1f, defaultG = 1f, defaultB = 1f, defaultA = 1f),
                 ),
             tiling = TilingCapability.LocalNeighborhood(0.25f),
             searchSynonyms =
@@ -379,9 +387,37 @@ object KinetixOperatorCatalog {
             sockets = listOf(imageIn(), imageOut),
             modes =
                 listOf(
-                    ModeSpec("mirror", "Mirror", visibleParams = listOf("gridX", "gridY", "angle")),
-                    ModeSpec("repeat", "Repeat", visibleParams = listOf("gridX", "gridY", "angle")),
-                    ModeSpec("kaleidoscope", "Kaleidoscope", visibleParams = listOf("gridX", "gridY", "angle")),
+                    ModeSpec(
+                        "mirror",
+                        "Mirror",
+                        visibleParams = listOf("gridX", "gridY", "angle", "offsetVertically", "phase"),
+                    ),
+                    ModeSpec(
+                        "repeat",
+                        "Repeat",
+                        visibleParams = listOf("gridX", "gridY", "angle", "offsetVertically", "phase"),
+                    ),
+                    ModeSpec(
+                        "kaleidoscope",
+                        "Kaleidoscope",
+                        visibleParams = listOf("gridX", "gridY", "angle", "offsetVertically", "phase"),
+                        tilingOverride = TilingCapability.GlobalSpatialBarrier,
+                    ),
+                    ModeSpec(
+                        "brick",
+                        "Brick",
+                        visibleParams = listOf("gridX", "gridY", "angle", "offsetVertically", "phase"),
+                    ),
+                    ModeSpec(
+                        "hex",
+                        "Hex",
+                        visibleParams = listOf("gridX", "gridY", "angle", "offsetVertically", "phase"),
+                    ),
+                    ModeSpec(
+                        "repeater",
+                        "Repeater",
+                        visibleParams = listOf("gridX", "gridY", "angle", "offsetVertically", "phase"),
+                    ),
                 ),
             params =
                 listOf(
@@ -396,6 +432,8 @@ object KinetixOperatorCatalog {
                         step = 1f,
                         unit = UnitType.DEGREES,
                     ),
+                    ParamSpec.BoolParam("offsetVertically", "Offset Vertically", default = false),
+                    ParamSpec.FloatParam("phase", "Phase", default = 0f, min = 0f, max = 1f),
                 ),
             tiling = TilingCapability.CoordinateRemap,
             searchSynonyms = listOf("mirror tiles", "kaleidoscope", "repeat", "grid", "offset tiles"),
@@ -500,6 +538,10 @@ object KinetixOperatorCatalog {
                 listOf(
                     ModeSpec("stylize", "Stylize", visibleParams = listOf("levels", "smoothRadius")),
                     ModeSpec("posterize", "Oklab Posterize", visibleParams = listOf("levels")),
+                    ModeSpec("cel", "Cel", visibleParams = listOf("levels", "edgeThreshold")),
+                    ModeSpec("halftone", "Halftone", visibleParams = listOf("levels", "dotScale")),
+                    ModeSpec("sobel", "Sobel", visibleParams = listOf("edgeThreshold")),
+                    ModeSpec("mosaic", "Mosaic", visibleParams = listOf("dotScale")),
                 ),
             params =
                 listOf(
@@ -511,6 +553,15 @@ object KinetixOperatorCatalog {
                         min = 0f,
                         max = 0.03f,
                         step = 0.001f,
+                        unit = UnitType.COMP_HEIGHT_NORM,
+                    ),
+                    ParamSpec.FloatParam("edgeThreshold", "Edge Threshold", default = 0.2f, min = 0f, max = 1f),
+                    ParamSpec.FloatParam(
+                        "dotScale",
+                        "Dot Scale",
+                        default = 0.01f,
+                        min = 0.002f,
+                        max = 0.2f,
                         unit = UnitType.COMP_HEIGHT_NORM,
                     ),
                 ),
@@ -526,8 +577,28 @@ object KinetixOperatorCatalog {
             sockets = listOf(imageIn(), imageOut),
             modes =
                 listOf(
-                    ModeSpec("oscillate", "Oscillate", visibleParams = listOf("amplitude", "frequency", "seed")),
-                    ModeSpec("auto_shake", "Auto-Shake", visibleParams = listOf("amplitude", "frequency", "seed")),
+                    ModeSpec(
+                        "oscillate",
+                        "Oscillate",
+                        visibleParams = listOf("amplitude", "frequency", "seed", "axisLock"),
+                    ),
+                    ModeSpec(
+                        "auto_shake",
+                        "Auto-Shake",
+                        visibleParams = listOf("amplitude", "frequency", "seed", "axisLock"),
+                    ),
+                    ModeSpec(
+                        "pendulum",
+                        "Pendulum",
+                        visibleParams = listOf("amplitude", "frequency", "seed", "axisLock"),
+                    ),
+                    ModeSpec("perlin", "Perlin", visibleParams = listOf("amplitude", "frequency", "seed", "axisLock")),
+                    ModeSpec("beat", "Beat", visibleParams = listOf("amplitude", "frequency", "seed", "axisLock")),
+                    ModeSpec(
+                        "z_bounce",
+                        "Z Bounce",
+                        visibleParams = listOf("amplitude", "frequency", "seed", "axisLock"),
+                    ),
                 ),
             params =
                 listOf(
@@ -550,6 +621,7 @@ object KinetixOperatorCatalog {
                         unit = UnitType.HERTZ,
                     ),
                     ParamSpec.IntParam("seed", "Seed", default = 0, max = 9999),
+                    ParamSpec.IntParam("axisLock", "Axis Lock", default = 0, min = 0, max = 3),
                 ),
             tiling = TilingCapability.CoordinateRemap,
             searchSynonyms = listOf("shake", "handheld", "jitter", "wobble", "oscillate"),
@@ -566,6 +638,7 @@ object KinetixOperatorCatalog {
                     ModeSpec("copy_background", "Copy Background", visibleParams = listOf("blurRadius", "tint")),
                     ModeSpec("acrylic", "Acrylic", visibleParams = listOf("blurRadius", "tint")),
                     ModeSpec("loupe", "Loupe", visibleParams = listOf("blurRadius", "tint")),
+                    ModeSpec("liquid", "Liquid", visibleParams = listOf("blurRadius", "tint", "ior", "fresnel")),
                 ),
             params =
                 listOf(
@@ -579,6 +652,8 @@ object KinetixOperatorCatalog {
                         unit = UnitType.COMP_HEIGHT_NORM,
                     ),
                     ParamSpec.FloatParam("tint", "Tint", default = 0f, min = -1f, max = 1f),
+                    ParamSpec.FloatParam("ior", "IOR", default = 1.15f, min = 1.0f, max = 2.0f),
+                    ParamSpec.FloatParam("fresnel", "Fresnel", default = 0.35f, min = 0f, max = 1f),
                 ),
             tiling = TilingCapability.LocalNeighborhood(0.06f),
             readsUnderlyingComposite = true,
@@ -596,6 +671,12 @@ object KinetixOperatorCatalog {
                     ModeSpec("stroke", "Stroke", visibleParams = listOf("width", "softness", "color")),
                     ModeSpec("bevel", "Bevel", visibleParams = listOf("width", "softness", "color")),
                     ModeSpec("shadow", "Drop Shadow", visibleParams = listOf("width", "softness", "color")),
+                    ModeSpec("trim", "Trim", visibleParams = listOf("dashOffset", "width", "softness", "color")),
+                    ModeSpec(
+                        "long_shadow",
+                        "Long Shadow",
+                        visibleParams = listOf("angle", "width", "softness", "color"),
+                    ),
                 ),
             params =
                 listOf(
@@ -618,6 +699,15 @@ object KinetixOperatorCatalog {
                         unit = UnitType.COMP_HEIGHT_NORM,
                     ),
                     ParamSpec.Color4fParam("color", "Color", defaultA = 1f),
+                    ParamSpec.FloatParam("dashOffset", "Dash Offset", default = 0f, min = 0f, max = 1f),
+                    ParamSpec.FloatParam(
+                        "angle",
+                        "Angle",
+                        default = 45f,
+                        min = -180f,
+                        max = 180f,
+                        unit = UnitType.DEGREES,
+                    ),
                 ),
             tiling = TilingCapability.LocalNeighborhood(0.06f),
             searchSynonyms = listOf("stroke", "bevel", "drop shadow", "outline", "emboss"),
@@ -641,6 +731,16 @@ object KinetixOperatorCatalog {
                         "Card3D",
                         visibleParams = listOf("topLeft", "topRight", "bottomRight", "bottomLeft", "perspective"),
                     ),
+                    ModeSpec(
+                        "page_peel",
+                        "Page Peel",
+                        visibleParams = listOf("foldAngle", "foldProgress", "perspective"),
+                    ),
+                    ModeSpec(
+                        "isometric",
+                        "Isometric",
+                        visibleParams = listOf("foldAngle", "foldProgress", "perspective"),
+                    ),
                 ),
             params =
                 listOf(
@@ -649,6 +749,15 @@ object KinetixOperatorCatalog {
                     ParamSpec.Vec2Param("bottomRight", "Bottom Right", unit = UnitType.COMP_HEIGHT_NORM),
                     ParamSpec.Vec2Param("bottomLeft", "Bottom Left", unit = UnitType.COMP_HEIGHT_NORM),
                     ParamSpec.FloatParam("perspective", "Perspective", default = 0f, min = 0f, max = 1f),
+                    ParamSpec.FloatParam(
+                        "foldAngle",
+                        "Fold Angle",
+                        default = 0f,
+                        min = -180f,
+                        max = 180f,
+                        unit = UnitType.DEGREES,
+                    ),
+                    ParamSpec.FloatParam("foldProgress", "Fold Progress", default = 0f, min = 0f, max = 1f),
                 ),
             tiling = TilingCapability.CoordinateRemap,
             searchSynonyms = listOf("corner pin", "card3d", "homography", "perspective", "page peel"),
@@ -669,6 +778,9 @@ object KinetixOperatorCatalog {
                         "Chromatic Aberration",
                         visibleParams = listOf("length", "tint"),
                     ),
+                    ModeSpec("barrel", "Barrel", visibleParams = listOf("strength", "lightOrigin")),
+                    ModeSpec("fisheye", "Fisheye", visibleParams = listOf("strength", "lightOrigin")),
+                    ModeSpec("sweep", "Sweep", visibleParams = listOf("strength", "lightOrigin")),
                 ),
             params =
                 listOf(
@@ -683,6 +795,8 @@ object KinetixOperatorCatalog {
                         unit = UnitType.COMP_HEIGHT_NORM,
                     ),
                     ParamSpec.Color4fParam("tint", "Tint", defaultR = 1f, defaultG = 0.9f, defaultB = 0.7f),
+                    ParamSpec.Vec2Param("lightOrigin", "Light Origin", defaultX = 0.5f, defaultY = 0.5f),
+                    ParamSpec.FloatParam("strength", "Strength", default = 0.25f, min = -1f, max = 1f),
                 ),
             tiling = TilingCapability.GlobalSpatialBarrier,
             searchSynonyms = listOf("god rays", "light rays", "anamorphic", "flare", "chromatic aberration", "lens"),
@@ -698,6 +812,9 @@ object KinetixOperatorCatalog {
                 listOf(
                     ModeSpec("echo", "Time Echo", visibleParams = listOf("echoCount", "stepSeconds")),
                     ModeSpec("freeze", "Freeze Frame", visibleParams = listOf("stepSeconds")),
+                    ModeSpec("motion_blur", "Motion Blur", visibleParams = listOf("shutterAngle")),
+                    ModeSpec("strobe", "Strobe", visibleParams = listOf("stepSeconds")),
+                    ModeSpec("slit_scan", "Slit Scan", visibleParams = listOf("stepSeconds")),
                 ),
             params =
                 listOf(
@@ -710,6 +827,14 @@ object KinetixOperatorCatalog {
                         max = 2f,
                         step = 0.01f,
                         unit = UnitType.SECONDS,
+                    ),
+                    ParamSpec.FloatParam(
+                        "shutterAngle",
+                        "Shutter Angle",
+                        default = 180f,
+                        min = 0f,
+                        max = 360f,
+                        unit = UnitType.DEGREES,
                     ),
                 ),
             tiling = TilingCapability.PointExact,
@@ -732,6 +857,7 @@ object KinetixOperatorCatalog {
                     ModeSpec("curves", "Curves", visibleParams = listOf("contrast", "saturation")),
                     ModeSpec("lut", "3D LUT (.cube)", visibleParams = listOf("saturation")),
                     ModeSpec("hsl", "HSL Qualifier", visibleParams = listOf("saturation", "temperature")),
+                    ModeSpec("duotone", "Duotone", visibleParams = listOf("shadowColor", "highlightColor")),
                 ),
             params =
                 listOf(
@@ -747,6 +873,15 @@ object KinetixOperatorCatalog {
                     ParamSpec.FloatParam("contrast", "Contrast", default = 1f, min = 0f, max = 4f),
                     ParamSpec.FloatParam("saturation", "Saturation", default = 1f, min = 0f, max = 4f),
                     ParamSpec.FloatParam("temperature", "Temperature", default = 0f, min = -1f, max = 1f),
+                    ParamSpec.Color4fParam("shadowColor", "Shadow Color", defaultA = 1f),
+                    ParamSpec.Color4fParam(
+                        "highlightColor",
+                        "Highlight Color",
+                        defaultR = 1f,
+                        defaultG = 1f,
+                        defaultB = 1f,
+                        defaultA = 1f,
+                    ),
                 ),
             tiling = TilingCapability.PointExact,
             searchSynonyms = listOf("cdl", "curves", "lut", "hsl", "grade", "color correction", "exposure"),
@@ -771,6 +906,12 @@ object KinetixOperatorCatalog {
                         visibleParams = listOf("keyColor", "tolerance", "softness", "despill"),
                     ),
                     ModeSpec("luma", "Luma Key", visibleParams = listOf("keyColor", "tolerance", "softness")),
+                    ModeSpec("difference", "Difference", visibleParams = listOf("keyColor", "tolerance", "choke")),
+                    ModeSpec(
+                        "color_range",
+                        "Color Range",
+                        visibleParams = listOf("keyColor", "tolerance", "softness", "choke"),
+                    ),
                 ),
             params =
                 listOf(
@@ -778,6 +919,14 @@ object KinetixOperatorCatalog {
                     ParamSpec.FloatParam("tolerance", "Tolerance", default = 0.1f),
                     ParamSpec.FloatParam("softness", "Softness", default = 0.05f),
                     ParamSpec.FloatParam("despill", "Despill", default = 0.5f),
+                    ParamSpec.FloatParam(
+                        "choke",
+                        "Choke",
+                        default = 0f,
+                        min = 0f,
+                        max = 0.05f,
+                        unit = UnitType.COMP_HEIGHT_NORM,
+                    ),
                 ),
             tiling = TilingCapability.PointExact,
             searchSynonyms = listOf("chroma key", "green screen", "luma key", "despill", "polyhedral key"),
@@ -789,6 +938,24 @@ object KinetixOperatorCatalog {
             displayName = "Polygon",
             category = OperatorCategory.GEOMETRY,
             sockets = listOf(imageOut),
+            modes =
+                listOf(
+                    ModeSpec(
+                        "fill",
+                        "Fill",
+                        visibleParams = listOf("vertices", "feather", "cornerRadius", "booleanOp"),
+                    ),
+                    ModeSpec(
+                        "mask",
+                        "Mask",
+                        visibleParams = listOf("vertices", "feather", "cornerRadius", "booleanOp"),
+                    ),
+                    ModeSpec(
+                        "stroke",
+                        "Stroke",
+                        visibleParams = listOf("vertices", "feather", "cornerRadius", "strokeWidth", "booleanOp"),
+                    ),
+                ),
             params =
                 listOf(
                     ParamSpec.SplineVerticesParam("vertices", "Vertices", maxVertices = 256, closed = true),
@@ -810,9 +977,19 @@ object KinetixOperatorCatalog {
                         step = 0.001f,
                         unit = UnitType.COMP_HEIGHT_NORM,
                     ),
+                    ParamSpec.FloatParam(
+                        "strokeWidth",
+                        "Stroke Width",
+                        default = 0.01f,
+                        min = 0f,
+                        max = 0.12f,
+                        step = 0.001f,
+                        unit = UnitType.COMP_HEIGHT_NORM,
+                    ),
+                    ParamSpec.IntParam("booleanOp", "Boolean Op", default = 0, min = 0, max = 4),
                 ),
             tiling = TilingCapability.LocalNeighborhood(0.24f),
-            searchSynonyms = listOf("polygon", "mask", "shape", "bezier", "feather"),
+            searchSynonyms = listOf("polygon", "mask", "shape", "bezier", "feather", "boolean"),
         )
 
     val followPath =
@@ -821,15 +998,45 @@ object KinetixOperatorCatalog {
             displayName = "Follow Path",
             category = OperatorCategory.GEOMETRY,
             sockets = listOf(imageIn(), imageOut),
+            modes =
+                listOf(
+                    ModeSpec(
+                        "transform",
+                        "Transform",
+                        visibleParams = listOf("path", "progress", "loopMode", "orientToPath", "rotationOffset"),
+                    ),
+                    ModeSpec(
+                        "curve_deform",
+                        "Curve Deform",
+                        visibleParams = listOf("path", "progress", "loopMode", "deformStrength", "rotationOffset"),
+                    ),
+                ),
             params =
                 listOf(
                     ParamSpec.SplineVerticesParam("path", "Path", maxVertices = 256, closed = true),
                     ParamSpec.FloatParam("progress", "Progress", default = 0f, min = -10f, max = 10f, step = 0.001f),
                     ParamSpec.IntParam("loopMode", "Loop Mode", default = 0, min = 0, max = 3),
                     ParamSpec.BoolParam("orientToPath", "Orient to Path", default = true),
+                    ParamSpec.FloatParam(
+                        "deformStrength",
+                        "Deform Strength",
+                        default = 1f,
+                        min = 0f,
+                        max = 2f,
+                        step = 0.01f,
+                    ),
+                    ParamSpec.FloatParam(
+                        "rotationOffset",
+                        "Rotation Offset",
+                        default = 0f,
+                        min = -360f,
+                        max = 360f,
+                        step = 0.1f,
+                        unit = UnitType.DEGREES,
+                    ),
                 ),
             tiling = TilingCapability.CoordinateRemap,
-            searchSynonyms = listOf("follow path", "motion path", "orient", "spline"),
+            searchSynonyms = listOf("follow path", "motion path", "orient", "spline", "curve deform"),
         )
 
     val composite =
@@ -868,10 +1075,92 @@ object KinetixOperatorCatalog {
             keyer,
         )
 
+    /**
+     * 2D particle emitter. Appended to [all] only — never to [coreV100]. Text/
+     * particle payloads ride on `GraphNode.inputs`, not on params.
+     */
+    val particles2d =
+        KinetixOperatorSchema(
+            id = "kinetix.particles2d",
+            displayName = "Particles 2D",
+            category = OperatorCategory.GEOMETRY,
+            sockets = listOf(imageIn(required = false), imageOut),
+            params =
+                listOf(
+                    ParamSpec.IntParam("count", "Count", default = 2000, min = 1, max = 50_000),
+                    ParamSpec.FloatParam("birthRate", "Birth Rate", default = 100f, min = 0f, max = 10_000f),
+                    ParamSpec.FloatParam("lifetime", "Lifetime", default = 2f, min = 0.01f, max = 60f),
+                    ParamSpec.FloatParam("gravity", "Gravity", default = 9.8f, min = -100f, max = 100f),
+                    ParamSpec.FloatParam("drag", "Drag", default = 0.1f, min = 0f, max = 10f),
+                    ParamSpec.FloatParam("turbulence", "Turbulence", default = 0f, min = 0f, max = 10f),
+                    ParamSpec.FloatParam(
+                        "floorY",
+                        "Floor Y",
+                        default = 0.85f,
+                        min = 0f,
+                        max = 1f,
+                        unit = UnitType.COMP_HEIGHT_NORM,
+                    ),
+                    ParamSpec.FloatParam("restitution", "Restitution", default = 0.5f, min = 0f, max = 1f),
+                    ParamSpec.IntParam("seed", "Seed", default = 0, max = 9999),
+                ),
+            tiling = TilingCapability.GlobalSpatialBarrier,
+            searchSynonyms = listOf("particles", "particle system", "emitter", "sparkles", "confetti"),
+        )
+
+    /**
+     * 2D text operator. Appended to [all] only — never to [coreV100]. The text
+     * payload stays in `GraphNode.inputs["text"] = NodeInput.Literal(...)`.
+     */
+    val text2d =
+        KinetixOperatorSchema(
+            id = "kinetix.text2d",
+            displayName = "Text 2D",
+            category = OperatorCategory.GEOMETRY,
+            sockets = listOf(imageIn(required = false), imageOut),
+            params =
+                listOf(
+                    ParamSpec.FloatParam("fontSizeSp", "Font Size", default = 48f, min = 8f, max = 240f),
+                    ParamSpec.FloatParam("selectorStart", "Selector Start", default = 0f, min = 0f, max = 1f),
+                    ParamSpec.FloatParam("selectorEnd", "Selector End", default = 1f, min = 0f, max = 1f),
+                    ParamSpec.FloatParam(
+                        "selectorOffset",
+                        "Selector Offset",
+                        default = 0f,
+                        min = -1f,
+                        max = 1f,
+                        unit = null,
+                    ),
+                    ParamSpec.IntParam("staggerMode", "Stagger Mode", default = 0, min = 0, max = 2),
+                    ParamSpec.FloatParam("charOpacity", "Char Opacity", default = 1f, min = 0f, max = 1f),
+                    ParamSpec.FloatParam(
+                        "charOffsetY",
+                        "Char Offset Y",
+                        default = 0f,
+                        min = 0f,
+                        max = 0.5f,
+                        unit = UnitType.COMP_HEIGHT_NORM,
+                    ),
+                    ParamSpec.FloatParam("charScale", "Char Scale", default = 1f, min = 0.1f, max = 4f),
+                    ParamSpec.FloatParam(
+                        "tracking",
+                        "Tracking",
+                        default = 0f,
+                        min = 0f,
+                        max = 0.25f,
+                        unit = UnitType.COMP_HEIGHT_NORM,
+                    ),
+                ),
+            tiling = TilingCapability.PointExact,
+            searchSynonyms = listOf("text", "title", "typography", "caption", "subtitle"),
+        )
+
     /** Every schema known to the app, including group/polygon/path helpers. */
     val all: List<KinetixOperatorSchema> =
         listOf(groupInput, groupOutput, composite) + coreV100 +
-            listOf(polygon, followPath)
+            listOf(polygon, followPath, particles2d, text2d) +
+            // Phase 6B schemas — appended ONLY to `all`, never to `coreV100`.
+            Stage3DAndSimSchemas.all
 
     private val index: Map<String, KinetixOperatorSchema> = all.associateBy { it.id }
 

@@ -40,6 +40,8 @@ class ProxyEglTranscoder(
     private val cfrFps: Int,
     private val bitRate: Int,
     private val outputPath: String,
+    /** Idempotent lease release shared with AllIntraProxyWorker; called in finally after decoder?.release(). */
+    private val releaseLeaseOnce: () -> Unit = {},
 ) {
     private val cancelled = AtomicBoolean(false)
     private val frameSyncObject = Object()
@@ -421,6 +423,8 @@ class ProxyEglTranscoder(
         } finally {
             runCatching { decoder?.stop() }
             runCatching { decoder?.release() }
+            // Release the shared decoder lease strictly after decoder?.release(); idempotent.
+            runCatching { releaseLeaseOnce() }
             runCatching { encoder?.stop() }
             runCatching { encoder?.release() }
             // P1-5: delete GL resources while context is still current.

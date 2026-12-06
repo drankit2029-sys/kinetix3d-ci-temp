@@ -13,10 +13,14 @@ import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.opengl.GLES11Ext
 import android.opengl.GLES20
+import android.opengl.Matrix
+import android.os.Build
 import android.util.Log
 import android.view.Surface
+import androidx.annotation.RequiresApi
 import com.kinetix3d.media.DecoderPool
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 class MediaCodecSource(
@@ -28,6 +32,14 @@ class MediaCodecSource(
         private set
 
     override val isExternal: Boolean = true
+
+    private val frameAvailable = AtomicBoolean(false)
+
+    @Volatile
+    private var hasLatchedFrame = false
+
+    override val isFrameReady: Boolean
+        get() = hasLatchedFrame
 
     private var surfaceTexture: SurfaceTexture? = null
     private var surface: Surface? = null
@@ -70,6 +82,11 @@ class MediaCodecSource(
     private val wakeLock = Object()
     private val transform = FloatArray(16)
 
+    init {
+        // start from identity; SurfaceTexture.getTransformMatrix overwrites on first latch
+        Matrix.setIdentityM(transform, 0)
+    }
+
     override fun initialize(): Boolean {
         try {
             val file = File(path)
@@ -80,7 +97,10 @@ class MediaCodecSource(
             if (textureId == 0) return false
             configureTexture(textureId)
             val st = SurfaceTexture(textureId)
-            st.setOnFrameAvailableListener { onFrameAvailable?.invoke() }
+            st.setOnFrameAvailableListener {
+                frameAvailable.set(true)
+                onFrameAvailable?.invoke()
+            }
             surfaceTexture = st
             surface = Surface(st)
             if (decoderPool != null) {
@@ -119,7 +139,7 @@ class MediaCodecSource(
         if (playing) {
             val target = lastTargetUs
             if (target >= 0L &&
-                PlaybackSeekPolicy.needsSeek(target, decodedPtsUs, lastTargetUs, true) &&
+                PlaybackSeekPolicy.needsSeek(target, decodedPtsUs, lastTargetUs, true, eofReached = eofReached) &&
                 !PlaybackSeekPolicy.shouldSuppressSeek(target, pendingSeekTargetUs.get(), true) &&
                 (target != lastFailedSeekTargetUs || consecutiveSeekFailures < MAX_CONSECUTIVE_SEEK_FAILURES)
             ) {
@@ -133,22 +153,28 @@ class MediaCodecSource(
     override fun update(ptsUs: Long) {
         val st = surfaceTexture ?: return
         val target = ptsUs.coerceAtLeast(0L)
-        val needsSeek = PlaybackSeekPolicy.needsSeek(target, decodedPtsUs, lastTargetUs, playing)
+        val needsSeek =
+            PlaybackSeekPolicy.needsSeek(target, decodedPtsUs, lastTargetUs, playing, eofReached = eofReached)
         val suppressed = PlaybackSeekPolicy.shouldSuppressSeek(target, pendingSeekTargetUs.get(), playing)
         val retryBlocked = target == lastFailedSeekTargetUs && consecutiveSeekFailures >= MAX_CONSECUTIVE_SEEK_FAILURES
         if (needsSeek && !suppressed && !retryBlocked) {
             pendingSeekTargetUs.set(target)
             seekTargetUs.set(target)
             wake()
-        } else if (playing && decodedPtsUs >= 0L && !eofReached &&
-            target + PlaybackSeekPolicy.PLAYBACK_LEAD_US >= decodedPtsUs
+        } else if (playing && !eofReached &&
+            (decodedPtsUs < 0L || target + PlaybackSeekPolicy.PLAYBACK_LEAD_US >= decodedPtsUs)
         ) {
+            // keep the decode thread fed while playing (incl. before first frame latch)
             wake()
         }
         lastTargetUs = target
-        runCatching {
-            st.updateTexImage()
-            st.getTransformMatrix(transform)
+        // only latch a real frame when one is available; never sample an unlatched OES texture
+        if (frameAvailable.getAndSet(false)) {
+            runCatching {
+                st.updateTexImage()
+                st.getTransformMatrix(transform)
+                hasLatchedFrame = true
+            }
         }
     }
 
@@ -221,6 +247,7 @@ class MediaCodecSource(
             val mime = format.getString(MediaFormat.KEY_MIME) ?: return
             val decoder = MediaCodec.createDecoderByType(mime)
             codec = decoder
+            configureSdrTransfer(format)
             decoder.configure(format, surface, null, 0)
             decoder.start()
             ready = true
@@ -280,6 +307,18 @@ class MediaCodecSource(
                 }
             }
         }
+    }
+
+    /** On API 31+ (S) request SDR video transfer so 10-bit HDR10/HLG never produce neon/magenta/green P010 corruption. */
+    private fun configureSdrTransfer(format: MediaFormat) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            applySdrTransferRequest(format)
+        }
+    }
+
+    @RequiresApi(Build.VERSION_CODES.S)
+    private fun applySdrTransferRequest(format: MediaFormat) {
+        format.setInteger(MediaFormat.KEY_COLOR_TRANSFER_REQUEST, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
     }
 
     private fun decodeNext(

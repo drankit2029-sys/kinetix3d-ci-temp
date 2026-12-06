@@ -73,9 +73,10 @@ class StudioWindowLayoutTest {
 
     @Test
     fun `focus modes are available`() {
-        assertEquals(3, StudioFocusMode.entries.size)
+        assertEquals(4, StudioFocusMode.entries.size)
         assertEquals(StudioFocusMode.BALANCED, StudioFocusMode.valueOf("BALANCED"))
         assertEquals(StudioFocusMode.FOCUS_TIMELINE, StudioFocusMode.valueOf("FOCUS_TIMELINE"))
         assertEquals(StudioFocusMode.FOCUS_PREVIEW, StudioFocusMode.valueOf("FOCUS_PREVIEW"))
+        assertEquals(StudioFocusMode.FOCUS_DECK, StudioFocusMode.valueOf("FOCUS_DECK"))
     }
 }

@@ -6,6 +6,7 @@
 package com.kinetix3d.render
 
 import com.kinetix3d.model.NodeGraph
+import com.kinetix3d.model.PolygonShape
 import com.kinetix3d.model.ProjectState
 import com.kinetix3d.model.TransientOverrideMap
 
@@ -18,4 +19,11 @@ data class RenderTicket(
     val graph: NodeGraph = NodeGraph.passthrough(),
     val playing: Boolean = false,
     val overlayPtsUs: Long = 0L,
+    val onionSkinConfig: OnionSkinConfig = OnionSkinConfig(),
+    val loupeSpec: LoupeSpec = LoupeSpec(),
+    val polygons: Map<String, PolygonShape> = emptyMap(),
+    /** Phase 5B A/B split: compare node id (null disables split). */
+    val compareNodeId: String? = null,
+    /** Phase 5B A/B split fraction in [0,1]. */
+    val splitFraction: Float = 1f,
 )

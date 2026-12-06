@@ -19,6 +19,25 @@ import kotlin.math.roundToInt
 class DagRenderPlanner(
     private val catalog: KinetixOperatorCatalog = KinetixOperatorCatalog,
 ) {
+    companion object {
+        /** Minimum internal render scale. */
+        const val MIN_INTERNAL_SCALE: Float = 0.05f
+
+        /** Spatial apron params considered for multi-param apron resolution. */
+        val SPATIAL_APRON_KEYS: List<String> =
+            listOf(
+                "radius",
+                "blurRadius",
+                "width",
+                "softness",
+                "length",
+                "amplitude",
+                "smoothRadius",
+                "dotScale",
+                "edgeThreshold",
+            )
+    }
+
     fun plan(
         graph: NodeGraph,
         comp: CompSettings,
@@ -60,11 +79,12 @@ class DagRenderPlanner(
                     }
 
                     is TilingCapability.LocalNeighborhood -> {
-                        val actualRadius =
-                            node.params["radius"]
-                                ?.value
-                                ?.let { minOf(it, tiling.radius) }
-                                ?: tiling.radius
+                        // Phase 5B: resolve multi-param spatial apron (not just "radius")
+                        val paramRadius =
+                            SPATIAL_APRON_KEYS
+                                .mapNotNull { key -> node.params[key]?.value?.let { minOf(it, tiling.radius) } }
+                                .maxOrNull()
+                        val actualRadius = paramRadius ?: tiling.radius
                         val radiusPx = actualRadius * height
                         val expanded = upstreamDoD.expand(radiusPx)
                         Triple(expanded, expanded, false)
@@ -101,13 +121,57 @@ class DagRenderPlanner(
                 0,
                 ((finalPass.requiredRoI.width - viewport.width) / 2f).roundToInt(),
             )
-        val barrier = passes.any { it.isBarrier } || apronPx > budget.maxApronPx(export)
-        val tiles = planTiles(viewport, finalPass.requiredRoI, barrier, apronPx, budget, export)
+        // Phase 5B mip-chain footprints: kawase / optical_mip passes need extra mip pyramid memory.
+        val hasMipPyramid = passes.any { isMipPyramidPass(it) }
+        // barrier promotion: spatial barriers, apron overflow, or mip-chain passes
+        val barrier = passes.any { it.isBarrier } || apronPx > budget.maxApronPx(export) || hasMipPyramid
+
+        // ---- Phase 5B VRAM-safe internalScale ----
         val budgetBytes = budget.budgetBytes(export)
-        val reducedResolution =
-            tiles.any { tile ->
-                tile.requiredRoI.width * tile.requiredRoI.height * budget.format.bytesPerPixel > budgetBytes
+        val safeSinglePass = budget.safeSinglePassBytes(export)
+        val fullFrameBytes = width.toLong() * height.toLong() * budget.format.bytesPerPixel
+        // mip-pyramid passes need ~1/3 headroom: budgetBytes(export)/3
+        val vramLimit = if (hasMipPyramid) (budgetBytes / 3L) else safeSinglePass
+        val internalScale =
+            if (fullFrameBytes <= vramLimit || fullFrameBytes <= 0L) {
+                1f
+            } else {
+                kotlin.math
+                    .sqrt(vramLimit.toDouble() / fullFrameBytes.toDouble())
+                    .toFloat()
+                    .coerceIn(MIN_INTERNAL_SCALE, 1f)
             }
+
+        val tiles =
+            if (internalScale < 1f) {
+                // rebuild tiles against DoDRect.full(scaledW, scaledH); NEVER Viewport(...)
+                val scaledW = max(1, (width * internalScale).roundToInt())
+                val scaledH = max(1, (height * internalScale).roundToInt())
+                val scaledViewport = DoDRect.full(scaledW, scaledH)
+                val scaledFinalDoD =
+                    DoDRect(
+                        left = finalPass.requiredRoI.left * internalScale,
+                        top = finalPass.requiredRoI.top * internalScale,
+                        right = finalPass.requiredRoI.right * internalScale,
+                        bottom = finalPass.requiredRoI.bottom * internalScale,
+                    )
+                planTiles(
+                    scaledViewport,
+                    scaledFinalDoD,
+                    barrier,
+                    (apronPx * internalScale).roundToInt(),
+                    budget,
+                    export,
+                )
+            } else {
+                planTiles(viewport, finalPass.requiredRoI, barrier, apronPx, budget, export)
+            }
+
+        val reducedResolution =
+            internalScale < 1f ||
+                tiles.any { tile ->
+                    tile.requiredRoI.width * tile.requiredRoI.height * budget.format.bytesPerPixel > budgetBytes
+                }
         return RenderPlan(
             order = sort.order,
             passes = passes,
@@ -115,10 +179,20 @@ class DagRenderPlanner(
             tiles = tiles,
             format = budget.format,
             budgetBytes = budgetBytes,
-            safeSinglePassBytes = budget.safeSinglePassBytes(export),
+            safeSinglePassBytes = safeSinglePass,
             maxApronPx = budget.maxApronPx(export),
             reducedResolution = reducedResolution,
+            internalScale = internalScale,
         )
+    }
+
+    /** kawase mip pyramid or optical_mip glow. */
+    private fun isMipPyramidPass(pass: RenderPassPlan): Boolean {
+        val kawase = pass.schemaId == "kinetix.blur" && (pass.modeId ?: "gaussian") == "kawase"
+        val opticalMip =
+            pass.schemaId == "kinetix.glow" &&
+                (pass.modeId ?: "optical_mip") in setOf("optical_mip", "saber")
+        return kawase || opticalMip
     }
 
     private fun planTiles(

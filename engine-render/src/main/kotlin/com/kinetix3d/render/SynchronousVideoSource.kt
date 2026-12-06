@@ -108,6 +108,13 @@ class SynchronousVideoSource(
             }
             return
         }
+        // Reuse the already-latched frame when the target is at most one frame
+        // behind it: seeking back to a sync frame for sub-frame drift made the
+        // export decode an entire GOP per frame.
+        if (currentPtsUs >= 0L && targetUs <= currentPtsUs && currentPtsUs - targetUs <= REUSE_TOLERANCE_US) {
+            lastTargetUs = targetUs
+            return
+        }
         try {
             if (currentPtsUs < 0L || targetUs < currentPtsUs || targetUs - currentPtsUs > SEEK_THRESHOLD_US) {
                 mediaExtractor.seekTo(targetUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
@@ -220,6 +227,7 @@ class SynchronousVideoSource(
     companion object {
         private const val TAG = "KinetixSyncVideoSource"
         private const val SEEK_THRESHOLD_US = 1_000_000L
+        private const val REUSE_TOLERANCE_US = 34_000L
         private const val DEQUEUE_TIMEOUT_US = 10_000L
         private const val SEEK_TIMEOUT_NANOS = 2_000_000_000L
     }

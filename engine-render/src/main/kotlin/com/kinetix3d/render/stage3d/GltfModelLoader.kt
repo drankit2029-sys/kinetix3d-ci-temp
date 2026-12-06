@@ -1,0 +1,121 @@
+/*
+ * Kinetix3D Studio — engine-render
+ * Phase 6B Filament glTF/GLB loader (gltfio). Lazy; original-source only.
+ * [GlbValidator]: magic 0x46546C67, version 2, <= 32 MB, <= 250_000 verts.
+ */
+
+package com.kinetix3d.render.stage3d
+
+import com.google.android.filament.Engine
+import com.google.android.filament.EntityManager
+import com.google.android.filament.Scene
+import com.google.android.filament.gltfio.AssetLoader
+import com.google.android.filament.gltfio.FilamentAsset
+import com.google.android.filament.gltfio.MaterialProvider
+import com.google.android.filament.gltfio.ResourceLoader
+import com.google.android.filament.gltfio.UbershaderProvider
+import java.io.File
+import java.nio.ByteBuffer
+
+/** A loaded glTF/GLB model added to a scene. */
+data class LoadedModel(
+    val asset: FilamentAsset,
+    val renderableEntities: IntArray,
+    val boundingBoxCenter: FloatArray,
+    val boundingBoxHalfExtent: FloatArray,
+) {
+    override fun equals(other: Any?): Boolean = this === other
+
+    override fun hashCode(): Int = System.identityHashCode(this)
+}
+
+class GltfModelLoader(
+    private val engine: Engine,
+    private val materialProvider: MaterialProvider = UbershaderProvider(engine),
+    private val entityManager: EntityManager = EntityManager.get(),
+) {
+    private val assetLoader = AssetLoader(engine, materialProvider, entityManager)
+    private val resourceLoader = ResourceLoader(engine)
+    private val loaded = ArrayList<FilamentAsset>()
+
+    /** Load a validated GLB byte buffer. */
+    fun loadGlb(bytes: ByteArray): LoadedModel? {
+        val validation = GlbValidator.validate(bytes)
+        if (!validation.ok) return null
+        val buffer =
+            ByteBuffer.allocateDirect(bytes.size).order(java.nio.ByteOrder.nativeOrder()).put(bytes).apply {
+                position(0)
+            }
+        return createAsset(buffer)
+    }
+
+    /** Load + validate a GLB file from disk (original source, not proxy). */
+    fun loadGlbFile(file: File): LoadedModel? {
+        if (!file.isFile) return null
+        val bytes = file.readBytes()
+        return loadGlb(bytes)
+    }
+
+    /** Load a glTF JSON (with external resources already added to [resourceLoader]). */
+    fun loadGltf(jsonBytes: ByteArray): LoadedModel? {
+        val buffer =
+            ByteBuffer
+                .allocateDirect(
+                    jsonBytes.size,
+                ).order(java.nio.ByteOrder.nativeOrder())
+                .put(jsonBytes)
+                .apply {
+                    position(0)
+                }
+        return createAsset(buffer)
+    }
+
+    /** Add external buffer/image resource data keyed by URI. */
+    fun addResourceData(
+        uri: String,
+        data: ByteBuffer,
+    ) {
+        resourceLoader.addResourceData(uri, data)
+    }
+
+    private fun createAsset(buffer: ByteBuffer): LoadedModel? {
+        val asset = assetLoader.createAsset(buffer) ?: return null
+        resourceLoader.loadResources(asset)
+        asset.releaseSourceData()
+        loaded.add(asset)
+        val box = asset.boundingBox
+        val center = box.center
+        val half = box.halfExtent
+        return LoadedModel(
+            asset = asset,
+            renderableEntities = asset.renderableEntities,
+            boundingBoxCenter = floatArrayOf(center[0], center[1], center[2]),
+            boundingBoxHalfExtent = floatArrayOf(half[0], half[1], half[2]),
+        )
+    }
+
+    /** Add a loaded model's renderables to [scene]. */
+    fun addToScene(
+        model: LoadedModel,
+        scene: Scene,
+    ) {
+        scene.addEntities(model.renderableEntities)
+        scene.addEntity(model.asset.root)
+    }
+
+    fun removeFromScene(
+        model: LoadedModel,
+        scene: Scene,
+    ) {
+        scene.removeEntities(model.renderableEntities)
+        scene.remove(model.asset.root)
+    }
+
+    fun release() {
+        loaded.forEach { runCatching { assetLoader.destroyAsset(it) } }
+        loaded.clear()
+        runCatching { resourceLoader.destroy() }
+        runCatching { assetLoader.destroy() }
+        runCatching { materialProvider.destroy() }
+    }
+}

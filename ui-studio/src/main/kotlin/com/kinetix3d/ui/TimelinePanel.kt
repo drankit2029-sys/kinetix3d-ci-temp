@@ -86,7 +86,6 @@ import com.kinetix3d.model.PreCompClipPayload
 import com.kinetix3d.model.TextClipPayload
 import com.kinetix3d.model.TimelineMarker
 import com.kinetix3d.model.VideoClipPayload
-import com.kinetix3d.render.playback.PlaybackClock
 import com.kinetix3d.ui.theme.InkPrimary
 import com.kinetix3d.ui.theme.KinetixAmber
 import com.kinetix3d.ui.theme.KinetixCyan
@@ -262,13 +261,10 @@ fun TimelinePanel(
     val textMeasurer = rememberTextMeasurer()
     val horizontalScrollState = rememberScrollState()
     val trackVerticalScrollState = rememberScrollState()
+    // PlaybackClock + playback tick are hoisted to KinetixStudioApp; this panel keeps
+    // only a lightweight auto-scroll-only effect (no PlaybackClock ownership, KinetixRecomp == 0).
     val currentOnPlayheadChange by rememberUpdatedState(onPlayheadChange)
-    val currentOnPlayingChange by rememberUpdatedState(onPlayingChange)
-    val currentAudioPosition by rememberUpdatedState(audioPositionUs)
     val currentPlayheadUsProvider by rememberUpdatedState(playheadUsProvider)
-    val clock = remember { PlaybackClock(project.durationUs, project.fps) }
-    clock.durationUs = project.durationUs
-    clock.frameRate = project.fps
     val durationUs = project.durationUs.coerceAtLeast(1_000_000L)
     var viewportWidthPx by remember { mutableFloatStateOf(0f) }
     val timelineWidth = ((durationUs / 1_000_000f) * pxPerSecond).dp
@@ -291,34 +287,16 @@ fun TimelinePanel(
             .flatMap { it.clips.asSequence() }
             .firstOrNull { it.id == selectedClipId }
 
+    // Lightweight auto-scroll-only effect; reads current playhead without owning PlaybackClock.
     LaunchedEffect(isPlaying) {
-        if (!isPlaying) {
-            clock.pause(System.nanoTime())
-            return@LaunchedEffect
-        }
-        val startNanos = System.nanoTime()
-        clock.seekTo(currentPlayheadUsProvider(), startNanos)
-        clock.play(startNanos)
+        if (!isPlaying) return@LaunchedEffect
         while (isPlaying) {
             var scrollTarget = -1
-            withFrameNanos { frameNanos ->
-                val latestPtsUs = currentPlayheadUsProvider()
+            withFrameNanos {
+                val nextPts = currentPlayheadUsProvider()
                 val durUs = currentDurationUs
                 val tlWidthPx = currentTimelineWidthPx
                 val vpWidthPx = currentViewportWidthPx.coerceAtLeast(1f)
-                val audio = currentAudioPosition?.invoke()
-                val nextPts =
-                    if (audio != null) {
-                        // Audio is the master clock; keep the wall clock in sync for fallback.
-                        clock.seekTo(audio, frameNanos)
-                        currentOnPlayheadChange(audio)
-                        audio
-                    } else {
-                        val next = clock.framePtsUsAt(frameNanos)
-                        currentOnPlayheadChange(next)
-                        if (!clock.isPlaying) currentOnPlayingChange(false)
-                        next
-                    }
                 val playheadPx = (nextPts.toFloat() / durUs * tlWidthPx)
                 val margin = vpWidthPx * 0.2f
                 if (!horizontalScrollState.isScrollInProgress &&
@@ -549,10 +527,8 @@ fun TimelinePanel(
                                     )
                                 if (hit != null) {
                                     currentOnPlayheadChange(hit.ptsUs)
-                                    clock.seekTo(hit.ptsUs, System.nanoTime())
                                 } else {
                                     val pts = xToUs(x, currentTimelineWidthPx, currentDurationUs)
-                                    clock.seekTo(pts, System.nanoTime())
                                     currentOnPlayheadChange(pts)
                                 }
                             }
@@ -565,7 +541,6 @@ fun TimelinePanel(
                                         currentTimelineWidthPx,
                                         currentDurationUs,
                                     )
-                                clock.seekTo(pts, System.nanoTime())
                                 currentOnPlayheadChange(pts)
                             }
                         },
@@ -705,7 +680,6 @@ fun TimelinePanel(
                     inPointUs = inPointUs,
                     outPointUs = outPointUs,
                     onPlayheadChange = { pts ->
-                        clock.seekTo(pts, System.nanoTime())
                         onPlayheadChange(pts)
                     },
                     selectedClipId = selectedClipId,

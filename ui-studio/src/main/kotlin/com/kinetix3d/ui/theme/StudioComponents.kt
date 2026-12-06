@@ -235,6 +235,7 @@ fun ObsidianBottomSheet(
     show: Boolean,
     onDismiss: () -> Unit,
     title: String,
+    sheetGesturesEnabled: Boolean = true,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     if (!show) return
@@ -242,6 +243,7 @@ fun ObsidianBottomSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
+        sheetGesturesEnabled = sheetGesturesEnabled,
         containerColor = ObsidianPanel,
         contentColor = InkPrimary,
         dragHandle = {

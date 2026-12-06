@@ -1,0 +1,188 @@
+/*
+ * Kinetix3D Studio — engine-render
+ * Phase 6B Weighted-Blended Order-Independent Transparency (WBOIT) pass.
+ *
+ * Runtime-gated: `GLES32.glBlendFuncSeparatei` only when
+ * `eglCore.isEs32 && profile.supportsGles32 && profile.tier != TIER_3`
+ * (+ GL_FRAMEBUFFER_COMPLETE on the MRT target). Falls back to plain
+ * `glBlendFuncSeparate` elsewhere.
+ *
+ * Once purely GLES3 MRAA is available in GLES31, the WBOIT MRT framebuffer
+ * from [ReferenceCountedFboPool.acquireWboitMrt] is used; otherwise the pass
+ * degrades to a sorted translucent blend.
+ */
+
+package com.kinetix3d.render.stage3d
+
+import android.opengl.GLES20
+import android.opengl.GLES32
+import com.kinetix3d.model.DeviceCapabilityProfile
+import com.kinetix3d.model.HardwareTier
+import com.kinetix3d.render.EglCore
+
+class WboitPass(
+    private val eglCore: EglCore,
+    private val profile: DeviceCapabilityProfile,
+) {
+    /** One-time clear of the accum/revealage targets. */
+    fun clear(
+        framebufferId: Int,
+        width: Int,
+        height: Int,
+    ) {
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, framebufferId)
+        GLES20.glViewport(0, 0, width, height)
+        // accum = 0, revealage = 1 (fully revealing).
+        GLES20.glClearColor(0f, 0f, 0f, 1f)
+        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT or GLES20.GL_DEPTH_BUFFER_BIT)
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+    }
+
+    /** True when index-separate blending may be used. */
+    fun canUseSeparatei(): Boolean = isSeparateiSupported(eglCore, profile)
+
+    /**
+     * Set up WBOIT accumulation blending: accum = ONE/ONE, revealage =
+     * ZERO/ONE_MINUS_SRC_ALPHA (index 1), depth test on.
+     */
+    fun begin() {
+        GLES20.glEnable(GLES20.GL_DEPTH_TEST)
+        GLES20.glDepthFunc(GLES20.GL_LEQUAL)
+        GLES20.glDepthMask(false)
+        GLES20.glEnable(GLES20.GL_BLEND)
+        if (canUseSeparatei()) {
+            GLES32.glBlendFuncSeparatei(0, GLES20.GL_ONE, GLES20.GL_ONE, GLES20.GL_ONE, GLES20.GL_ONE_MINUS_SRC_ALPHA)
+            GLES32.glBlendFuncSeparatei(
+                1,
+                GLES20.GL_ZERO,
+                GLES20.GL_ONE_MINUS_SRC_ALPHA,
+                GLES20.GL_ZERO,
+                GLES20.GL_ONE_MINUS_SRC_ALPHA,
+            )
+        } else {
+            // Single-target fallback (sorted translucent blend).
+            GLES20.glBlendFuncSeparate(
+                GLES20.GL_SRC_ALPHA,
+                GLES20.GL_ONE_MINUS_SRC_ALPHA,
+                GLES20.GL_ONE,
+                GLES20.GL_ONE_MINUS_SRC_ALPHA,
+            )
+        }
+    }
+
+    /** Composite revealage: accum * (1 - revealage). */
+    fun composite(
+        accumTextureId: Int,
+        revealageTextureId: Int,
+        outputFramebufferId: Int,
+        width: Int,
+        height: Int,
+        quad: CompositeQuad = CompositeQuad(),
+    ) {
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, outputFramebufferId)
+        GLES20.glViewport(0, 0, width, height)
+        GLES20.glDisable(GLES20.GL_DEPTH_TEST)
+        GLES20.glDisable(GLES20.GL_BLEND)
+        if (quad.programId != 0) {
+            GLES20.glUseProgram(quad.programId)
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, accumTextureId)
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, revealageTextureId)
+            quad.draw()
+        }
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+    }
+
+    fun end() {
+        GLES20.glDisable(GLES20.GL_BLEND)
+        GLES20.glDepthMask(true)
+        GLES20.glDisable(GLES20.GL_DEPTH_TEST)
+    }
+
+    companion object {
+        /** The exact runtime gate for indexed separate blending. */
+        fun isSeparateiSupported(
+            eglCore: EglCore,
+            profile: DeviceCapabilityProfile,
+        ): Boolean = eglCore.isEs32 && profile.supportsGles32 && profile.tier != HardwareTier.TIER_3
+    }
+}
+
+/** Tiny full-screen quad for compositing the WBOIT targets. */
+class CompositeQuad {
+    var programId: Int = 0
+        private set
+
+    fun create(): Boolean {
+        val vs = compile(GLES20.GL_VERTEX_SHADER, VERTEX_SHADER)
+        val fs = compile(GLES20.GL_FRAGMENT_SHADER, FRAGMENT_SHADER)
+        if (vs == 0 || fs == 0) return false
+        programId = GLES20.glCreateProgram()
+        GLES20.glAttachShader(programId, vs)
+        GLES20.glAttachShader(programId, fs)
+        GLES20.glLinkProgram(programId)
+        GLES20.glDeleteShader(vs)
+        GLES20.glDeleteShader(fs)
+        val status = IntArray(1)
+        GLES20.glGetProgramiv(programId, GLES20.GL_LINK_STATUS, status, 0)
+        if (status[0] == 0) {
+            GLES20.glDeleteProgram(programId)
+            programId = 0
+            return false
+        }
+        return true
+    }
+
+    fun draw() {
+        if (programId == 0) return
+        // Fullscreen triangle without a VBO (gl_VertexID, GLES3).
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLES, 0, 3)
+    }
+
+    fun release() {
+        if (programId != 0) GLES20.glDeleteProgram(programId)
+        programId = 0
+    }
+
+    private fun compile(
+        type: Int,
+        source: String,
+    ): Int {
+        val shader = GLES20.glCreateShader(type)
+        GLES20.glShaderSource(shader, source)
+        GLES20.glCompileShader(shader)
+        val status = IntArray(1)
+        GLES20.glGetShaderiv(shader, GLES20.GL_COMPILE_STATUS, status, 0)
+        if (status[0] == 0) {
+            GLES20.glDeleteShader(shader)
+            return 0
+        }
+        return shader
+    }
+
+    companion object {
+        const val VERTEX_SHADER: String = """#version 300 es
+out vec2 vUv;
+void main() {
+  vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
+  vUv = p;
+  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+}
+"""
+
+        const val FRAGMENT_SHADER: String = """#version 300 es
+precision mediump float;
+in vec2 vUv;
+uniform sampler2D uAccum;
+uniform sampler2D uRevealage;
+out vec4 fragColor;
+void main() {
+  vec4 accum = texture(uAccum, vUv);
+  float revealage = texture(uRevealage, vUv).r;
+  vec3 color = accum.rgb / max(accum.a, 1e-5);
+  fragColor = vec4(color, 1.0 - revealage);
+}
+"""
+    }
+}

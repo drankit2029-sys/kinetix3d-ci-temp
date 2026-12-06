@@ -21,8 +21,17 @@ pub extern "system" fn Java_com_kinetix3d_media_KinetixAudioNative_abiVersion<'f
 }
 
 fn apply_gain_and_limit(buf: &mut [f32], gain: f32, limit: f32) {
+    // Normalize limit before clamping: prevent f32::clamp panic on negative
+    // or NaN limits, and default non-finite limits to 1.0.
+    let lim = if limit.is_finite() { limit.abs() } else { 1.0 };
     for sample in buf.iter_mut() {
-        *sample = (*sample * gain).clamp(-limit, limit);
+        let scaled = *sample * gain;
+        // NaN / infinite input samples are silenced; never poison output.
+        *sample = if scaled.is_finite() {
+            scaled.clamp(-lim, lim)
+        } else {
+            0.0
+        };
     }
 }
 
@@ -72,7 +81,14 @@ fn compress(
     envelope: &mut f32,
 ) {
     let ratio = ratio.max(1.0);
+    // Guard against threshold <= 0.0 / NaN causing 0.0 / 0.0 NaN poisoning.
+    let threshold = threshold.max(1e-6);
     for sample in buf.iter_mut() {
+        // Non-finite samples are silenced; never poison the envelope.
+        if !sample.is_finite() {
+            *sample = 0.0;
+            continue;
+        }
         let level = sample.abs();
         let coeff = if level > *envelope {
             coefficients.attack
@@ -299,6 +315,58 @@ mod tests {
         let mut buf = [0.25f32, -0.5, 0.9, -0.9];
         apply_gain_and_limit(&mut buf, 2.0, 1.0);
         assert_eq!(buf, [0.5, -1.0, 1.0, -1.0]);
+    }
+
+    #[test]
+    fn gain_and_limit_negative_limit_uses_absolute_value() {
+        // limit < 0.0 must not panic; clamps to |limit|.
+        let mut buf = [5.0f32, -5.0, 0.25];
+        apply_gain_and_limit(&mut buf, 1.0, -1.0);
+        assert_eq!(buf, [1.0, -1.0, 0.25]);
+        let mut buf2 = [5.0f32, -5.0];
+        apply_gain_and_limit(&mut buf2, 1.0, -2.0);
+        assert_eq!(buf2, [2.0, -2.0]);
+    }
+
+    #[test]
+    fn gain_and_limit_nan_limit_defaults_to_one() {
+        // limit = f32::NAN must not panic; uses lim = 1.0.
+        let mut buf = [5.0f32, -5.0, 0.25];
+        apply_gain_and_limit(&mut buf, 1.0, f32::NAN);
+        assert_eq!(buf, [1.0, -1.0, 0.25]);
+    }
+
+    #[test]
+    fn gain_and_limit_nan_input_sample_is_safe() {
+        let mut buf = [f32::NAN, 0.5, f32::INFINITY, f32::NEG_INFINITY];
+        apply_gain_and_limit(&mut buf, 1.0, 1.0);
+        assert!(buf.iter().all(|s| s.is_finite()), "no NaN/Inf output");
+    }
+
+    #[test]
+    fn compress_nonpositive_threshold_is_safe() {
+        // threshold <= 0.0 must not cause 0.0 / 0.0 NaN poisoning.
+        let coefficients = EnvelopeCoefficients::new(0.001, 0.1, 48_000.0);
+        for threshold in [0.0f32, -0.5, f32::NEG_INFINITY, f32::NAN] {
+            let mut envelope = 0.0f32;
+            let mut buf = vec![0.5f32; 480];
+            compress(&mut buf, threshold, 4.0, &coefficients, &mut envelope);
+            assert!(
+                buf.iter().all(|s| s.is_finite()),
+                "threshold {threshold} must not poison output"
+            );
+            assert!(envelope.is_finite());
+        }
+    }
+
+    #[test]
+    fn compress_nan_input_sample_is_safe() {
+        let coefficients = EnvelopeCoefficients::new(0.001, 0.1, 48_000.0);
+        let mut envelope = 0.0f32;
+        let mut buf = vec![0.5f32, f32::NAN, 0.5, f32::INFINITY, 0.5];
+        compress(&mut buf, 0.5, 4.0, &coefficients, &mut envelope);
+        assert!(buf.iter().all(|s| s.is_finite()), "NaN/Inf samples silenced");
+        assert!(envelope.is_finite());
     }
 
     #[test]

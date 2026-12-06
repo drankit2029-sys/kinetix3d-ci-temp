@@ -3,6 +3,12 @@
  * Hardware export: render the DAG into a MediaCodec input surface, drain the
  * encoder into a MediaMuxer, and hand the temp file to the caller for atomic
  * MediaStore publication. Runs on a dedicated thread with its own EGL context.
+ *
+ * Phase 6B adds (all backward-compatible defaulted parameters):
+ *  - multi-clip sequential decoder handoff ([SequentialClipHandoff])
+ *  - 6A OfflineAudioMixer integration with t = 0 AAC priming and an
+ *    interleaved video/audio MediaMuxer.start() barrier ([ExportMuxerGate])
+ *  - clean cancel teardown deleting partial `.tmp` files (0 leftovers)
  */
 
 package com.kinetix3d.render.export
@@ -13,9 +19,12 @@ import android.media.MediaFormat
 import android.media.MediaMuxer
 import android.util.Log
 import android.view.Surface
+import com.kinetix3d.media.AudioClipSource
 import com.kinetix3d.media.DecoderPool
+import com.kinetix3d.media.OfflineAudioMixer
 import com.kinetix3d.model.CompSettings
 import com.kinetix3d.model.DeviceCapabilityProfile
+import com.kinetix3d.model.HardwareTier
 import com.kinetix3d.model.NodeGraph
 import com.kinetix3d.render.DagRenderExecutor
 import com.kinetix3d.render.EglCore
@@ -24,13 +33,20 @@ import com.kinetix3d.render.SynchronousVideoSource
 import com.kinetix3d.render.plan.DagRenderPlanner
 import com.kinetix3d.render.plan.FboBudget
 import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.concurrent.CancellationException
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 data class ExportResult(
     val file: File,
     val frames: Int,
     val durationUs: Long,
     val mimeType: String,
+    /** Encoded audio frames muxed (0 when audio is disabled). */
+    val audioFrames: Int = 0,
 )
 
 class HardwareExportSession(
@@ -46,27 +62,57 @@ class HardwareExportSession(
     private val mimeType: String = MediaFormat.MIMETYPE_VIDEO_AVC,
     private val bitRate: Int = DEFAULT_BIT_RATE,
     private val decoderPool: DecoderPool? = null,
+    // ---- Phase 6B additions: every one has a default (backward compatible) ----
+    private val multiClipPlan: MultiClipExportPlan? = null,
+    private val audioClips: List<AudioClipSource> = emptyList(),
+    private val audioMixer: OfflineAudioMixer? = null,
+    private val audioMimeType: String = MediaFormat.MIMETYPE_AUDIO_AAC,
+    private val audioBitRate: Int = DEFAULT_AUDIO_BIT_RATE,
+    private val audioSampleRate: Int = 48_000,
+    private val audioChannels: Int = 2,
 ) {
+    /**
+     * Runs the export into a partial `.tmp` file, then atomically renames it to
+     * [outputFile]. On cancel/failure the partial file is deleted in `finally`
+     * (0 leftovers).
+     */
     fun export(
         onProgress: (Float) -> Unit = {},
         isCancelled: () -> Boolean = { false },
     ): ExportResult {
         ExportSourceGuard.validate(sourcePath, overlayPath)
+        val partial = File(outputFile.parentFile, outputFile.name + ".tmp")
+        try {
+            val result =
+                if (multiClipPlan != null) {
+                    exportMultiClip(partial, onProgress, isCancelled)
+                } else {
+                    exportSingleClip(partial, onProgress, isCancelled)
+                }
+            if (outputFile.exists()) outputFile.delete()
+            check(partial.renameTo(outputFile)) { "Failed to publish export to $outputFile" }
+            return result.copy(file = outputFile)
+        } finally {
+            // Clean cancel teardown: delete partial .tmp files (0 leftovers).
+            if (partial.exists()) partial.delete()
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Single-clip export (pre-6B behavior, preserved)
+    // ------------------------------------------------------------------
+
+    private fun exportSingleClip(
+        target: File,
+        onProgress: (Float) -> Unit,
+        isCancelled: () -> Boolean,
+    ): ExportResult {
         val width = comp.width
         val height = comp.height
         val fps = comp.fps
         val rangeUs = ExportRangePolicy.effectiveRangeUs(durationUs)
         val frameCount = ExportRangePolicy.frameCount(rangeUs, fps)
-        val format =
-            MediaFormat.createVideoFormat(mimeType, width, height).apply {
-                setInteger(
-                    MediaFormat.KEY_COLOR_FORMAT,
-                    MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface,
-                )
-                setInteger(MediaFormat.KEY_BIT_RATE, bitRate)
-                setInteger(MediaFormat.KEY_FRAME_RATE, fps.toInt().coerceAtLeast(1))
-                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-            }
+        val format = videoFormat(width, height, fps)
         val encoder = MediaCodec.createEncoderByType(mimeType)
         var inputSurface: Surface? = null
         var muxer: MediaMuxer? = null
@@ -75,6 +121,7 @@ class HardwareExportSession(
         var source: SynchronousVideoSource? = null
         var overlaySource: SynchronousVideoSource? = null
         var executor: DagRenderExecutor? = null
+        var audioTask: AudioEncodeTask? = null
         try {
             try {
                 encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
@@ -88,15 +135,20 @@ class HardwareExportSession(
             }
             inputSurface = encoder.createInputSurface()
             encoder.start()
-            outputFile.parentFile?.mkdirs()
-            val mediaMuxer =
-                MediaMuxer(outputFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            target.parentFile?.mkdirs()
+            val mediaMuxer = MediaMuxer(target.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
             muxer = mediaMuxer
+            val hasAudio = audioClips.isNotEmpty() && audioMixer != null
+            val muxState = MuxState(mediaMuxer, expectVideo = true, expectAudio = hasAudio)
+            if (hasAudio) {
+                audioTask = startAudioEncoder(mediaMuxer, muxState, rangeUs, isCancelled)
+            }
             val egl = EglCore()
             check(egl.initialize()) { "EGL initialize failed" }
             core = egl
             check(egl.createWindowSurface(inputSurface)) { "EGL encoder surface failed" }
             check(egl.makeCurrent()) { "EGL makeCurrent failed" }
+            egl.refreshGlVersion()
             val fboPool = ReferenceCountedFboPool(FboBudget.forProfile(profile).exportBudgetBytes)
             pool = fboPool
             val videoSource = SynchronousVideoSource(sourcePath, decoderPool)
@@ -114,10 +166,10 @@ class HardwareExportSession(
                     profile = profile,
                     export = true,
                 )
-            val muxerState = MuxerState()
             val info = MediaCodec.BufferInfo()
             for (frameIndex in 0 until frameCount) {
                 if (isCancelled()) throw CancellationException("Export cancelled")
+                audioTask?.throwIfFailed()
                 val relativePtsUs = ExportRangePolicy.relativePtsUs(frameIndex, fps)
                 val sourcePtsUs = startUs.coerceAtLeast(0L) + relativePtsUs
                 videoSource.update(sourcePtsUs)
@@ -136,13 +188,22 @@ class HardwareExportSession(
                 }
                 egl.setPresentationTime(relativePtsUs * 1_000L)
                 check(egl.swapBuffers()) { "eglSwapBuffers failed at frame $frameIndex" }
-                drainEncoder(encoder, mediaMuxer, info, muxerState, endOfStream = false, isCancelled = isCancelled)
+                drainEncoder(
+                    encoder,
+                    info,
+                    muxState,
+                    MuxTrackKind.VIDEO,
+                    endOfStream = false,
+                    isCancelled = isCancelled,
+                )
                 onProgress((frameIndex + 1).toFloat() / frameCount)
             }
             encoder.signalEndOfInputStream()
-            drainEncoder(encoder, mediaMuxer, info, muxerState, endOfStream = true, isCancelled = isCancelled)
-            return ExportResult(outputFile, frameCount, rangeUs, mimeType)
+            drainEncoder(encoder, info, muxState, MuxTrackKind.VIDEO, endOfStream = true, isCancelled = isCancelled)
+            val audioFrames = audioTask?.await() ?: 0
+            return ExportResult(target, frameCount, rangeUs, mimeType, audioFrames)
         } finally {
+            runCatching { audioTask?.cancel() }
             runCatching { executor?.close() }
             runCatching { overlaySource?.release() }
             runCatching { source?.release() }
@@ -156,11 +217,206 @@ class HardwareExportSession(
         }
     }
 
+    // ------------------------------------------------------------------
+    // Multi-clip export (Phase 6B)
+    // ------------------------------------------------------------------
+
+    private fun exportMultiClip(
+        target: File,
+        onProgress: (Float) -> Unit,
+        isCancelled: () -> Boolean,
+    ): ExportResult {
+        val plan = requireNotNull(multiClipPlan)
+        val width = comp.width
+        val height = comp.height
+        val fps = comp.fps
+        val rangeUs = plan.rangeUs
+        if (rangeUs <= 0L) throw IllegalArgumentException("multi-clip export range must be positive")
+        if (plan.videoSegments.isEmpty()) {
+            throw IllegalArgumentException(
+                "multi-clip plan has no video segments in range",
+            )
+        }
+        val frameCount = ExportRangePolicy.frameCount(rangeUs, fps)
+        val format = videoFormat(width, height, fps)
+        val encoder = MediaCodec.createEncoderByType(mimeType)
+        var inputSurface: Surface? = null
+        var muxer: MediaMuxer? = null
+        var core: EglCore? = null
+        var pool: ReferenceCountedFboPool? = null
+        var handoff: SequentialClipHandoff? = null
+        var executor: DagRenderExecutor? = null
+        var audioTask: AudioEncodeTask? = null
+        try {
+            try {
+                encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            } catch (throwable: Throwable) {
+                throw IllegalStateException(
+                    "Encoder does not support ${comp.width}×${comp.height}; choose a lower export resolution",
+                    throwable,
+                )
+            }
+            inputSurface = encoder.createInputSurface()
+            encoder.start()
+            target.parentFile?.mkdirs()
+            val mediaMuxer = MediaMuxer(target.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            muxer = mediaMuxer
+            val hasAudio = audioClips.isNotEmpty() && audioMixer != null
+            val muxState = MuxState(mediaMuxer, expectVideo = true, expectAudio = hasAudio)
+            if (hasAudio) {
+                audioTask = startAudioEncoder(mediaMuxer, muxState, rangeUs, isCancelled)
+            }
+            val egl = EglCore()
+            check(egl.initialize()) { "EGL initialize failed" }
+            core = egl
+            check(egl.createWindowSurface(inputSurface)) { "EGL encoder surface failed" }
+            check(egl.makeCurrent()) { "EGL makeCurrent failed" }
+            egl.refreshGlVersion()
+            val fboPool = ReferenceCountedFboPool(FboBudget.forProfile(profile).exportBudgetBytes)
+            pool = fboPool
+            val sequential = SequentialClipHandoff(decoderPool)
+            handoff = sequential
+            // Two texture slots: primary + transition overlay.
+            val primarySlot = sequential.slot(0)
+            val secondarySlot = sequential.slot(1)
+            val dag = DagRenderExecutor(fboPool, primarySlot, secondarySlot)
+            executor = dag
+            check(dag.initialize()) { "DAG executor initialization failed" }
+            val renderPlan =
+                DagRenderPlanner().plan(
+                    graph = graph,
+                    comp = comp,
+                    previewScale = 1f,
+                    profile = profile,
+                    export = true,
+                )
+            val info = MediaCodec.BufferInfo()
+            for (frameIndex in 0 until frameCount) {
+                if (isCancelled()) throw CancellationException("Export cancelled")
+                audioTask?.throwIfFailed()
+                val outputUs = ExportRangePolicy.relativePtsUs(frameIndex, fps)
+                val active = MultiClipExportTimeline.activeSegmentsAt(plan, outputUs)
+                if (active.isEmpty()) {
+                    // Gap in the timeline: advance the encoder with a cleared frame.
+                    egl.setPresentationTime(outputUs * 1_000L)
+                    check(egl.swapBuffers()) { "eglSwapBuffers failed at frame $frameIndex" }
+                    drainEncoder(
+                        encoder,
+                        info,
+                        muxState,
+                        MuxTrackKind.VIDEO,
+                        endOfStream = false,
+                        isCancelled = isCancelled,
+                    )
+                    onProgress((frameIndex + 1).toFloat() / frameCount)
+                    continue
+                }
+                val transition = plan.transitions.any { outputUs in it.outputStartUs until it.outputEndUs }
+                sequential.setMaxForTier(profile.tier, transition)
+                val primary = active[0]
+                val secondary = if (transition) active.getOrNull(1) else null
+
+                // Sequential handoff: outgoing decoders released before opening.
+                check(sequential.request(0, primary.sourcePath)) {
+                    "Failed to open primary export decoder for ${primary.clipId}"
+                }
+                if (secondary != null) {
+                    check(sequential.request(1, secondary.sourcePath)) {
+                        "Failed to open transition export decoder for ${secondary.clipId}"
+                    }
+                } else {
+                    sequential.request(1, null)
+                }
+
+                val primarySourcePtsUs = MultiClipExportTimeline.sourcePtsUsAt(primary, outputUs)
+                val secondarySourcePtsUs = secondary?.let { MultiClipExportTimeline.sourcePtsUsAt(it, outputUs) }
+                check(
+                    dag.render(
+                        plan = renderPlan,
+                        graph = graph,
+                        windowWidth = width,
+                        windowHeight = height,
+                        ptsUs = primarySourcePtsUs,
+                        playing = false,
+                        overlayPtsUs = secondarySourcePtsUs ?: primarySourcePtsUs,
+                    ),
+                ) {
+                    "DAG render failed at frame $frameIndex"
+                }
+                egl.setPresentationTime(outputUs * 1_000L)
+                check(egl.swapBuffers()) { "eglSwapBuffers failed at frame $frameIndex" }
+                drainEncoder(
+                    encoder,
+                    info,
+                    muxState,
+                    MuxTrackKind.VIDEO,
+                    endOfStream = false,
+                    isCancelled = isCancelled,
+                )
+                onProgress((frameIndex + 1).toFloat() / frameCount)
+            }
+            encoder.signalEndOfInputStream()
+            drainEncoder(encoder, info, muxState, MuxTrackKind.VIDEO, endOfStream = true, isCancelled = isCancelled)
+            val audioFrames = audioTask?.await() ?: 0
+            return ExportResult(target, frameCount, rangeUs, mimeType, audioFrames)
+        } finally {
+            runCatching { audioTask?.cancel() }
+            runCatching { executor?.close() }
+            runCatching { handoff?.close() }
+            runCatching { pool?.close() }
+            runCatching { core?.destroy() }
+            runCatching { encoder.stop() }
+            runCatching { encoder.release() }
+            runCatching { inputSurface?.release() }
+            runCatching { muxer?.stop() }
+            runCatching { muxer?.release() }
+        }
+    }
+
+    private fun videoFormat(
+        width: Int,
+        height: Int,
+        fps: Double,
+    ): MediaFormat =
+        MediaFormat.createVideoFormat(mimeType, width, height).apply {
+            setInteger(
+                MediaFormat.KEY_COLOR_FORMAT,
+                MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface,
+            )
+            setInteger(MediaFormat.KEY_BIT_RATE, bitRate)
+            setInteger(MediaFormat.KEY_FRAME_RATE, fps.toInt().coerceAtLeast(1))
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+        }
+
+    // ------------------------------------------------------------------
+    // Shared muxer barrier + encoder drain
+    // ------------------------------------------------------------------
+
+    /** Shared video/audio muxer state guarded by [lock]. */
+    private class MuxState(
+        val muxer: MediaMuxer,
+        expectVideo: Boolean,
+        expectAudio: Boolean,
+    ) {
+        val lock = ReentrantLock()
+        val condition = lock.newCondition()
+        val gate = ExportMuxerGate().apply { expect(expectVideo, expectAudio) }
+        var videoLastPtsUs: Long = Long.MIN_VALUE
+        var audioLastPtsUs: Long = Long.MIN_VALUE
+        var videoSamples: Int = 0
+        var audioSamples: Int = 0
+    }
+
+    /**
+     * Drain one encoder into [state]'s muxer, participating in the interleaved
+     * start barrier: the muxer starts only once every expected track has been
+     * added.
+     */
     private fun drainEncoder(
         encoder: MediaCodec,
-        muxer: MediaMuxer,
         info: MediaCodec.BufferInfo,
-        state: MuxerState,
+        state: MuxState,
+        kind: MuxTrackKind,
         endOfStream: Boolean,
         isCancelled: () -> Boolean,
     ) {
@@ -178,10 +434,16 @@ class HardwareExportSession(
                 }
 
                 outputIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                    if (!state.started) {
-                        state.trackIndex = muxer.addTrack(encoder.outputFormat)
-                        muxer.start()
-                        state.started = true
+                    state.lock.withLock {
+                        if (!state.gate.hasTrack(kind)) {
+                            val track = state.muxer.addTrack(encoder.outputFormat)
+                            val decision = state.gate.onTrackAdded(kind, track)
+                            if (decision == MuxerStartDecision.START) {
+                                state.muxer.start()
+                                state.gate.markStarted()
+                            }
+                            state.condition.signalAll()
+                        }
                     }
                 }
 
@@ -191,18 +453,8 @@ class HardwareExportSession(
                         if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) {
                             info.size = 0
                         }
-                        if (info.size > 0 && state.started) {
-                            buffer.position(info.offset)
-                            buffer.limit(info.offset + info.size)
-                            val candidate = info.presentationTimeUs
-                            val monoPtsUs = if (state.lastMuxedPtsUs == Long.MIN_VALUE) {
-                                candidate.coerceAtLeast(0L)
-                            } else {
-                                maxOf(candidate, state.lastMuxedPtsUs + 1L)
-                            }
-                            info.presentationTimeUs = monoPtsUs
-                            state.lastMuxedPtsUs = monoPtsUs
-                            muxer.writeSampleData(state.trackIndex, buffer, info)
+                        if (info.size > 0) {
+                            writeMuxedSample(state, kind, buffer, info)
                         }
                     }
                     encoder.releaseOutputBuffer(outputIndex, false)
@@ -212,16 +464,256 @@ class HardwareExportSession(
         }
     }
 
-    private class MuxerState {
-        var trackIndex = -1
-        var started = false
-        var lastMuxedPtsUs: Long = Long.MIN_VALUE
+    /** Write one encoded sample once its track is started; bounded wait on the barrier. */
+    private fun writeMuxedSample(
+        state: MuxState,
+        kind: MuxTrackKind,
+        buffer: ByteBuffer,
+        info: MediaCodec.BufferInfo,
+    ) {
+        state.lock.withLock {
+            val waitDeadline = System.nanoTime() + MUXER_START_WAIT_MS * 1_000_000L
+            while (!state.gate.canWrite(kind) && System.nanoTime() < waitDeadline) {
+                // If the other expected track never arrives, start with what we have.
+                if (!state.gate.isStarted() && state.gate.hasTrack(kind) &&
+                    state.gate.trackIndex(otherKind(kind)) < 0
+                ) {
+                    // Allow a start once the wait expires (handled below).
+                }
+                state.condition.await(20L, TimeUnit.MILLISECONDS)
+            }
+            if (!state.gate.canWrite(kind)) {
+                if (!state.gate.isStarted() && state.gate.hasTrack(kind)) {
+                    // Fallback: start with the present tracks to avoid deadlock.
+                    state.muxer.start()
+                    state.gate.markStarted()
+                    state.condition.signalAll()
+                }
+            }
+            if (!state.gate.canWrite(kind)) return
+            buffer.position(info.offset)
+            buffer.limit(info.offset + info.size)
+            val lastPts = if (kind == MuxTrackKind.VIDEO) state.videoLastPtsUs else state.audioLastPtsUs
+            val candidate =
+                if (kind == MuxTrackKind.AUDIO) {
+                    AacPriming.adjustedOutputPtsUs(info.presentationTimeUs, audioSampleRate, lastPts)
+                } else {
+                    if (lastPts ==
+                        Long.MIN_VALUE
+                    ) {
+                        info.presentationTimeUs.coerceAtLeast(0L)
+                    } else {
+                        maxOf(
+                            info.presentationTimeUs,
+                            lastPts + 1L,
+                        )
+                    }
+                }
+            info.presentationTimeUs = candidate
+            if (kind == MuxTrackKind.VIDEO) {
+                state.videoLastPtsUs = candidate
+                state.videoSamples++
+            } else {
+                state.audioLastPtsUs = candidate
+                state.audioSamples++
+            }
+            state.muxer.writeSampleData(state.gate.trackIndex(kind), buffer, info)
+        }
+    }
+
+    private fun otherKind(kind: MuxTrackKind): MuxTrackKind =
+        if (kind == MuxTrackKind.VIDEO) MuxTrackKind.AUDIO else MuxTrackKind.VIDEO
+
+    // ------------------------------------------------------------------
+    // Audio encoding (6A OfflineAudioMixer -> AAC, t = 0 priming)
+    // ------------------------------------------------------------------
+
+    /** Background AAC encoder fed by [OfflineAudioMixer.mix]. */
+    private inner class AudioEncodeTask(
+        private val encoder: MediaCodec,
+    ) {
+        var thread: Thread? = null
+
+        var drainThread: Thread? = null
+
+        @Volatile private var failure: Throwable? = null
+
+        @Volatile private var framesEncoded: Int = 0
+
+        @Volatile private var cancelled = false
+
+        fun setFailure(t: Throwable) {
+            failure = t
+        }
+
+        fun addFrames(n: Int) {
+            framesEncoded += n
+        }
+
+        fun isCancelled(): Boolean = cancelled
+
+        fun throwIfFailed() {
+            failure?.let { throw IllegalStateException("Audio export failed", it) }
+        }
+
+        fun await(): Int {
+            thread?.join(AUDIO_ENCODE_JOIN_TIMEOUT_MS)
+            drainThread?.join(AUDIO_ENCODE_JOIN_TIMEOUT_MS)
+            throwIfFailed()
+            // Never silently degrade to a video-only mux: a live thread here means
+            // the encoder deadlocked or timed out mid-stream.
+            check(thread?.isAlive != true && drainThread?.isAlive != true) { "Audio encode timed out" }
+            return framesEncoded
+        }
+
+        fun cancel() {
+            cancelled = true
+            thread?.interrupt()
+            drainThread?.interrupt()
+            runCatching { thread?.join(1_000L) }
+            runCatching { encoder.stop() }
+            runCatching { encoder.release() }
+        }
+    }
+
+    private fun startAudioEncoder(
+        muxer: MediaMuxer,
+        state: MuxState,
+        rangeUs: Long,
+        isCancelled: () -> Boolean,
+    ): AudioEncodeTask {
+        val mixer = requireNotNull(audioMixer)
+        val format =
+            MediaFormat.createAudioFormat(audioMimeType, audioSampleRate, audioChannels).apply {
+                setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
+                setInteger(MediaFormat.KEY_BIT_RATE, audioBitRate)
+                setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, AUDIO_MAX_INPUT_SIZE)
+            }
+        val encoder = MediaCodec.createEncoderByType(audioMimeType)
+        encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        encoder.start()
+        val task = AudioEncodeTask(encoder)
+        // Dedicated drain thread: MediaCodec encoders need concurrent output draining
+        // while PCM is fed, otherwise the output queue fills, input buffers never free
+        // up, and feeding deadlocks (previously surfacing as a silent video-only mux
+        // after the 60 s join timeout).
+        val drainThread =
+            Thread({
+                val info = MediaCodec.BufferInfo()
+                try {
+                    while (!task.isCancelled()) {
+                        val index = encoder.dequeueOutputBuffer(info, EOS_TIMEOUT_US)
+                        when {
+                            index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                                state.lock.withLock {
+                                    if (!state.gate.hasTrack(MuxTrackKind.AUDIO) && !state.gate.isStarted()) {
+                                        val track = state.muxer.addTrack(encoder.outputFormat)
+                                        val decision = state.gate.onTrackAdded(MuxTrackKind.AUDIO, track)
+                                        if (decision == MuxerStartDecision.START) {
+                                            state.muxer.start()
+                                            state.gate.markStarted()
+                                        }
+                                        state.condition.signalAll()
+                                    }
+                                }
+                            }
+
+                            index >= 0 -> {
+                                val buffer = encoder.getOutputBuffer(index)
+                                if (buffer != null) {
+                                    if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) info.size = 0
+                                    if (info.size > 0) writeMuxedSample(state, MuxTrackKind.AUDIO, buffer, info)
+                                }
+                                encoder.releaseOutputBuffer(index, false)
+                                if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) return@Thread
+                            }
+                        }
+                    }
+                } catch (throwable: Throwable) {
+                    if (!task.isCancelled()) task.setFailure(throwable)
+                }
+            }, "kinetix-audio-drain")
+        task.drainThread = drainThread
+        drainThread.start()
+        val thread =
+            Thread({
+                try {
+                    var fedFrames = 0
+                    mixer.mix(audioClips, startUs.coerceAtLeast(0L), rangeUs) { block ->
+                        if (task.isCancelled() || isCancelled()) throw CancellationException("Export cancelled")
+                        fedFrames += feedAudioBlock(encoder, block, fedFrames, task)
+                    }
+                    queueAudioEos(encoder)
+                } catch (throwable: Throwable) {
+                    if (!task.isCancelled()) task.setFailure(throwable)
+                }
+            }, "kinetix-audio-export")
+        task.thread = thread
+        thread.start()
+        return task
+    }
+
+    /** Feed one interleaved stereo float block; returns frames consumed. */
+    private fun feedAudioBlock(
+        encoder: MediaCodec,
+        block: FloatArray,
+        fedFrames: Int,
+        task: AudioEncodeTask,
+    ): Int {
+        val channels = audioChannels.coerceAtLeast(1)
+        val frames = block.size / channels
+        if (frames == 0) return 0
+        val pcm = ByteBuffer.allocateDirect(frames * channels * 2).order(ByteOrder.nativeOrder())
+        for (sample in block) {
+            val clamped = sample.coerceIn(-1f, 1f)
+            pcm.putShort((clamped * 32767f).toInt().toShort())
+        }
+        pcm.flip()
+
+        var queued = 0
+        val ptsUs = AacPriming.inputPtsUs(fedFrames, audioSampleRate)
+        while (queued < pcm.limit()) {
+            if (task.isCancelled()) throw CancellationException("Export cancelled")
+            val index = encoder.dequeueInputBuffer(INPUT_TIMEOUT_US)
+            if (index >= 0) {
+                val input = encoder.getInputBuffer(index) ?: continue
+                input.clear()
+                val chunk = minOf(input.remaining(), pcm.limit() - queued)
+                val slice =
+                    pcm.duplicate().apply {
+                        position(queued)
+                        limit(queued + chunk)
+                    }
+                input.put(slice)
+                encoder.queueInputBuffer(index, 0, chunk, ptsUs, 0)
+                queued += chunk
+            }
+        }
+        task.addFrames(frames)
+        return frames
+    }
+
+    private fun queueAudioEos(encoder: MediaCodec) {
+        val deadline = System.nanoTime() + EOS_DRAIN_TIMEOUT_MS * 1_000_000L
+        while (System.nanoTime() < deadline) {
+            val index = encoder.dequeueInputBuffer(INPUT_TIMEOUT_US)
+            if (index >= 0) {
+                encoder.queueInputBuffer(index, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                return
+            }
+        }
+        throw IllegalStateException("Audio encoder EOS queue timed out")
     }
 
     companion object {
         private const val TAG = "KinetixExport"
         private const val DEFAULT_BIT_RATE = 12_000_000
+        private const val DEFAULT_AUDIO_BIT_RATE = 192_000
         private const val EOS_TIMEOUT_US = 10_000L
+        private const val INPUT_TIMEOUT_US = 10_000L
         private const val EOS_DRAIN_TIMEOUT_MS = 10_000L
+        private const val AUDIO_ENCODE_JOIN_TIMEOUT_MS = 60_000L
+        private const val AUDIO_MAX_INPUT_SIZE = 16_384
+        private const val MUXER_START_WAIT_MS = 2_000L
     }
 }

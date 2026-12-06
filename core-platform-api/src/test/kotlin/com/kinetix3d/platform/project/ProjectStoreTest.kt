@@ -154,4 +154,105 @@ class ProjectStoreTest {
             val base = state()
             assertEquals(base, store.recover(base))
         }
+
+    // ------------------------------------------------------------------
+    // loadResult(): NotFound / Loaded / Corrupt + .kproj.corrupt backup
+    // ------------------------------------------------------------------
+    @Test
+    fun `loadResult returns NotFound when no snapshot`() =
+        withTempDir { directory ->
+            val store = ProjectStore(directory, InMemoryWalJournal(), "demo")
+            assertEquals(LoadResult.NotFound, store.loadResult())
+        }
+
+    @Test
+    fun `loadResult returns Loaded when snapshot valid`() =
+        withTempDir { directory ->
+            val store = ProjectStore(directory, InMemoryWalJournal(), "demo")
+            val saved = state()
+            store.save(saved)
+            val result = store.loadResult()
+            assertTrue(result is LoadResult.Loaded, "Loaded: $result")
+            assertEquals(saved, (result as LoadResult.Loaded).state)
+        }
+
+    @Test
+    fun `loadResult returns Corrupt and creates kproj_corrupt backup`() =
+        withTempDir { directory ->
+            val store = ProjectStore(directory, InMemoryWalJournal(), "demo")
+            val kproj = File(directory, "demo.kproj")
+            kproj.parentFile?.mkdirs()
+            kproj.writeBytes(byteArrayOf(0x00, 0x01, 0x02, 0x03, 0x04, 0x05)) // not a project
+
+            val result = store.loadResult()
+            assertTrue(result is LoadResult.Corrupt, "Corrupt: $result")
+            result as LoadResult.Corrupt
+            // backup name <name>.kproj.corrupt
+            assertEquals(File(directory, "demo.kproj.corrupt").absolutePath, result.backupFile.absolutePath)
+            assertTrue(result.backupFile.isFile, ".kproj.corrupt backup created")
+            // original corrupt .kproj renamed aside (no silent overwrite)
+            assertTrue(!kproj.exists() || kproj.readBytes().isEmpty(), "corrupt kproj renamed")
+            assertTrue(
+                result.cause.message
+                    .orEmpty()
+                    .isNotEmpty() ||
+                    result.cause.javaClass.simpleName
+                        .isNotEmpty(),
+            )
+        }
+
+    // ------------------------------------------------------------------
+    // WAL checkpoint truncation after recordSnapshot / recordClipSplit / recordClipDelete
+    // ------------------------------------------------------------------
+    private suspend fun seedApplied(
+        wal: InMemoryWalJournal,
+        count: Int,
+    ) {
+        repeat(count) { wal.append(ProjectMutationCodec.replaceState(state())) }
+        wal.markApplied(count.toLong())
+    }
+
+    @Test
+    fun `recordSnapshot marks applied and checkpoints WAL truncation`() =
+        withTempDir { directory ->
+            val wal = InMemoryWalJournal()
+            seedApplied(wal, 100)
+            val store = ProjectStore(directory, wal, "demo")
+            val seq = store.recordSnapshot(state(outUs = 1_500_000L))
+            assertEquals(wal.lastAppliedSeq(), seq, "markApplied(seq) after save")
+            assertTrue(wal.readRecordsFrom(wal.lastAppliedSeq()).isEmpty(), "no unapplied after checkpoint")
+            // checkpoint truncation: retention bounded
+            assertTrue(wal.readRecordsFrom(0).size <= 65, "WAL truncated to KEEP_LAST: ${wal.readRecordsFrom(0).size}")
+        }
+
+    @Test
+    fun `recordClipSplit marks applied and checkpoints WAL truncation`() =
+        withTempDir { directory ->
+            val wal = InMemoryWalJournal()
+            seedApplied(wal, 100)
+            val store = ProjectStore(directory, wal, "demo")
+            val base = state()
+            val clip = base.activeComposition().clips.getValue("clip-1")
+            val seq =
+                store.recordClipSplit(
+                    base,
+                    clip.copy(timelineOutUs = 1_000_000L),
+                    clip.copy(clipId = "clip-2", timelineInUs = 1_000_000L, timelineOutUs = 2_000_000L),
+                )
+            assertEquals(wal.lastAppliedSeq(), seq, "markApplied(seq) after save")
+            assertTrue(wal.readRecordsFrom(wal.lastAppliedSeq()).isEmpty())
+            assertTrue(wal.readRecordsFrom(0).size <= 65, "WAL truncated: ${wal.readRecordsFrom(0).size}")
+        }
+
+    @Test
+    fun `recordClipDelete marks applied and checkpoints WAL truncation`() =
+        withTempDir { directory ->
+            val wal = InMemoryWalJournal()
+            seedApplied(wal, 100)
+            val store = ProjectStore(directory, wal, "demo")
+            val seq = store.recordClipDelete(state(), "clip-1")
+            assertEquals(wal.lastAppliedSeq(), seq, "markApplied(seq) after save")
+            assertTrue(wal.readRecordsFrom(wal.lastAppliedSeq()).isEmpty())
+            assertTrue(wal.readRecordsFrom(0).size <= 65, "WAL truncated: ${wal.readRecordsFrom(0).size}")
+        }
 }
