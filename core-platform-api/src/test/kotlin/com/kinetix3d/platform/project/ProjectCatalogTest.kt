@@ -69,4 +69,22 @@ class ProjectCatalogTest {
         val directory = File("/tmp/kinetix-missing-${System.nanoTime()}")
         assertTrue(ProjectCatalog(directory).list().isEmpty())
     }
+
+    @Test
+    fun `atomic create writes cleanly with zero leftover tmp files`() {
+        val directory = Files.createTempDirectory("kproj-catalog").toFile()
+        try {
+            val catalog = ProjectCatalog(directory)
+            catalog.create("alpha", state("alpha"))
+            val file = File(directory, "alpha.kproj")
+            assertTrue(file.isFile, "created kproj exists")
+            // decodable
+            assertEquals("alpha", catalog.list().first().projectId)
+            // zero leftover .tmp files
+            val leftovers = directory.listFiles()?.filter { it.name.endsWith(".tmp") } ?: emptyList()
+            assertEquals(emptyList(), leftovers, "no leftover .tmp files: $leftovers")
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
 }

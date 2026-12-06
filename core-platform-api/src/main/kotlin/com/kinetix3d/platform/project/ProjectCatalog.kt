@@ -8,6 +8,10 @@ package com.kinetix3d.platform.project
 import com.kinetix3d.model.ProjectFileCodec
 import com.kinetix3d.model.ProjectState
 import java.io.File
+import java.io.FileOutputStream
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 
 data class ProjectSummary(
     val projectId: String,
@@ -43,7 +47,17 @@ class ProjectCatalog(
     ): ProjectSummary {
         directory.mkdirs()
         val file = File(directory, "$projectId.kproj")
-        file.writeBytes(ProjectFileCodec.encode(state))
+        val tmp = File(directory, "$projectId.kproj.tmp")
+        // Atomic create: write tmp + fd.sync + atomic move; clean tmp in finally.
+        try {
+            FileOutputStream(tmp).use { out ->
+                out.write(ProjectFileCodec.encode(state))
+                out.fd.sync()
+            }
+            publish(tmp, file)
+        } finally {
+            runCatching { if (tmp.exists()) tmp.delete() }
+        }
         return ProjectSummary(
             projectId = projectId,
             displayName = state.activeComposition().name,
@@ -51,5 +65,28 @@ class ProjectCatalog(
             modifiedMs = file.lastModified(),
             sizeBytes = file.length(),
         )
+    }
+
+    private fun publish(
+        source: File,
+        target: File,
+    ) {
+        try {
+            Files.move(
+                source.toPath(),
+                target.toPath(),
+                StandardCopyOption.ATOMIC_MOVE,
+                StandardCopyOption.REPLACE_EXISTING,
+            )
+        } catch (_: AtomicMoveNotSupportedException) {
+            try {
+                Files.move(source.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            } catch (_: Throwable) {
+                if (target.exists() && !target.delete()) {
+                    error("Failed to replace ${target.name}")
+                }
+                check(source.renameTo(target)) { "Failed to publish ${target.name}" }
+            }
+        }
     }
 }
