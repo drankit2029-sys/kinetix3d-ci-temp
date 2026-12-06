@@ -552,7 +552,6 @@ fun KinetixStudioApp(
         playheadUsState.longValue = ptsUs
         playbackClock.seekTo(ptsUs, System.nanoTime())
     }
-    val currentOnPlayheadChange by rememberUpdatedState(onPlayheadChange)
     LaunchedEffect(isPlaying) {
         if (!isPlaying) {
             playbackClock.pause(System.nanoTime())
@@ -566,12 +565,15 @@ fun KinetixStudioApp(
                 val audio = currentAudioPositionUsProvider()
                 val nextPts =
                     if (audio != null) {
-                        // Audio is the master clock; wall clock re-synced via onPlayheadChange.
+                        // Audio is the master clock; re-sync wall clock to audio only.
+                        playbackClock.seekTo(audio, frameNanos)
                         audio
                     } else {
+                        // Wall-clock branch: read the monotonic clock; NEVER seekTo/reset it here.
                         playbackClock.framePtsUsAt(frameNanos)
                     }
-                currentOnPlayheadChange(nextPts)
+                // Drive playhead directly; onPlayheadChange + seekTo are reserved for user scrubs/keyboard seeks.
+                playheadUsState.longValue = nextPts
                 if (audio == null && !playbackClock.isPlaying) {
                     isPlaying = false
                 }
@@ -2535,7 +2537,7 @@ fun KinetixStudioApp(
                     )
                     PolygonPenOverlay(
                         modifier = Modifier.matchParentSize(),
-                        enabled = polygonPenEnabled,
+                        enabled = polygonPenEnabled && !previewFullscreen,
                         onContourChanged = { _, _ -> },
                     )
                     if (!previewFullscreen) {

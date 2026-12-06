@@ -109,4 +109,42 @@ class PlaybackClockTest {
         clock.durationUs = 4_000_000L
         assertEquals(4_000_000L, clock.ptsUsAt(0L))
     }
+
+    @Test
+    fun framePtsUsAtAdvancesMonotonicallyAcross120HzTicksFor60And30Fps() {
+        // 120 Hz frame callback: consecutive ticks every 8.33 ms.
+        val tickNanos = 8_330_000L
+        val ticksPerSecond = 120
+        for (fps in listOf(60.0, 30.0)) {
+            val clock = PlaybackClock(durationUs = 10_000_000L, frameRate = fps)
+            clock.play(nowNanos = 0L)
+
+            val ptsValues = ArrayList<Long>(ticksPerSecond)
+            var frameNanos = 0L
+            repeat(ticksPerSecond) {
+                ptsValues += clock.framePtsUsAt(frameNanos)
+                frameNanos += tickNanos
+            }
+
+            // Monotonic: consecutive 120 Hz ticks never move the playhead backwards.
+            for (i in 1 until ptsValues.size) {
+                assertTrue(
+                    ptsValues[i] >= ptsValues[i - 1],
+                    "fps=$fps regressed at tick $i: ${ptsValues[i - 1]} -> ${ptsValues[i]}",
+                )
+            }
+            // Advances overall: a full second of 120 Hz ticks moves past the first frame.
+            assertTrue(ptsValues.last() > ptsValues.first(), "fps=$fps playhead did not advance: $ptsValues")
+            assertTrue(ptsValues.distinct().size > 1, "fps=$fps playhead stuck on one value: $ptsValues")
+            // Without resetting to 0L: once advanced past zero it never returns to zero.
+            val firstNonZero = ptsValues.indexOfFirst { it > 0L }
+            assertTrue(firstNonZero >= 0, "fps=$fps never advanced past 0L: $ptsValues")
+            for (i in firstNonZero until ptsValues.size) {
+                assertTrue(ptsValues[i] > 0L, "fps=$fps reset to 0L at tick $i: $ptsValues")
+            }
+            // Frame grid sanity: 60 fps emits 2 ticks/frame, 30 fps emits 4 ticks/frame.
+            val frameDurationUs = (1_000_000.0 / fps).toLong()
+            assertTrue(ptsValues.last() >= frameDurationUs, "fps=$fps did not reach one frame in 1s")
+        }
+    }
 }

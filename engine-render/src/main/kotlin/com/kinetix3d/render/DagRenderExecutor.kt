@@ -651,9 +651,9 @@ class DagRenderExecutor(
         GLES20.glViewport(0, 0, windowWidth, windowHeight)
         GLES30.glBindFramebuffer(GLES30.GL_READ_FRAMEBUFFER, framebuffer)
         GLES30.glBindFramebuffer(GLES30.GL_DRAW_FRAMEBUFFER, targetFboId)
-        // clear target framebuffer to opaque black first (clean letterbox/pillarbox bars)
-        GLES20.glClearColor(0f, 0f, 0f, 1f)
-        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+        // Per-tile clear removed: render() already cleared targetFboId once before the tile loop;
+        // clearing here would wipe previously-blitted tiles on multi-tile 4K/Tier-3 plans while
+        // the initial single clear keeps black letterbox/pillarbox bars intact.
         GLES30.glBlitFramebuffer(
             sourceX0,
             sourceY0,
