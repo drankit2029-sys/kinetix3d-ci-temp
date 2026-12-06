@@ -257,48 +257,44 @@ private fun PresetRow(
     onApplyPreset: (PresetBundle) -> Unit,
     onExportPresetBytes: (PresetBundle, ByteArray) -> Unit,
 ) {
-    Row(
-        modifier =
-            Modifier
-                .fillMaxWidth()
-                .defaultMinSize(minHeight = 44.dp)
-                .background(ObsidianCard, RoundedCornerShape(10.dp))
-                .border(1.dp, ObsidianHairline, RoundedCornerShape(10.dp))
-                .padding(horizontal = 10.dp, vertical = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = preset.name,
-                color = InkPrimary,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Medium,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+    ObsidianCard(modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 44.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = preset.name,
+                    color = InkPrimary,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = "${preset.graph.nodes.size} node(s)",
+                    color = InkMuted,
+                    fontSize = 10.sp,
+                    maxLines = 1,
+                )
+            }
+            ObsidianPillBadge(text = presetKindLabel(preset.kind))
+            ObsidianIconButton(
+                icon = StudioIcons.Check,
+                contentDescription = "Apply preset ${preset.name}",
+                onClick = { onApplyPreset(preset) },
+                minTouchTarget = 44.dp,
+                tint = KinetixCyan,
             )
-            Text(
-                text = "${preset.graph.nodes.size} node(s)",
-                color = InkMuted,
-                fontSize = 10.sp,
-                maxLines = 1,
+            ObsidianIconButton(
+                icon = StudioIcons.ExportShare,
+                contentDescription = "Export preset ${preset.name}",
+                onClick = { onExportPresetBytes(preset, encodePresetBundle(preset)) },
+                minTouchTarget = 44.dp,
+                tint = InkPrimary,
             )
         }
-        ObsidianPillBadge(text = presetKindLabel(preset.kind))
-        ObsidianIconButton(
-            icon = StudioIcons.Check,
-            contentDescription = "Apply preset ${preset.name}",
-            onClick = { onApplyPreset(preset) },
-            minTouchTarget = 44.dp,
-            tint = KinetixCyan,
-        )
-        ObsidianIconButton(
-            icon = StudioIcons.ExportShare,
-            contentDescription = "Export preset ${preset.name}",
-            onClick = { onExportPresetBytes(preset, encodePresetBundle(preset)) },
-            minTouchTarget = 44.dp,
-            tint = InkPrimary,
-        )
     }
 }
 

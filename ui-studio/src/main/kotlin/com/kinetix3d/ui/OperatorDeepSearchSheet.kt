@@ -268,37 +268,38 @@ private fun OperatorResultRow(
     onInsert: () -> Unit,
 ) {
     val modeLabel = matchedModeLabel(hit)
-    Row(
+    ObsidianCard(
         modifier =
             Modifier
                 .fillMaxWidth()
                 .defaultMinSize(minHeight = 44.dp)
-                .background(ObsidianCard, RoundedCornerShape(8.dp))
-                .border(1.dp, ObsidianHairline, RoundedCornerShape(8.dp))
-                .clickable(role = Role.Button, onClick = onInsert)
-                .padding(horizontal = 10.dp, vertical = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                .clickable(role = Role.Button, onClick = onInsert),
     ) {
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = hit.schema.displayName,
-                color = InkPrimary,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Medium,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Text(
-                text = hit.schema.category.name,
-                color = InkSecondary,
-                fontSize = 10.sp,
-                maxLines = 1,
-            )
-        }
-        if (modeLabel != null) {
-            // matched mode badge (e.g. Blur -> Bokeh DoF)
-            ObsidianPillBadge(text = modeLabel, statusColor = KinetixCyan)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = hit.schema.displayName,
+                    color = InkPrimary,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = hit.schema.category.name,
+                    color = InkSecondary,
+                    fontSize = 10.sp,
+                    maxLines = 1,
+                )
+            }
+            if (modeLabel != null) {
+                // matched mode badge (e.g. Blur -> Bokeh DoF)
+                ObsidianPillBadge(text = modeLabel, statusColor = KinetixCyan)
+            }
         }
     }
 }
