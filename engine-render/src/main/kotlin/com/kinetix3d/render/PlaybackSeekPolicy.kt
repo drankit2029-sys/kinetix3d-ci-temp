@@ -29,11 +29,15 @@ object PlaybackSeekPolicy {
         decodedPtsUs: Long,
         lastTargetUs: Long,
         playing: Boolean,
+        eofReached: Boolean = false,
     ): Boolean {
         if (targetUs < 0L) return false
         if (!playing) return targetUs != lastTargetUs || decodedPtsUs < 0L
         if (decodedPtsUs < 0L) return false
         if (decodedPtsUs - targetUs > BACKWARD_SEEK_TOLERANCE_US) return true
+        // At EOF the decoder has no more frames to give: a target at or past the
+        // last decoded pts is steady playback past the clip end, not lag.
+        if (eofReached && targetUs >= decodedPtsUs) return false
         val forwardLag = targetUs - decodedPtsUs
         val discontinuousForwardJump =
             lastTargetUs >= 0L && targetUs - lastTargetUs > SEEK_THRESHOLD_US

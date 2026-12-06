@@ -19,10 +19,17 @@
 
 package com.kinetix3d.render.stage3d
 
+import android.annotation.SuppressLint
+import android.opengl.EGL14
+import android.opengl.EGL15
+import android.opengl.EGLDisplay
 import android.opengl.GLES20
 import android.opengl.GLES32
+import android.os.Build
+import androidx.annotation.RequiresApi
 import com.google.android.filament.Engine
 import com.google.android.filament.EntityManager
+import com.google.android.filament.Fence
 import com.google.android.filament.RenderTarget
 import com.google.android.filament.Renderer
 import com.google.android.filament.Scene
@@ -120,7 +127,20 @@ class Stage3DEngine(
         runCatching { Utils.init() }
         runCatching { Gltfio.init() }
 
-        val e = runCatching { Engine.create() }.getOrNull() ?: return false
+        // Share our EGL context and force the OpenGL backend: Filament must not
+        // auto-select Vulkan on Android 15/16 when we import GL_TEXTURE_2D handles.
+        val e =
+            runCatching {
+                if (eglCore.eglContext != EGL14.EGL_NO_CONTEXT) {
+                    Engine
+                        .Builder()
+                        .backend(Engine.Backend.OPENGL)
+                        .sharedContext(eglCore.eglContext)
+                        .build()
+                } else {
+                    Engine.create()
+                }
+            }.getOrNull() ?: return false
         engine = e
         renderer = e.createRenderer()
         scene = e.createScene()
@@ -262,7 +282,11 @@ class Stage3DEngine(
         }
 
         // Flush pending GL work BEFORE importing textures into Filament.
-        GLES20.glFlush()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            flushWithEgl15Sync(eglCore.eglDisplay)
+        } else {
+            GLES20.glFlush()
+        }
 
         colorTexture =
             Texture
@@ -300,6 +324,36 @@ class Stage3DEngine(
         return renderTarget != null
     }
 
+    /** Flush GL and wait on an EGL fence (API 29+), so imports see finished work. */
+    @RequiresApi(Build.VERSION_CODES.Q)
+    private fun flushWithEgl15Sync(dpy: EGLDisplay) {
+        if (dpy == EGL14.EGL_NO_DISPLAY) {
+            GLES20.glFlush()
+            return
+        }
+        val sync =
+            EGL15.eglCreateSync(
+                dpy,
+                EGL15.EGL_SYNC_FENCE,
+                longArrayOf(EGL14.EGL_NONE.toLong()),
+                0,
+            )
+        if (sync != EGL15.EGL_NO_SYNC) {
+            try {
+                EGL15.eglClientWaitSync(
+                    dpy,
+                    sync,
+                    EGL15.EGL_SYNC_FLUSH_COMMANDS_BIT,
+                    100_000_000L,
+                )
+            } finally {
+                EGL15.eglDestroySync(dpy, sync)
+            }
+        } else {
+            GLES20.glFlush()
+        }
+    }
+
     /** WBOIT runtime gating. */
     fun applyBlendFuncSeparatei(
         index: Int,
@@ -321,6 +375,7 @@ class Stage3DEngine(
      * color texture id. `glFlush()` before import; `engine.flushAndWait()`
      * after `renderStandaloneView`.
      */
+    @SuppressLint("Range") // WAIT_FOR_EVER is -1 by design ("wait forever").
     fun renderStandaloneView(transparencyMode: Stage3DTransparencyMode = Stage3DTransparencyMode.OPAQUE): Int {
         val e = engine ?: return 0
         val v = view ?: return 0
@@ -335,7 +390,14 @@ class Stage3DEngine(
 
         renderer?.renderStandaloneView(v)
         // Wait for Filament to finish GPU work before using the GL texture.
-        e.flushAndWait()
+        runCatching {
+            val fence = e.createFence()
+            try {
+                fence.wait(Fence.Mode.FLUSH, Fence.WAIT_FOR_EVER)
+            } finally {
+                e.destroyFence(fence)
+            }
+        }.onFailure { e.flushAndWait() }
         return glColorTexture
     }
 

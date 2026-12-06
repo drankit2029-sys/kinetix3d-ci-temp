@@ -139,7 +139,7 @@ class MediaCodecSource(
         if (playing) {
             val target = lastTargetUs
             if (target >= 0L &&
-                PlaybackSeekPolicy.needsSeek(target, decodedPtsUs, lastTargetUs, true) &&
+                PlaybackSeekPolicy.needsSeek(target, decodedPtsUs, lastTargetUs, true, eofReached = eofReached) &&
                 !PlaybackSeekPolicy.shouldSuppressSeek(target, pendingSeekTargetUs.get(), true) &&
                 (target != lastFailedSeekTargetUs || consecutiveSeekFailures < MAX_CONSECUTIVE_SEEK_FAILURES)
             ) {
@@ -153,7 +153,8 @@ class MediaCodecSource(
     override fun update(ptsUs: Long) {
         val st = surfaceTexture ?: return
         val target = ptsUs.coerceAtLeast(0L)
-        val needsSeek = PlaybackSeekPolicy.needsSeek(target, decodedPtsUs, lastTargetUs, playing)
+        val needsSeek =
+            PlaybackSeekPolicy.needsSeek(target, decodedPtsUs, lastTargetUs, playing, eofReached = eofReached)
         val suppressed = PlaybackSeekPolicy.shouldSuppressSeek(target, pendingSeekTargetUs.get(), playing)
         val retryBlocked = target == lastFailedSeekTargetUs && consecutiveSeekFailures >= MAX_CONSECUTIVE_SEEK_FAILURES
         if (needsSeek && !suppressed && !retryBlocked) {

@@ -148,4 +148,43 @@ class PlaybackSeekPolicyTest {
             ),
         )
     }
+
+    @Test
+    fun `steady playback past eof does not seek at first lag target`() {
+        assertFalse(
+            PlaybackSeekPolicy.needsSeek(
+                targetUs = 8_999_640L,
+                decodedPtsUs = 5_983_055L,
+                lastTargetUs = 8_983_000L,
+                playing = true,
+                eofReached = true,
+            ),
+        )
+    }
+
+    @Test
+    fun `steady playback past eof does not seek at second lag target`() {
+        assertFalse(
+            PlaybackSeekPolicy.needsSeek(
+                targetUs = 12_016_186L,
+                decodedPtsUs = 5_983_055L,
+                lastTargetUs = 12_000_000L,
+                playing = true,
+                eofReached = true,
+            ),
+        )
+    }
+
+    @Test
+    fun `backward scrub at eof still seeks`() {
+        assertTrue(
+            PlaybackSeekPolicy.needsSeek(
+                targetUs = 2_000_000L,
+                decodedPtsUs = 5_983_055L,
+                lastTargetUs = 5_983_055L,
+                playing = true,
+                eofReached = true,
+            ),
+        )
+    }
 }
