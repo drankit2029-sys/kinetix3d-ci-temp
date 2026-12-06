@@ -50,6 +50,9 @@ class KinetixPluginRegistry private constructor(
     /** Every registered descriptor, in registration order. */
     fun allDescriptors(): List<PluginOperatorDescriptor> = descriptors()
 
+    /** Every registered schema, in registration order. */
+    fun allSchemas(): List<KinetixOperatorSchema> = all()
+
     /** Schemas in [category], in registration order. */
     fun byCategory(category: OperatorCategory): List<KinetixOperatorSchema> =
         descriptors.values.filter { it.schema.category == category }.map { it.schema }
