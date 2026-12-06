@@ -28,6 +28,11 @@ dependencies {
     implementation(project(":core-platform-api"))
     implementation(project(":engine-media"))
 
+    // Phase 6B Filament 3D stage (approved pinned to filament = 1.80.1, D2).
+    implementation(libs.filament.android)
+    implementation(libs.gltfio.android)
+    implementation(libs.filament.utils.android)
+
     implementation(libs.androidx.core.ktx)
     implementation(libs.kotlinx.coroutines.android)
 

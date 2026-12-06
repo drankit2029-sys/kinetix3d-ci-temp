@@ -2,6 +2,10 @@
  * Kinetix3D Studio — engine-render
  * Minimal EGL 3.x core for the RenderThread. The default display is a
  * process-wide singleton: never call eglTerminate on it.
+ *
+ * Phase 6B adds headless offscreen support: exposed [eglDisplay] /
+ * [eglContext], the [isEs32] GLES-version gate, and
+ * [createPbufferSurface] for export / 3D passes with no window.
  */
 
 package com.kinetix3d.render
@@ -21,8 +25,28 @@ class EglCore {
     private var surface: EGLSurface = EGL14.EGL_NO_SURFACE
     private var config: EGLConfig? = null
 
+    /** True when the chosen config is ES 3.x (ES 3.0 / 3.1 / 3.2). */
     var isEs3: Boolean = false
         private set
+
+    /**
+     * True only on an actual GLES 3.2 context. Callers gate
+     * `GLES32.glBlendFuncSeparatei` on this (plus the device profile).
+     */
+    var isEs32: Boolean = false
+        private set
+
+    /** EGL display handle (EGL_NO_DISPLAY before [initialize]). */
+    val eglDisplay: EGLDisplay get() = display
+
+    /** EGL context handle (EGL_NO_CONTEXT before [initialize]). */
+    val eglContext: EGLContext get() = context
+
+    /** EGL surface handle (EGL_NO_SURFACE before a surface is created). */
+    val eglSurface: EGLSurface get() = surface
+
+    /** Chosen EGL config, or null. */
+    val eglConfig: EGLConfig? get() = config
 
     fun initialize(): Boolean {
         display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
@@ -43,7 +67,31 @@ class EglCore {
         if (context == EGL14.EGL_NO_CONTEXT) return false
         config = chosen
         isEs3 = es3Config != null
+        // Exact ES minor version is only known once the context is current.
+        isEs32 = false
         return true
+    }
+
+    /**
+     * Refresh [isEs32] from the current context's `GL_VERSION` string.
+     * Call after [makeCurrent]. Never creates a context just to read it.
+     */
+    fun refreshGlVersion(): Boolean {
+        if (!isEs3) return false
+        val version =
+            runCatching {
+                android.opengl.GLES20
+                    .glGetString(android.opengl.GLES20.GL_VERSION)
+                    .orEmpty()
+            }.getOrDefault("")
+        // e.g. "OpenGL ES 3.2 V@..." -> major 3 minor 2.
+        val match = Regex("""OpenGL ES (\d+)\.(\d+)""").find(version)
+        if (match != null) {
+            val major = match.groupValues[1].toIntOrNull() ?: 3
+            val minor = match.groupValues[2].toIntOrNull() ?: 0
+            isEs32 = major > 3 || (major == 3 && minor >= 2)
+        }
+        return isEs32
     }
 
     fun createWindowSurface(window: Surface): Boolean {
@@ -52,6 +100,30 @@ class EglCore {
         releaseSurface()
         val attributes = intArrayOf(EGL14.EGL_NONE)
         surface = EGL14.eglCreateWindowSurface(display, chosen, window, attributes, 0)
+        return surface != EGL14.EGL_NO_SURFACE
+    }
+
+    /**
+     * Create a headless pbuffer surface [width]×[height] (offscreen export /
+     * 3D passes with no window). Replaces any current surface.
+     */
+    fun createPbufferSurface(
+        width: Int,
+        height: Int,
+    ): Boolean {
+        val chosen = config ?: return false
+        if (display == EGL14.EGL_NO_DISPLAY) return false
+        if (width <= 0 || height <= 0) return false
+        releaseSurface()
+        val attributes =
+            intArrayOf(
+                EGL14.EGL_WIDTH,
+                width,
+                EGL14.EGL_HEIGHT,
+                height,
+                EGL14.EGL_NONE,
+            )
+        surface = EGL14.eglCreatePbufferSurface(display, chosen, attributes, 0)
         return surface != EGL14.EGL_NO_SURFACE
     }
 
@@ -102,17 +174,27 @@ class EglCore {
             EGL14.eglDestroyContext(display, context)
             context = EGL14.EGL_NO_CONTEXT
         }
+        isEs3 = false
+        isEs32 = false
         // Never eglTerminate(display): EGL_DEFAULT_DISPLAY is shared with Compose
         // and any other EGL consumer in the process.
     }
 
-    private fun chooseConfig(renderableType: Int): EGLConfig? {
+    private fun chooseConfig(renderableType: Int): EGLConfig? =
+        chooseConfigWithSurfaceType(renderableType, EGL14.EGL_WINDOW_BIT or EGL_PBUFFER_BIT)
+            ?: chooseConfigWithSurfaceType(renderableType, EGL14.EGL_WINDOW_BIT)
+            ?: chooseConfigWithSurfaceType(renderableType, EGL_PBUFFER_BIT)
+
+    private fun chooseConfigWithSurfaceType(
+        renderableType: Int,
+        surfaceType: Int,
+    ): EGLConfig? {
         val attributes =
             intArrayOf(
                 EGL14.EGL_RENDERABLE_TYPE,
                 renderableType,
                 EGL14.EGL_SURFACE_TYPE,
-                EGL14.EGL_WINDOW_BIT,
+                surfaceType,
                 EGL14.EGL_RED_SIZE,
                 8,
                 EGL14.EGL_GREEN_SIZE,
@@ -143,5 +225,6 @@ class EglCore {
         private const val TAG = "KinetixEglCore"
         private const val EGL_OPENGL_ES3_BIT_KHR = 0x0040
         private const val EGL_OPENGL_ES2_BIT = 0x0004
+        private const val EGL_PBUFFER_BIT = 0x0001
     }
 }

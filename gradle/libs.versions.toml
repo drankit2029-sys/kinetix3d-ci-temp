@@ -55,6 +55,8 @@ androidx-media3-extractor = { group = "androidx.media3", name = "media3-extracto
 
 # 3D stage & offline AI (Phase 6+/7+; filament ships on Maven Central, litert on Google Maven)
 filament-android = { group = "com.google.android.filament", name = "filament-android", version.ref = "filament" }
+gltfio-android = { group = "com.google.android.filament", name = "gltfio-android", version.ref = "filament" }
+filament-utils-android = { group = "com.google.android.filament", name = "filament-utils-android", version.ref = "filament" }
 litert = { group = "com.google.ai.edge.litert", name = "litert", version.ref = "litert" }
 
 [plugins]

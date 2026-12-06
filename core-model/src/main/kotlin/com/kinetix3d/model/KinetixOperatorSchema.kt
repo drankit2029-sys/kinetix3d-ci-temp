@@ -1158,7 +1158,9 @@ object KinetixOperatorCatalog {
     /** Every schema known to the app, including group/polygon/path helpers. */
     val all: List<KinetixOperatorSchema> =
         listOf(groupInput, groupOutput, composite) + coreV100 +
-            listOf(polygon, followPath, particles2d, text2d)
+            listOf(polygon, followPath, particles2d, text2d) +
+            // Phase 6B schemas — appended ONLY to `all`, never to `coreV100`.
+            Stage3DAndSimSchemas.all
 
     private val index: Map<String, KinetixOperatorSchema> = all.associateBy { it.id }
 

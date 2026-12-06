@@ -1,0 +1,284 @@
+/*
+ * Kinetix3D Studio — engine-render
+ * Phase 6B multi-clip export timeline. Pure JVM: no android.*, no GL.
+ *
+ * Plans multi-clip cuts, [com.kinetix3d.model.CutTransition] overlaps, and
+ * audio-sync segments across `[startUs, startUs + rangeUs]`. Every clip is
+ * original-source (never a proxy) enforced via [ExportSourceGuard.validate].
+ */
+
+package com.kinetix3d.render.export
+
+import com.kinetix3d.media.AudioClipSource
+import com.kinetix3d.media.AudioSegment
+import com.kinetix3d.media.MultiClipAudioPlan
+import com.kinetix3d.model.CutTransition
+import com.kinetix3d.model.HandlePolicy
+
+/**
+ * One original-source video clip placed on the export timeline.
+ *
+ * [sourcePath] MUST point at the original asset — proxies are rejected by
+ * [ExportSourceGuard]. [sourceOutUs] <= [sourceInUs] means "unspecified".
+ */
+data class ExportClipSource(
+    val clipId: String,
+    val sourcePath: String,
+    val timelineInUs: Long,
+    val timelineOutUs: Long,
+    val sourceInUs: Long = 0L,
+    val sourceOutUs: Long = 0L,
+    val trackId: String = "v1",
+    val reversed: Boolean = false,
+    val audioGain: Float = 1f,
+    val hasAudio: Boolean = true,
+    /** Original source width (px); 0 = unknown. Never a proxy dimension. */
+    val sourceWidth: Int = 0,
+    /** Original source height (px); 0 = unknown. Never a proxy dimension. */
+    val sourceHeight: Int = 0,
+    /** Original (non-proxy) source path used for both video and audio. */
+    val originalSourcePath: String = sourcePath,
+) {
+    init {
+        require(clipId.isNotBlank()) { "clipId must not be blank" }
+        require(timelineOutUs > timelineInUs) { "timelineOutUs must be > timelineInUs for clip '$clipId'" }
+    }
+
+    /** Timeline length in microseconds. */
+    val lengthUs: Long get() = timelineOutUs - timelineInUs
+
+    /** Source length in microseconds (timeline length when sourceOut unspecified). */
+    val sourceLengthUs: Long get() = if (sourceOutUs > sourceInUs) sourceOutUs - sourceInUs else lengthUs
+
+    /** Original-source effective source end (exclusive-ish), never proxy. */
+    val effectiveSourceOutUs: Long get() = if (sourceOutUs > sourceInUs) sourceOutUs else sourceInUs + sourceLengthUs
+}
+
+/** One resolved video cut inside the export window. */
+data class VideoSegment(
+    val clipId: String,
+    val sourcePath: String,
+    /** Absolute timeline start (us), clipped to the export window. */
+    val timelineStartUs: Long,
+    /** Absolute timeline end (us), clipped to the export window. */
+    val timelineEndUs: Long,
+    /** Segment start relative to the export window start (us). */
+    val outputStartUs: Long,
+    /** Segment end relative to the export window start (us). */
+    val outputEndUs: Long,
+    /** Original-source position (us) at [timelineStartUs]. */
+    val sourceStartUs: Long,
+    /** Original-source position (us) at [timelineEndUs]. */
+    val sourceEndUs: Long,
+    val sourceWidth: Int,
+    val sourceHeight: Int,
+    val reversed: Boolean,
+    val trackId: String,
+)
+
+/** A [CutTransition] overlap region inside the export window. */
+data class TransitionOverlap(
+    val transitionId: String,
+    val outgoingClipId: String,
+    val incomingClipId: String,
+    /** Cut point on the absolute timeline (us). */
+    val cutUs: Long,
+    /** Overlap start relative to the export window start (us). */
+    val outputStartUs: Long,
+    /** Overlap end relative to the export window start (us). */
+    val outputEndUs: Long,
+    /** Absolute overlap start (us). */
+    val timelineStartUs: Long,
+    /** Absolute overlap end (us). */
+    val timelineEndUs: Long,
+    val handlePolicy: HandlePolicy,
+    val alignment: Float,
+    /** Progress curve sampled 0->1 across the overlap is applied downstream. */
+    val durationUs: Long,
+)
+
+/** Full multi-clip export plan for `[startUs, startUs + rangeUs]`. */
+data class MultiClipExportPlan(
+    val startUs: Long,
+    val rangeUs: Long,
+    val videoSegments: List<VideoSegment>,
+    val transitions: List<TransitionOverlap>,
+    val audioSegments: List<AudioSegment>,
+)
+
+/** Pure-JVM planner. */
+object MultiClipExportTimeline {
+    /**
+     * Builds a [MultiClipExportPlan]. Clips are sorted by timeline position;
+     * each intersected clip yields a clipped [VideoSegment]; matching
+     * [CutTransition]s produce [TransitionOverlap]s; audio-sync segments come
+     * from 6A's [MultiClipAudioPlan]. Original-source resolution enforced per
+     * clip via [ExportSourceGuard.validate].
+     */
+    fun plan(
+        clips: List<ExportClipSource>,
+        transitions: List<CutTransition> = emptyList(),
+        startUs: Long,
+        rangeUs: Long,
+    ): MultiClipExportPlan {
+        val windowStart = startUs.coerceAtLeast(0L)
+        val safeRange = rangeUs.coerceAtLeast(0L)
+        val windowEnd = windowStart + safeRange
+
+        // Original-source resolution; never export a proxy.
+        clips.forEach { clip ->
+            ExportSourceGuard.validate(clip.sourcePath, null)
+            ExportSourceGuard.validate(clip.originalSourcePath, null)
+        }
+
+        val sorted = clips.sortedWith(compareBy({ it.timelineInUs }, { it.timelineOutUs }, { it.clipId }))
+
+        val videoSegments = ArrayList<VideoSegment>()
+        for (clip in sorted) {
+            if (clip.timelineOutUs <= windowStart) continue
+            if (clip.timelineInUs >= windowEnd) continue
+            val overlapStart = maxOf(clip.timelineInUs, windowStart)
+            val overlapEnd = minOf(clip.timelineOutUs, windowEnd)
+            if (overlapStart >= overlapEnd) continue
+
+            val offsetIn = overlapStart - clip.timelineInUs
+            val offsetOut = overlapEnd - clip.timelineInUs
+            val sourceLen = clip.sourceLengthUs
+            val effectiveOut = clip.effectiveSourceOutUs
+
+            val sourceStart: Long
+            val sourceEnd: Long
+            if (clip.reversed) {
+                // Reversed: timeline start reads the END of the source range.
+                sourceStart = (effectiveOut - offsetIn).coerceAtMost(effectiveOut)
+                sourceEnd = (effectiveOut - offsetOut).coerceAtLeast(clip.sourceInUs)
+            } else {
+                sourceStart = (clip.sourceInUs + offsetIn).coerceAtMost(effectiveOut)
+                sourceEnd = (clip.sourceInUs + offsetOut).coerceAtMost(effectiveOut)
+            }
+
+            // Guard against a clip whose source range is degenerate.
+            if (sourceStart == sourceEnd && sourceLen <= 0L) continue
+
+            videoSegments.add(
+                VideoSegment(
+                    clipId = clip.clipId,
+                    sourcePath = clip.originalSourcePath,
+                    timelineStartUs = overlapStart,
+                    timelineEndUs = overlapEnd,
+                    outputStartUs = overlapStart - windowStart,
+                    outputEndUs = overlapEnd - windowStart,
+                    sourceStartUs = sourceStart,
+                    sourceEndUs = sourceEnd,
+                    sourceWidth = clip.sourceWidth,
+                    sourceHeight = clip.sourceHeight,
+                    reversed = clip.reversed,
+                    trackId = clip.trackId,
+                ),
+            )
+        }
+
+        // Cut transitions: overlap region around the cut point.
+        val byId = sorted.associateBy { it.clipId }
+        val transitionOverlaps = ArrayList<TransitionOverlap>()
+        for (t in transitions) {
+            val outgoing = byId[t.outgoingClipId] ?: continue
+            val incoming = byId[t.incomingClipId] ?: continue
+            // Natural cut point: end of outgoing clip (== incoming start in a ripple cut).
+            val cut = outgoing.timelineOutUs
+            val align = t.alignment.coerceIn(0f, 1f)
+            val before = (t.durationUs.toDouble() * align).toLong()
+            val after = t.durationUs - before
+            val overlapStart = cut - before
+            val overlapEnd = cut + after
+
+            // Intersect with the export window.
+            val clipStart = maxOf(overlapStart, windowStart)
+            val clipEnd = minOf(overlapEnd, windowEnd)
+            if (clipStart >= clipEnd) continue
+
+            transitionOverlaps.add(
+                TransitionOverlap(
+                    transitionId = t.transitionId,
+                    outgoingClipId = t.outgoingClipId,
+                    incomingClipId = t.incomingClipId,
+                    cutUs = cut,
+                    outputStartUs = clipStart - windowStart,
+                    outputEndUs = clipEnd - windowStart,
+                    timelineStartUs = clipStart,
+                    timelineEndUs = clipEnd,
+                    handlePolicy = t.handlePolicy,
+                    alignment = align,
+                    durationUs = t.durationUs,
+                ),
+            )
+        }
+        transitionOverlaps.sortBy { it.timelineStartUs }
+
+        // Audio-sync segments (6A OfflineAudioMixer input). Original sources only.
+        val audioClips =
+            sorted
+                .filter { it.hasAudio }
+                .map { clip ->
+                    AudioClipSource(
+                        clipId = clip.clipId,
+                        sourcePath = clip.originalSourcePath,
+                        timelineInUs = clip.timelineInUs,
+                        timelineOutUs = clip.timelineOutUs,
+                        sourceInUs = clip.sourceInUs,
+                        sourceOutUs = clip.effectiveSourceOutUs,
+                        gain = clip.audioGain,
+                        reversed = clip.reversed,
+                    )
+                }
+        val audioSegments = MultiClipAudioPlan.resolve(audioClips, windowStart, safeRange)
+
+        return MultiClipExportPlan(
+            startUs = windowStart,
+            rangeUs = safeRange,
+            videoSegments = videoSegments,
+            transitions = transitionOverlaps,
+            audioSegments = audioSegments,
+        )
+    }
+
+    /**
+     * Returns the video segments active at output time [outputUs] (relative to
+     * window start), ordered by timeline start. Inside a transition overlap
+     * both the outgoing and incoming clips are returned even when one clip's
+     * own trimmed segment has already ended, so both sides render.
+     */
+    fun activeSegmentsAt(
+        plan: MultiClipExportPlan,
+        outputUs: Long,
+    ): List<VideoSegment> {
+        val active = ArrayList(plan.videoSegments.filter { outputUs in it.outputStartUs until it.outputEndUs })
+        val transition =
+            plan.transitions.firstOrNull { outputUs in it.outputStartUs until it.outputEndUs } ?: return active
+        for (segment in plan.videoSegments) {
+            val participant = segment.clipId == transition.outgoingClipId || segment.clipId == transition.incomingClipId
+            if (participant && active.none { it.clipId == segment.clipId }) active.add(segment)
+        }
+        return active.sortedBy { it.timelineStartUs }
+    }
+
+    /**
+     * Original-source position (us) for [segment] at output time [outputUs]
+     * (relative to window start). Linear within the segment; reversed clips
+     * walk backwards. Clamped to the segment source range.
+     */
+    fun sourcePtsUsAt(
+        segment: VideoSegment,
+        outputUs: Long,
+    ): Long {
+        val span = segment.outputEndUs - segment.outputStartUs
+        if (span <= 0L) return segment.sourceStartUs
+        val t = (outputUs - segment.outputStartUs).coerceIn(0L, span)
+        val sourceSpan = segment.sourceEndUs - segment.sourceStartUs
+        val pts = segment.sourceStartUs + (t * sourceSpan) / span
+        return pts.coerceIn(
+            minOf(segment.sourceStartUs, segment.sourceEndUs),
+            maxOf(segment.sourceStartUs, segment.sourceEndUs),
+        )
+    }
+}

@@ -1,0 +1,434 @@
+/*
+ * Kinetix3D Studio — engine-render
+ * Phase 6B Filament 3D stage. Lazy headless offscreen RenderTarget bridge.
+ *
+ * - Lazy [Engine]/[Renderer]/[Scene]/[View] creation on the GL thread.
+ * - `GLES20.glFlush()` before `Texture.Builder.importTexture(...)`.
+ * - `engine.flushAndWait()` after `renderStandaloneView`.
+ * - [destroy] is callable before `eglCore.destroy()`.
+ * - Runtime-gate `GLES32.glBlendFuncSeparatei` behind
+ *   `eglCore.isEs32 && profile.supportsGles32 && profile.tier != TIER_3` +
+ *   `GL_FRAMEBUFFER_COMPLETE`.
+ * - Auto-fallback to half-res (<= 960x540) RGBA8 + DEPTH16 (~5.2 MB) on Tier-3
+ *   (<= 18 MB VRAM) or GLES 3.0/3.1.
+ * - [trimCaches] + [release].
+ *
+ * Constructed with a [EglCore]; no emulator / physical phone required to
+ * compile; runtime requires a GLES 3.0+ context + Filament native libs.
+ */
+
+package com.kinetix3d.render.stage3d
+
+import android.opengl.GLES20
+import android.opengl.GLES32
+import com.google.android.filament.Engine
+import com.google.android.filament.EntityManager
+import com.google.android.filament.RenderTarget
+import com.google.android.filament.Renderer
+import com.google.android.filament.Scene
+import com.google.android.filament.Texture
+import com.google.android.filament.View
+import com.google.android.filament.Viewport
+import com.google.android.filament.gltfio.Gltfio
+import com.google.android.filament.utils.Utils
+import com.kinetix3d.model.DeviceCapabilityProfile
+import com.kinetix3d.model.HardwareTier
+import com.kinetix3d.render.EglCore
+
+/** Resolved render configuration after tier fallback. */
+data class Stage3DRenderConfig(
+    val width: Int,
+    val height: Int,
+    val vramBytes: Long,
+    val rgba8Color: Boolean,
+    val depth16: Boolean,
+    val halfResolutionFallback: Boolean,
+    val blendFuncSeparatei: Boolean,
+    val transparencyMode: Stage3DTransparencyMode,
+)
+
+/** Transparency mode for the 3D stage. */
+enum class Stage3DTransparencyMode {
+    OPAQUE,
+    TRANSLUCENT,
+    WBOIT,
+    ;
+
+    val filamentBlendMode: View.BlendMode
+        get() = if (this == OPAQUE) View.BlendMode.OPAQUE else View.BlendMode.TRANSLUCENT
+
+    companion object {
+        fun fromSchemaInt(v: Int): Stage3DTransparencyMode =
+            when (v) {
+                1 -> TRANSLUCENT
+                2 -> WBOIT
+                else -> OPAQUE
+            }
+    }
+}
+
+class Stage3DEngine(
+    private val eglCore: EglCore,
+    private val profile: DeviceCapabilityProfile = DeviceCapabilityProfile.tier2Default(),
+) {
+    var engine: Engine? = null
+        private set
+    var renderer: Renderer? = null
+        private set
+    var scene: Scene? = null
+        private set
+    var view: View? = null
+        private set
+    var lightRig: PbrLightRig? = null
+        private set
+    var gltfModelLoader: GltfModelLoader? = null
+        private set
+    var cameraController: Camera3DController = Camera3DController()
+        private set
+
+    private var renderTarget: RenderTarget? = null
+    private var colorTexture: Texture? = null
+    private var depthTexture: Texture? = null
+    private var glColorTexture: Int = 0
+    private var glDepthTexture: Int = 0
+    private var glFramebuffer: Int = 0
+    private var allocatedWidth: Int = 0
+    private var allocatedHeight: Int = 0
+    private var created = false
+
+    /** Current VRAM accounted for the offscreen target (color + depth). */
+    val allocatedVramBytes: Long
+        get() =
+            allocatedWidth.toLong() * allocatedHeight.toLong() * COLOR_BYTES_PER_PIXEL +
+                allocatedWidth.toLong() * allocatedHeight.toLong() * DEPTH_BYTES_PER_PIXEL
+
+    /** Tier-3 VRAM budget in bytes. */
+    val vramBudgetBytes: Long get() = profile.safeVramBudgetMb.toLong() * 1024L * 1024L
+
+    /** Whether `glBlendFuncSeparatei` may be used this run. */
+    fun blendFuncSeparateiEnabled(): Boolean =
+        eglCore.isEs32 && profile.supportsGles32 && profile.tier != HardwareTier.TIER_3
+
+    /** Lazily create Filament + offscreen render target. */
+    fun ensureCreated(
+        requestedWidth: Int,
+        requestedHeight: Int,
+        transparencyMode: Stage3DTransparencyMode = Stage3DTransparencyMode.OPAQUE,
+    ): Boolean {
+        if (created && renderTarget != null) return true
+        // Filament native init (safe no-op if already loaded).
+        runCatching { Utils.init() }
+        runCatching { Gltfio.init() }
+
+        val e = runCatching { Engine.create() }.getOrNull() ?: return false
+        engine = e
+        renderer = e.createRenderer()
+        scene = e.createScene()
+        val v = e.createView()
+        view = v
+        val cameraEntity = EntityManager.get().create()
+        val cam = e.createCamera(cameraEntity)
+        v.camera = cam
+        v.scene = scene
+        v.blendMode = transparencyMode.filamentBlendMode
+
+        lightRig = PbrLightRig(e, scene!!).apply { build() }
+        gltfModelLoader = GltfModelLoader(e)
+
+        // Resolve size with Tier-3 / GLES fallback.
+        val config = resolveRenderConfig(requestedWidth, requestedHeight, transparencyMode)
+        val allocOk = allocateOffscreenTarget(config.width, config.height)
+        v.viewport = Viewport(0, 0, config.width, config.height)
+        v.renderTarget = renderTarget
+
+        created = true
+        return allocOk && renderTarget != null
+    }
+
+    /** Compute render config applying half-res fallback. */
+    fun resolveRenderConfig(
+        requestedWidth: Int,
+        requestedHeight: Int,
+        transparencyMode: Stage3DTransparencyMode = Stage3DTransparencyMode.OPAQUE,
+    ): Stage3DRenderConfig {
+        val blend = blendFuncSeparateiEnabled()
+        val tier3 = profile.tier == HardwareTier.TIER_3
+        val gles32 = profile.supportsGles32 && eglCore.isEs32
+        val lowVram = vramBudgetBytes <= TIER3_VRAM_BUDGET_BYTES
+
+        val halfRes = tier3 || !gles32 || lowVram
+        var w = requestedWidth.coerceAtLeast(1)
+        var h = requestedHeight.coerceAtLeast(1)
+        if (halfRes) {
+            w = (w / 2).coerceAtLeast(1)
+            h = (h / 2).coerceAtLeast(1)
+        }
+        // Half-res ceiling 960x540.
+        if (w > MAX_HALF_RES_WIDTH && halfRes) w = MAX_HALF_RES_WIDTH
+        if (h > MAX_HALF_RES_HEIGHT && halfRes) h = MAX_HALF_RES_HEIGHT
+        // Non-half-res still respects maxTextureSize.
+        val maxTex = profile.maxTextureSize.coerceAtLeast(1)
+        w = w.coerceAtMost(maxTex)
+        h = h.coerceAtMost(maxTex)
+
+        val vram = w.toLong() * h.toLong() * (COLOR_BYTES_PER_PIXEL + DEPTH_BYTES_PER_PIXEL)
+        return Stage3DRenderConfig(
+            width = w,
+            height = h,
+            vramBytes = vram,
+            rgba8Color = true,
+            depth16 = true,
+            halfResolutionFallback = halfRes,
+            blendFuncSeparatei = blend,
+            transparencyMode = transparencyMode,
+        )
+    }
+
+    /** Allocate our own GL color+depth textures + FBO, import into Filament. */
+    private fun allocateOffscreenTarget(
+        width: Int,
+        height: Int,
+    ): Boolean {
+        val e = engine ?: return false
+        releaseOffscreenTarget()
+
+        // GL framebuffer completeness check (mandatory).
+        val fbos = IntArray(1)
+        GLES20.glGenFramebuffers(1, fbos, 0)
+        glFramebuffer = fbos[0]
+
+        val colTex = IntArray(1)
+        GLES20.glGenTextures(1, colTex, 0)
+        glColorTexture = colTex[0]
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, glColorTexture)
+        GLES20.glTexImage2D(
+            GLES20.GL_TEXTURE_2D,
+            0,
+            GLES20.GL_RGBA,
+            width,
+            height,
+            0,
+            GLES20.GL_RGBA,
+            GLES20.GL_UNSIGNED_BYTE,
+            null,
+        )
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+
+        val depTex = IntArray(1)
+        GLES20.glGenTextures(1, depTex, 0)
+        glDepthTexture = depTex[0]
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, glDepthTexture)
+        // DEPTH16
+        GLES20.glTexImage2D(
+            GLES20.GL_TEXTURE_2D,
+            0,
+            GLES30_GL_DEPTH_COMPONENT16,
+            width,
+            height,
+            0,
+            GLES20.GL_DEPTH_COMPONENT,
+            GLES20.GL_UNSIGNED_SHORT,
+            null,
+        )
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_NEAREST)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_NEAREST)
+
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, glFramebuffer)
+        GLES20.glFramebufferTexture2D(
+            GLES20.GL_FRAMEBUFFER,
+            GLES20.GL_COLOR_ATTACHMENT0,
+            GLES20.GL_TEXTURE_2D,
+            glColorTexture,
+            0,
+        )
+        GLES20.glFramebufferTexture2D(
+            GLES20.GL_FRAMEBUFFER,
+            GLES20.GL_DEPTH_ATTACHMENT,
+            GLES20.GL_TEXTURE_2D,
+            glDepthTexture,
+            0,
+        )
+        val fbStatus = GLES20.glCheckFramebufferStatus(GLES20.GL_FRAMEBUFFER)
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
+
+        if (fbStatus != GLES20.GL_FRAMEBUFFER_COMPLETE) {
+            // Mandatory GL_FRAMEBUFFER_COMPLETE guard.
+            releaseOffscreenTarget()
+            return false
+        }
+
+        // Flush pending GL work BEFORE importing textures into Filament.
+        GLES20.glFlush()
+
+        colorTexture =
+            Texture
+                .Builder()
+                .width(width)
+                .height(height)
+                .levels(1)
+                .sampler(Texture.Sampler.SAMPLER_2D)
+                .format(Texture.InternalFormat.RGBA8)
+                .usage(Texture.Usage.COLOR_ATTACHMENT or Texture.Usage.SAMPLEABLE)
+                .importTexture(glColorTexture.toLong())
+                .build(e)
+        depthTexture =
+            Texture
+                .Builder()
+                .width(width)
+                .height(height)
+                .levels(1)
+                .sampler(Texture.Sampler.SAMPLER_2D)
+                .format(Texture.InternalFormat.DEPTH16)
+                .usage(Texture.Usage.DEPTH_ATTACHMENT)
+                .importTexture(glDepthTexture.toLong())
+                .build(e)
+
+        renderTarget =
+            RenderTarget
+                .Builder()
+                .texture(RenderTarget.AttachmentPoint.COLOR, colorTexture)
+                .texture(RenderTarget.AttachmentPoint.DEPTH, depthTexture)
+                .build(e)
+
+        allocatedWidth = width
+        allocatedHeight = height
+        return renderTarget != null
+    }
+
+    /** WBOIT runtime gating. */
+    fun applyBlendFuncSeparatei(
+        index: Int,
+        srcRgb: Int,
+        dstRgb: Int,
+        srcAlpha: Int,
+        dstAlpha: Int,
+    ) {
+        if (blendFuncSeparateiEnabled()) {
+            GLES32.glBlendFuncSeparatei(index, srcRgb, dstRgb, srcAlpha, dstAlpha)
+        } else {
+            // Fallback: non-indexed blend func.
+            GLES20.glBlendFuncSeparate(srcRgb, dstRgb, srcAlpha, dstAlpha)
+        }
+    }
+
+    /**
+     * Render one standalone frame into the offscreen target. Returns the GL
+     * color texture id. `glFlush()` before import; `engine.flushAndWait()`
+     * after `renderStandaloneView`.
+     */
+    fun renderStandaloneView(transparencyMode: Stage3DTransparencyMode = Stage3DTransparencyMode.OPAQUE): Int {
+        val e = engine ?: return 0
+        val v = view ?: return 0
+        if (renderTarget == null) return 0
+        v.blendMode = transparencyMode.filamentBlendMode
+        v.camera?.let { cam ->
+            cameraController.applyToFilament(
+                cam,
+                allocatedWidth.toDouble() / allocatedHeight.coerceAtLeast(1).toDouble(),
+            )
+        }
+
+        renderer?.renderStandaloneView(v)
+        // Wait for Filament to finish GPU work before using the GL texture.
+        e.flushAndWait()
+        return glColorTexture
+    }
+
+    /** Apply WBOIT separate-blend for a pass if supported. */
+    fun withWboitBlending(block: () -> Unit) {
+        GLES20.glEnable(GLES20.GL_BLEND)
+        if (blendFuncSeparateiEnabled()) {
+            // WBOIT accum + revealage separate blending.
+            applyBlendFuncSeparatei(0, GLES20.GL_ONE, GLES20.GL_ONE, GLES20.GL_ONE, GLES20.GL_ONE)
+            applyBlendFuncSeparatei(
+                1,
+                GLES20.GL_ZERO,
+                GLES20.GL_ONE_MINUS_SRC_ALPHA,
+                GLES20.GL_ZERO,
+                GLES20.GL_ONE_MINUS_SRC_ALPHA,
+            )
+        } else {
+            GLES20.glBlendFuncSeparate(GLES20.GL_ONE, GLES20.GL_ONE, GLES20.GL_ONE, GLES20.GL_ONE)
+        }
+        block()
+    }
+
+    /** GL color texture id (0 if none). */
+    val outputTextureId: Int get() = glColorTexture
+
+    fun setTransparencyMode(mode: Stage3DTransparencyMode) {
+        view?.blendMode = mode.filamentBlendMode
+    }
+
+    fun trimCaches() {
+        engine?.flush()
+        // Drop no persistent CPU caches; let GPU caches drain.
+    }
+
+    /** Release Filament + GL resources. Callable before `eglCore.destroy()`. */
+    fun release() = destroy()
+
+    /** Callable before `eglCore.destroy()`. */
+    fun destroy() {
+        lightRig?.release()
+        lightRig = null
+        gltfModelLoader?.release()
+        gltfModelLoader = null
+        releaseOffscreenTarget()
+        val e = engine
+        if (e != null) {
+            view?.let { e.destroy(it) }
+            scene?.let { e.destroy(it) }
+            renderer?.let { e.destroy(it) }
+            e.destroy()
+        }
+        view = null
+        scene = null
+        renderer = null
+        engine = null
+        created = false
+    }
+
+    private fun releaseOffscreenTarget() {
+        val e = engine
+        renderTarget?.let { e?.destroy(it) }
+        colorTexture?.let { e?.destroy(it) }
+        depthTexture?.let { e?.destroy(it) }
+        renderTarget = null
+        colorTexture = null
+        depthTexture = null
+        if (glFramebuffer != 0) {
+            GLES20.glDeleteFramebuffers(1, intArrayOf(glFramebuffer), 0)
+            glFramebuffer = 0
+        }
+        if (glColorTexture != 0) {
+            GLES20.glDeleteTextures(1, intArrayOf(glColorTexture), 0)
+            glColorTexture = 0
+        }
+        if (glDepthTexture != 0) {
+            GLES20.glDeleteTextures(1, intArrayOf(glDepthTexture), 0)
+            glDepthTexture = 0
+        }
+        allocatedWidth = 0
+        allocatedHeight = 0
+    }
+
+    companion object {
+        const val TIER3_VRAM_BUDGET_MB: Int = DeviceCapabilityProfile.TIER3_VRAM_BUDGET_MB
+        const val TIER3_VRAM_BUDGET_BYTES: Long = TIER3_VRAM_BUDGET_MB.toLong() * 1024L * 1024L
+        const val MAX_HALF_RES_WIDTH: Int = 960
+        const val MAX_HALF_RES_HEIGHT: Int = 540
+        const val COLOR_BYTES_PER_PIXEL: Long = 4L
+        const val DEPTH_BYTES_PER_PIXEL: Long = 2L
+
+        // GLES30.GL_DEPTH_COMPONENT16 = 0x81A5 (GLES20 has no constant; avoid API pulls).
+        const val GLES30_GL_DEPTH_COMPONENT16: Int = 0x81A5
+
+        /** ~5.2 MB half-res RGBA8+DEPTH16 at 960x540. */
+        const val HALF_RES_960X540_BYTES: Long = 960L * 540L * (COLOR_BYTES_PER_PIXEL + DEPTH_BYTES_PER_PIXEL)
+    }
+}
