@@ -28,13 +28,54 @@ object AudioPrerollTrimmer {
         val totalFrames = totalShorts / channels
         val deltaUs = startPtsUs - bufferPtsUs
         // Avoid overflow for extreme deltas.
-        val skipFramesLong = if (deltaUs >= Long.MAX_VALUE / sampleRate) {
-            totalFrames.toLong()
-        } else {
-            ((deltaUs * sampleRate.toLong()) / 1_000_000L)
-        }
+        val skipFramesLong =
+            if (deltaUs >= Long.MAX_VALUE / sampleRate) {
+                totalFrames.toLong()
+            } else {
+                ((deltaUs * sampleRate.toLong()) / 1_000_000L)
+            }
         val skipFrames = skipFramesLong.coerceIn(0L, totalFrames.toLong()).toInt()
         return skipFrames * channels
+    }
+}
+
+/**
+ * Thread-safe monotonic guard for AudioTrack playback-head positions.
+ *
+ * `AudioTrack.stop()` resets `playbackHeadPosition` to 0; without a guard the
+ * UI audio-master clock briefly reads 0 and forces a backward seek. This class
+ * rejects such backward jumps (returns null) while allowing a fresh start after
+ * [reset]. Pure Kotlin: JVM unit-testable without Android.
+ */
+class AudioClockGuard {
+    @Volatile
+    private var lastMonotonicUs: Long = 0L
+
+    /** Last accepted monotonic position, in microseconds. */
+    fun lastUs(): Long = lastMonotonicUs
+
+    /** Allows a fresh start from 0 (called by AudioPlayback.start before playing). */
+    fun reset() {
+        lastMonotonicUs = 0L
+    }
+
+    /**
+     * Returns the monotonic head position in microseconds, or null when the
+     * track is not actively playing or the head went backwards (EOF reset).
+     */
+    @Synchronized
+    fun computePositionUs(
+        playState: Int,
+        playingStateValue: Int,
+        headFrames: Int,
+        sampleRate: Int,
+        isActive: Boolean,
+    ): Long? {
+        if (!isActive || playState != playingStateValue || sampleRate <= 0) return null
+        val rawUs = (headFrames.toLong() and 0xFFFFFFFFL) * 1_000_000L / sampleRate
+        if (rawUs < lastMonotonicUs) return null
+        lastMonotonicUs = rawUs
+        return rawUs
     }
 }
 
@@ -59,6 +100,7 @@ class AudioPlayback(
     private var hasAudioTrack = false
 
     private val wakeLock = Object()
+    private val clockGuard = AudioClockGuard()
     private val compressorState = FloatArray(1)
     private val eqState = FloatArray(12)
 
@@ -75,6 +117,7 @@ class AudioPlayback(
         if (running) return
         startPtsUs = ptsUs.coerceAtLeast(0L)
         eqState.fill(0f)
+        clockGuard.reset()
         running = true
         thread =
             Thread({ decodeLoop() }, "KinetixAudioDecode").also { it.start() }
@@ -99,13 +142,22 @@ class AudioPlayback(
     fun startPtsUs(): Long = startPtsUs
 
     /** True while a decoded audio track is feeding AudioTrack. */
-    fun isActive(): Boolean = running && hasAudioTrack
+    fun isActive(): Boolean = running && hasAudioTrack && audioTrack?.playState == AudioTrack.PLAYSTATE_PLAYING
 
-    /** Frames played since [start], converted to microseconds. */
-    fun positionUs(): Long {
-        val frames = audioTrack?.playbackHeadPosition ?: 0
-        return frames.toLong() * 1_000_000L / sampleRate.coerceAtLeast(1)
+    /** Monotonic playback position in microseconds, or null when not advancing. */
+    fun positionUsOrNull(): Long? {
+        val track = audioTrack ?: return null
+        return clockGuard.computePositionUs(
+            playState = track.playState,
+            playingStateValue = AudioTrack.PLAYSTATE_PLAYING,
+            headFrames = track.playbackHeadPosition,
+            sampleRate = sampleRate,
+            isActive = isActive(),
+        )
     }
+
+    /** Frames played since [start], converted to microseconds (legacy Long API). */
+    fun positionUs(): Long = positionUsOrNull() ?: clockGuard.lastUs()
 
     fun restart(ptsUs: Long) {
         stop()
@@ -197,10 +249,13 @@ class AudioPlayback(
                     val byteCount = (info.size / 2) * 2
                     if (buffer != null && byteCount > 0) {
                         val slice =
-                            buffer.duplicate().apply {
-                                position(info.offset)
-                                limit(info.offset + byteCount)
-                            }.slice().order(ByteOrder.nativeOrder())
+                            buffer
+                                .duplicate()
+                                .apply {
+                                    position(info.offset)
+                                    limit(info.offset + byteCount)
+                                }.slice()
+                                .order(ByteOrder.nativeOrder())
                         val shorts = ShortArray(byteCount / 2)
                         slice.asShortBuffer().get(shorts)
                         val skipShorts =
@@ -248,7 +303,11 @@ class AudioPlayback(
                     if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) break
                 }
             }
-            track.stop()
+            hasAudioTrack = false
+            running = false
+            runCatching {
+                if (track.playState == AudioTrack.PLAYSTATE_PLAYING) track.stop()
+            }
         } catch (throwable: Throwable) {
             Log.w(TAG, "audio playback failed for $sourcePath", throwable)
         } finally {
@@ -257,9 +316,18 @@ class AudioPlayback(
     }
 
     private fun releaseInternal() {
+        // Flags first: a concurrent stop()/restart() must never see a live
+        // track after we begin tearing it down (no head-reset race, no ISE).
         hasAudioTrack = false
-        runCatching { audioTrack?.release() }
+        running = false
+        val track = audioTrack
         audioTrack = null
+        if (track != null) {
+            runCatching {
+                if (track.playState == AudioTrack.PLAYSTATE_PLAYING) track.stop()
+            }
+            runCatching { track.release() }
+        }
         runCatching { codec?.stop() }
         runCatching { codec?.release() }
         codec = null

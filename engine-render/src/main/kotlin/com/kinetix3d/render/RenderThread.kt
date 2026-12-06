@@ -6,6 +6,7 @@
 
 package com.kinetix3d.render
 
+import android.opengl.GLES20
 import android.opengl.GLES30
 import android.os.Handler
 import android.os.HandlerThread
@@ -46,6 +47,12 @@ class RenderThread(
     @Volatile
     private var pausedForExport = false
 
+    /** Last created source; used for honest backend/latched telemetry. */
+    private var activeSource: SourceTexture? = null
+
+    @Volatile
+    private var sourceErrorListener: ((String?) -> Unit)? = null
+
     private var lastTicket: RenderTicket? = null
 
     private var eglCore: EglCore? = null
@@ -70,6 +77,11 @@ class RenderThread(
 
     fun setStatsListener(listener: ((RenderStats) -> Unit)?) {
         statsListener = listener
+    }
+
+    /** Receives human-readable source failures (null when a source is clean/absent). */
+    fun setSourceErrorListener(listener: ((String?) -> Unit)?) {
+        sourceErrorListener = listener
     }
 
     @Volatile
@@ -162,6 +174,7 @@ class RenderThread(
             executor?.close()
             executor = null
             createSource()
+            hasRenderedTicket = false
             lastTicket?.let { pendingTicket.set(it) }
             renderFrame()
         }
@@ -175,6 +188,7 @@ class RenderThread(
             executor?.close()
             executor = null
             createSource()
+            hasRenderedTicket = false
             lastTicket?.let { pendingTicket.set(it) }
             renderFrame()
         }
@@ -300,20 +314,20 @@ class RenderThread(
             return
         }
         val path = sourcePath
+        if (path == null) {
+            // Clean Obsidian empty canvas: never a synthetic checkerboard pattern.
+            executor?.close()
+            executor = null
+            activeSource = null
+            sourceErrorListener?.invoke(null)
+            return
+        }
         val decoderLeases = ensureDecoderPool()
         val source =
-            when {
-                path == null -> {
-                    ProceduralSource()
-                }
-
-                isVideoPath(path) -> {
-                    MediaCodecSource(path, decoderLeases) { requestFrame() }
-                }
-
-                else -> {
-                    MediaSource(path)
-                }
+            if (isVideoPath(path)) {
+                MediaCodecSource(path, decoderLeases) { requestFrame() }
+            } else {
+                MediaSource(path)
             }
         val overlayPath = overlaySourcePath
         val overlay =
@@ -341,8 +355,12 @@ class RenderThread(
             )
         if (runCatching { dag.initialize() }.getOrDefault(false)) {
             executor = dag
+            activeSource = source
+            sourceErrorListener?.invoke(null)
         } else {
             Log.e(TAG, "DAG executor initialization failed; using test pattern")
+            sourceErrorListener?.invoke("Could not initialize media pipeline for ${File(path).name}")
+            activeSource = null
             dag.close()
         }
     }
@@ -377,6 +395,11 @@ class RenderThread(
         val startNanos = System.nanoTime()
         // Phase 6D: every rendered frame advances the breadcrumb generation exactly once.
         generation = (generation + 1L).coerceAtLeast(1L)
+
+        if (sourcePath == null) {
+            renderEmptyCanvas(core, startNanos)
+            return
+        }
 
         val ticket = pendingTicket.getAndSet(null)
         if (ticket != null) {
@@ -481,7 +504,14 @@ class RenderThread(
                         if (core.swapBuffers()) {
                             hasRenderedTicket = true
                             runCatching { renderLock.clearAfterSwap() }
-                            recordFrame(startNanos, plan)
+                            recordFrame(
+                                startNanos = startNanos,
+                                plan = plan,
+                                backend = backendFor(activeSource),
+                                latched = activeSource?.isFrameReady ?: false,
+                                sourceName = sourceName(),
+                                passCount = plan.passes.size,
+                            )
                             return
                         }
                     }
@@ -505,15 +535,64 @@ class RenderThread(
         val drawn = pattern.drawToWindow(fboPool, width, height, timeSeconds, core.isEs3)
         if (drawn && core.swapBuffers()) {
             runCatching { renderLock.clearAfterSwap() }
-            recordFrame(startNanos, null)
+            recordFrame(
+                startNanos = startNanos,
+                plan = null,
+                backend = RenderBackend.TEST_PATTERN,
+                latched = false,
+                sourceName = sourceName(),
+                passCount = 0,
+            )
         } else {
             Log.w(TAG, "frame draw/swap failed")
         }
     }
 
+    /**
+     * Clean Obsidian empty canvas for sourcePath == null: clears the window
+     * surface to #0A0B0E, swaps, and reports backend=EMPTY latched=false.
+     */
+    private fun renderEmptyCanvas(
+        core: EglCore,
+        startNanos: Long,
+    ) {
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+        GLES20.glViewport(0, 0, width, height)
+        GLES20.glDisable(GLES20.GL_SCISSOR_TEST)
+        GLES20.glClearColor(0.039f, 0.043f, 0.055f, 1.0f)
+        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+        runCatching { renderLock.beginFrame(generation, 0L) }
+        if (core.swapBuffers()) {
+            runCatching { renderLock.clearAfterSwap() }
+            recordFrame(
+                startNanos = startNanos,
+                plan = null,
+                backend = RenderBackend.EMPTY,
+                latched = false,
+                sourceName = "none",
+                passCount = 0,
+            )
+        } else {
+            Log.w(TAG, "empty canvas swap failed")
+        }
+    }
+
+    private fun backendFor(source: SourceTexture?): RenderBackend =
+        when (source) {
+            is MediaCodecSource -> RenderBackend.DAG_VIDEO
+            is MediaSource -> RenderBackend.DAG_IMAGE
+            else -> RenderBackend.EMPTY
+        }
+
+    private fun sourceName(): String = sourcePath?.let { File(it).name } ?: "none"
+
     private fun recordFrame(
         startNanos: Long,
         plan: RenderPlan?,
+        backend: RenderBackend,
+        latched: Boolean,
+        sourceName: String,
+        passCount: Int,
     ) {
         val now = System.nanoTime()
         val frameNanos = (now - startNanos).coerceAtLeast(0L)
@@ -536,7 +615,8 @@ class RenderThread(
             "KinetixRenderStats",
             "frames=$totalRenderedFrames fps=${String.format(java.util.Locale.US, "%.1f", emaFps)} " +
                 "frameMs=${String.format(java.util.Locale.US, "%.2f", emaFrameNanos / 1_000_000.0)} " +
-                "tiles=${plan?.tiles?.size ?: 0}",
+                "tiles=${plan?.tiles?.size ?: 0} backend=${backend.name} latched=$latched " +
+                "source=$sourceName passes=$passCount",
         )
         statsListener?.invoke(
             RenderStats(
@@ -555,6 +635,7 @@ class RenderThread(
         runCatching { executor?.destroyStage3D() }
         executor?.close()
         executor = null
+        activeSource = null
         renderer?.release()
         renderer = null
         pool?.close()
@@ -581,6 +662,9 @@ class RenderThread(
         private const val SURFACE_DESTROY_TIMEOUT_MS = 1_500L
     }
 }
+
+/** Honest classification of the output actually presented for a frame. */
+enum class RenderBackend { DAG_VIDEO, DAG_IMAGE, EMPTY, TEST_PATTERN }
 
 /** Case-insensitive video container check shared across source selection. */
 fun isVideoPath(path: String): Boolean {

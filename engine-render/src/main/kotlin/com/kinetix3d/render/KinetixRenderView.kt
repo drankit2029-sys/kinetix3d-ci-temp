@@ -55,6 +55,9 @@ class KinetixRenderView
         /** Preview telemetry callback, delivered on the UI thread. */
         var onStats: ((RenderStats) -> Unit)? = null
 
+        /** Human-readable media/source error, delivered on the UI thread; null clears it. */
+        var onSourceError: ((String?) -> Unit)? = null
+
         private val glslErrorsMutable = MutableStateFlow<List<GlslError>>(emptyList())
 
         /** Structured live-GLSL compile errors from the last sandbox compile. */
@@ -63,6 +66,7 @@ class KinetixRenderView
         init {
             renderThread.setSourcePath(findTestMedia(context))
             renderThread.setStatsListener { stats -> post { onStats?.invoke(stats) } }
+            renderThread.setSourceErrorListener { message -> post { onSourceError?.invoke(message) } }
             renderThread.setGlslErrorsListener { errors -> glslErrorsMutable.value = errors }
             holder.addCallback(this)
             holder.setFormat(PixelFormat.RGBX_8888)
@@ -183,6 +187,7 @@ class KinetixRenderView
             if (!released.compareAndSet(false, true)) return
             holder.removeCallback(this)
             onStats = null
+            onSourceError = null
             renderThread.close()
         }
 

@@ -164,6 +164,9 @@ class MainActivity : ComponentActivity() {
         val openStage3D = intent.getBooleanExtra("kinetix_open_stage3d", false)
         val openGlslEditor = intent.getBooleanExtra("kinetix_open_glsl_editor", false)
         val exportFormat = intent.getStringExtra("kinetix_export_format")
+        // TASK-006F: deterministic paused-frame extras for the uncheatable FX gate.
+        val debugFx = intent.getStringExtra("kinetix_debug_fx")
+        val seekUs = intent.getLongExtra("kinetix_seek_us", -1L)
         val hasAny =
             importPath != null ||
                 autoPlay ||
@@ -181,7 +184,9 @@ class MainActivity : ComponentActivity() {
                 openExportSheet ||
                 openStage3D ||
                 openGlslEditor ||
-                exportFormat != null
+                exportFormat != null ||
+                debugFx != null ||
+                seekUs >= 0L
         if (!hasAny) return null
         return DebugAutomationConfig(
             importPath = importPath,
@@ -201,6 +206,8 @@ class MainActivity : ComponentActivity() {
             openStage3D = openStage3D,
             openGlslEditor = openGlslEditor,
             exportFormat = exportFormat,
+            debugFx = debugFx,
+            seekUs = seekUs,
             nonce = System.nanoTime(),
         )
     }

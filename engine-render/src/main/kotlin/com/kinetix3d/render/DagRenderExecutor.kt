@@ -38,7 +38,7 @@ import com.kinetix3d.render.text.Text2DKernel
 
 class DagRenderExecutor(
     private val pool: ReferenceCountedFboPool,
-    private val source: SourceTexture = ProceduralSource(),
+    private val source: SourceTexture,
     private val overlaySource: SourceTexture? = null,
     private val eglCore: EglCore? = null,
     private val profile: DeviceCapabilityProfile = DeviceCapabilityProfile.tier2Default(),
@@ -94,33 +94,59 @@ class DagRenderExecutor(
 
     @Volatile private var lastPolygons: Map<String, PolygonShape> = emptyMap()
 
-    fun initialize(): Boolean =
-        source.initialize() &&
-            (overlaySource?.initialize() ?: true) &&
-            passThrough.initialize() &&
-            externalPassThrough.initialize() &&
-            colorSuite.initialize() &&
-            blur.initialize() &&
-            tiles.initialize() &&
-            glow.initialize() &&
-            warp.initialize() &&
-            glitch.initialize() &&
-            vectorify.initialize() &&
-            keyer.initialize() &&
-            oscillate.initialize() &&
-            optics.initialize() &&
-            layerStyle.initialize() &&
-            cornerPin.initialize() &&
-            composite.initialize() &&
-            // ---- Phase 5B ----
-            blurAndGlow.initialize() &&
-            distortAndStyle.initialize() &&
-            colorAndTime.initialize() &&
-            particles2D.initialize() &&
-            text2D.initialize() &&
-            particles3D.initialize() &&
-            initWboitQuad() &&
-            initAbQuad()
+    private val kernelInit = OptionalKernelInitTracker()
+
+    /**
+     * Read-only snapshot of optional FX kernels whose shader/program init failed.
+     * A failure here never aborts core initialization: [render] bypasses the
+     * matching passes and keeps the required input/pass-through output intact.
+     */
+    val failedKernels: Set<String> get() = kernelInit.failedKernels
+
+    /**
+     * Runs one optional kernel initializer in isolation. Returns the kernel's
+     * result (false when it throws) and records the name on failure.
+     */
+    internal fun initOptional(
+        name: String,
+        block: () -> Boolean,
+    ): Boolean {
+        val ok = kernelInit.initOptional(name, block)
+        if (!ok) Log.e(TAG, "optional kernel init failed: $name")
+        return ok
+    }
+
+    fun initialize(): Boolean {
+        val required =
+            source.initialize() &&
+                (overlaySource?.initialize() ?: true) &&
+                passThrough.initialize() &&
+                externalPassThrough.initialize()
+        if (!required) return false
+        initOptional("colorSuite") { colorSuite.initialize() }
+        initOptional("blur") { blur.initialize() }
+        initOptional("tiles") { tiles.initialize() }
+        initOptional("glow") { glow.initialize() }
+        initOptional("warp") { warp.initialize() }
+        initOptional("glitch") { glitch.initialize() }
+        initOptional("vectorify") { vectorify.initialize() }
+        initOptional("keyer") { keyer.initialize() }
+        initOptional("oscillate") { oscillate.initialize() }
+        initOptional("optics") { optics.initialize() }
+        initOptional("layerStyle") { layerStyle.initialize() }
+        initOptional("cornerPin") { cornerPin.initialize() }
+        initOptional("composite") { composite.initialize() }
+        // ---- Phase 5B ----
+        initOptional("blurAndGlow") { blurAndGlow.initialize() }
+        initOptional("distortAndStyle") { distortAndStyle.initialize() }
+        initOptional("colorAndTime") { colorAndTime.initialize() }
+        initOptional("particles2D") { particles2D.initialize() }
+        initOptional("text2D") { text2D.initialize() }
+        initOptional("particles3D") { particles3D.initialize() }
+        initOptional("wboitQuad") { initWboitQuad() }
+        initOptional("abQuad") { initAbQuad() }
+        return true
+    }
 
     fun render(
         plan: RenderPlan,
@@ -249,6 +275,7 @@ class DagRenderExecutor(
                         }
 
                         "kinetix.color-suite" -> {
+                            if (kernelInit.isFailed("colorSuite")) continue
                             val out = pool.acquire(roiWidth, roiHeight) ?: return false
                             colorAndTime.renderColorSuite(
                                 inputTexture = currentTexture,
@@ -277,6 +304,7 @@ class DagRenderExecutor(
                         }
 
                         "kinetix.tiles" -> {
+                            if (kernelInit.isFailed("tiles")) continue
                             val out = pool.acquire(roiWidth, roiHeight) ?: return false
                             distortAndStyle.renderTiles(
                                 inputTexture = currentTexture,
@@ -298,6 +326,7 @@ class DagRenderExecutor(
                         }
 
                         "kinetix.blur" -> {
+                            if (kernelInit.isFailed("blur")) continue
                             val out = pool.acquire(roiWidth, roiHeight) ?: return false
                             val radiusPx = param(graph, pass.nodeId, "radius", 0.02f) * viewportHeight
                             val quality = param(graph, pass.nodeId, "quality", 2f).toInt().coerceIn(1, 4)
@@ -435,6 +464,7 @@ class DagRenderExecutor(
                         }
 
                         "kinetix.glow" -> {
+                            if (kernelInit.isFailed("glow")) continue
                             val out = pool.acquire(roiWidth, roiHeight) ?: return false
                             val glowMode = pass.modeId ?: "optical_mip"
                             val ok =
@@ -467,6 +497,7 @@ class DagRenderExecutor(
                         }
 
                         "kinetix.warp" -> {
+                            if (kernelInit.isFailed("warp")) continue
                             val out = pool.acquire(roiWidth, roiHeight) ?: return false
                             warp.render(
                                 inputTexture = currentTexture,
@@ -497,6 +528,7 @@ class DagRenderExecutor(
                         }
 
                         "kinetix.glitch" -> {
+                            if (kernelInit.isFailed("glitch")) continue
                             val out = pool.acquire(roiWidth, roiHeight) ?: return false
                             if (pass.modeId == "datamosh") {
                                 // Phase 5B datamosh backed by ColorAndTimeKernels
@@ -539,6 +571,7 @@ class DagRenderExecutor(
                         }
 
                         "kinetix.vectorify" -> {
+                            if (kernelInit.isFailed("vectorify")) continue
                             val out = pool.acquire(roiWidth, roiHeight) ?: return false
                             distortAndStyle.renderVectorify(
                                 inputTexture = currentTexture,
@@ -558,6 +591,7 @@ class DagRenderExecutor(
                         }
 
                         "kinetix.keyer" -> {
+                            if (kernelInit.isFailed("keyer")) continue
                             val out = pool.acquire(roiWidth, roiHeight) ?: return false
                             colorAndTime.renderKeyer(
                                 inputTexture = currentTexture,
@@ -582,6 +616,7 @@ class DagRenderExecutor(
                         }
 
                         "kinetix.oscillate" -> {
+                            if (kernelInit.isFailed("oscillate")) continue
                             val out = pool.acquire(roiWidth, roiHeight) ?: return false
                             distortAndStyle.renderOscillate(
                                 inputTexture = currentTexture,
@@ -603,6 +638,7 @@ class DagRenderExecutor(
                         }
 
                         "kinetix.optics" -> {
+                            if (kernelInit.isFailed("optics")) continue
                             val out = pool.acquire(roiWidth, roiHeight) ?: return false
                             distortAndStyle.renderOptics(
                                 inputTexture = currentTexture,
@@ -627,6 +663,7 @@ class DagRenderExecutor(
                         }
 
                         "kinetix.layer-style" -> {
+                            if (kernelInit.isFailed("layerStyle")) continue
                             val out = pool.acquire(roiWidth, roiHeight) ?: return false
                             distortAndStyle.renderLayerStyle(
                                 inputTexture = currentTexture,
@@ -651,6 +688,7 @@ class DagRenderExecutor(
                         }
 
                         "kinetix.corner-pin" -> {
+                            if (kernelInit.isFailed("cornerPin")) continue
                             val out = pool.acquire(roiWidth, roiHeight) ?: return false
                             val aspect = viewportHeight.toFloat() / viewportWidth
                             val corners =
@@ -692,6 +730,7 @@ class DagRenderExecutor(
                         }
 
                         "kinetix.copy-background" -> {
+                            if (kernelInit.isFailed("distortAndStyle")) continue
                             val out = pool.acquire(roiWidth, roiHeight) ?: return false
                             distortAndStyle.renderCopyBackground(
                                 currentTexture = currentTexture,
@@ -713,6 +752,7 @@ class DagRenderExecutor(
                         }
 
                         "kinetix.time-fx" -> {
+                            if (kernelInit.isFailed("colorAndTime")) continue
                             val out = pool.acquire(roiWidth, roiHeight) ?: return false
                             val tfMode = pass.modeId ?: "echo"
                             if (tfMode == "datamosh") {
@@ -746,6 +786,7 @@ class DagRenderExecutor(
                         }
 
                         "kinetix.particles2d" -> {
+                            if (kernelInit.isFailed("particles2D")) continue
                             val out = pool.acquire(roiWidth, roiHeight) ?: return false
                             particles2D.render(
                                 inputTexture = currentTexture,
@@ -773,6 +814,7 @@ class DagRenderExecutor(
                         }
 
                         "kinetix.text2d" -> {
+                            if (kernelInit.isFailed("text2D")) continue
                             val out = pool.acquire(roiWidth, roiHeight) ?: return false
                             text2D.render(
                                 graph = graph,
@@ -841,6 +883,7 @@ class DagRenderExecutor(
 
                         // ---- Phase 6 integration: deterministic 3D particles ----
                         "kinetix.particles3d" -> {
+                            if (kernelInit.isFailed("particles3D")) continue
                             val out = pool.acquire(roiWidth, roiHeight) ?: return false
                             val config =
                                 Particles3DConfig(
@@ -926,6 +969,7 @@ class DagRenderExecutor(
                         }
 
                         "kinetix.composite" -> {
+                            if (kernelInit.isFailed("composite")) continue
                             val out = pool.acquire(roiWidth, roiHeight) ?: return false
                             val overlay = overlaySource
                             if (overlay == null) {
@@ -1449,4 +1493,27 @@ fun computeLetterboxViewport(
         padY = padY,
         fit = fit,
     )
+}
+
+/**
+ * Pure-Kotlin tracker for optional kernel initialization (JVM-unit-testable).
+ * A failed or throwing initializer is recorded by name and never aborts core
+ * initialization; required kernels stay outside this tracker on purpose.
+ */
+class OptionalKernelInitTracker {
+    private val failed = linkedSetOf<String>()
+
+    /** Read-only snapshot: later failures never mutate an already-returned set. */
+    val failedKernels: Set<String> get() = failed.toSet()
+
+    fun isFailed(name: String): Boolean = name in failed
+
+    fun initOptional(
+        name: String,
+        block: () -> Boolean,
+    ): Boolean {
+        val ok = runCatching(block).getOrDefault(false)
+        if (!ok) failed += name
+        return ok
+    }
 }

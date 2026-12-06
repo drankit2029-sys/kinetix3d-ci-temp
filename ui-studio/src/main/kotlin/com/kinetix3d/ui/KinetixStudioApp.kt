@@ -127,6 +127,7 @@ import com.kinetix3d.media.ScheduledClip
 import com.kinetix3d.media.WaveformGenerator
 import com.kinetix3d.model.AssetKind
 import com.kinetix3d.model.BuiltInTransitions
+import com.kinetix3d.model.ClipNode
 import com.kinetix3d.model.DeviceCapabilityProfile
 import com.kinetix3d.model.DirtyRenderLock
 import com.kinetix3d.model.GraphNode
@@ -142,6 +143,8 @@ import com.kinetix3d.model.PresetBundleCodec
 import com.kinetix3d.model.ProjectEditor
 import com.kinetix3d.model.ProjectState
 import com.kinetix3d.model.Stage3DAndSimSchemas
+import com.kinetix3d.model.TrackNode
+import com.kinetix3d.model.TrackType
 import com.kinetix3d.model.TransientMutationManager
 import com.kinetix3d.model.Vec2
 import com.kinetix3d.model.VideoMime
@@ -257,10 +260,125 @@ data class DebugAutomationConfig(
     val openStage3D: Boolean = false,
     val openGlslEditor: Boolean = false,
     val exportFormat: String? = null,
+    // TASK-006F deterministic paused-frame extras (Gate B)
+    val debugFx: String? = null,
+    val seekUs: Long = -1L,
     val nonce: Long = System.nanoTime(),
 )
 
 private fun formatSeconds(us: Long): String = String.format(Locale.US, "%.1fs", us / 1_000_000.0)
+
+private const val MIN_IMAGE_CLIP_US = 3_000_000L
+private const val MIN_BOUND_CLIP_US = 1_000_000L
+
+/**
+ * Rebinds the active V1 video clip (or the first V1 clip / a fresh one) to
+ * [asset] so a selected/imported video is never overridden by an older clip.
+ * Unbound demo placeholders are bound too, so scrubbing forward never drops
+ * back to an empty source. Returns the updated project and the playhead that
+ * shows the bound clip. Pure: unit-testable on the JVM.
+ */
+internal fun rebindV1ClipForAsset(
+    state: ProjectState,
+    asset: MediaAssetDescriptor,
+    playheadUs: Long,
+): Pair<ProjectState, Long> {
+    val composition = state.activeComposition()
+    val v1Track =
+        composition.tracks.firstOrNull { it.trackId == "V1" && it.type == TrackType.VIDEO }
+            ?: composition.tracks.firstOrNull { it.type == TrackType.VIDEO }
+    val v1TrackId = v1Track?.trackId ?: "V1"
+    val tracks =
+        if (v1Track == null) {
+            composition.tracks.add(TrackNode(v1TrackId, TrackType.VIDEO))
+        } else {
+            composition.tracks
+        }
+    var clips = composition.clips
+
+    fun bound(clip: ClipNode): ClipNode {
+        // Images (durationUs == 0) keep their clip length and NEVER collapse to 0.
+        val duration =
+            if (asset.durationUs <= 0L) {
+                clip.durationUs.coerceAtLeast(MIN_IMAGE_CLIP_US)
+            } else {
+                val available = (asset.durationUs - clip.sourceInUs).coerceAtLeast(1L)
+                clip.durationUs.coerceIn(1L, available)
+            }
+        return clip.copy(
+            assetId = asset.assetId,
+            timelineOutUs = clip.timelineInUs + duration,
+            sourceOutUs = clip.sourceInUs + duration,
+        )
+    }
+
+    val v1Clips = clips.values.filter { it.trackId == v1TrackId }.sortedBy { it.timelineInUs }
+    val active = v1Clips.firstOrNull { playheadUs >= it.timelineInUs && playheadUs < it.timelineOutUs }
+    var targetPlayheadUs = playheadUs
+    if (active != null) {
+        clips = clips.putting(active.clipId, bound(active))
+    } else {
+        val first = v1Clips.firstOrNull()
+        if (first != null) {
+            val rebound = bound(first)
+            clips = clips.putting(first.clipId, rebound)
+            targetPlayheadUs = rebound.timelineInUs
+        } else {
+            val duration =
+                if (asset.durationUs > 0L) {
+                    asset.durationUs.coerceAtLeast(MIN_BOUND_CLIP_US)
+                } else {
+                    MIN_IMAGE_CLIP_US
+                }
+            val clipId =
+                generateSequence(1) { it + 1 }
+                    .map { "v1-${asset.assetId}-$it" }
+                    .first { it !in clips }
+            clips =
+                clips.putting(
+                    clipId,
+                    ClipNode(
+                        clipId = clipId,
+                        trackId = v1TrackId,
+                        timelineInUs = 0L,
+                        timelineOutUs = duration,
+                        assetId = asset.assetId,
+                    ),
+                )
+            targetPlayheadUs = 0L
+        }
+    }
+    // Bind any remaining unbound V1 placeholders (e.g. demo clips).
+    clips.values
+        .filter { it.trackId == v1TrackId && it.assetId == null }
+        .toList()
+        .forEach { clips = clips.putting(it.clipId, bound(it)) }
+
+    val updatedComposition = composition.copy(clips = clips, tracks = tracks)
+    val updatedState =
+        state.copy(
+            mediaPool = state.mediaPool.putting(asset.assetId, asset),
+            compositions = state.compositions.putting(composition.compositionId, updatedComposition),
+        )
+    return updatedState to targetPlayheadUs
+}
+
+/** FX-sheet selection policy: picking an FX always exits the Node Studio override. */
+internal data class FxSheetSelection(
+    val nodeStudioGraph: NodeGraph?,
+    val selectedEffects: List<String>,
+)
+
+internal fun applyFxSheetSelection(
+    nodeStudioGraph: NodeGraph?,
+    effects: List<String>,
+): FxSheetSelection = FxSheetSelection(nodeStudioGraph = null, selectedEffects = effects)
+
+/** Node Studio graph wins only while it is non-null; the FX sheet clears it. */
+internal fun resolveEffectiveNodeGraph(
+    nodeStudioGraph: NodeGraph?,
+    demoGraph: NodeGraph,
+): NodeGraph = nodeStudioGraph ?: demoGraph
 
 private fun extractThumbnail(
     path: String,
@@ -441,6 +559,7 @@ fun KinetixStudioApp(
     var thumbnailsByPath by remember { mutableStateOf<Map<String, ImageBitmap>>(emptyMap()) }
     var waveformsByPath by remember { mutableStateOf<Map<String, FloatArray>>(emptyMap()) }
     var importStatus by remember { mutableStateOf<String?>(null) }
+    var mediaError by remember { mutableStateOf<String?>(null) }
     var inPointUs by remember { mutableLongStateOf(0L) }
     var outPointUs by remember { mutableLongStateOf(0L) }
     var showSettings by remember { mutableStateOf(false) }
@@ -637,7 +756,7 @@ fun KinetixStudioApp(
     val audioPositionUsProvider: () -> Long? = {
         val playback = audioPlayback
         if (playback != null && playback.isActive()) {
-            playback.startPtsUs() + playback.positionUs()
+            playback.positionUsOrNull()?.let { playback.startPtsUs() + it }
         } else {
             null
         }
@@ -746,6 +865,33 @@ fun KinetixStudioApp(
                 runCatching { store.recordSnapshot(updated) }
                     .onSuccess { persistenceStatus = "settings saved" }
                     .onFailure { persistenceStatus = "save failed" }
+            }
+        }
+    }
+
+    // Unified media selection: rebind V1 first so an older clip never overrides
+    // the chosen asset, then move the playhead onto the bound clip.
+    fun selectAssetForPreview(
+        asset: MediaAssetDescriptor,
+        persistToPrefs: Boolean = true,
+        persistToStore: Boolean = true,
+    ) {
+        val (updated, targetPlayheadUs) =
+            rebindV1ClipForAsset(demoState, asset, playheadUsState.longValue)
+        applyEdit(updated)
+        onPlayheadChange(targetPlayheadUs)
+        activeMediaPath = asset.uri
+        if (persistToPrefs) {
+            prefs.edit().putString("source_path", asset.uri).apply()
+        }
+        if (persistToStore) {
+            val store = projectStore
+            if (store != null) {
+                scope.launch {
+                    runCatching { store.recordSnapshot(updated) }
+                        .onSuccess { persistenceStatus = "asset selected" }
+                        .onFailure { persistenceStatus = "save failed" }
+                }
             }
         }
     }
@@ -1122,21 +1268,7 @@ fun KinetixStudioApp(
                         }
                     imported
                         .onSuccess { asset ->
-                            activeMediaPath = asset.uri
-                            prefs.edit().putString("source_path", asset.uri).apply()
-                            val updated =
-                                demoState.copy(
-                                    mediaPool = demoState.mediaPool.putting(asset.assetId, asset),
-                                )
-                            applyEdit(updated)
-                            val store = projectStore
-                            if (store != null) {
-                                scope.launch {
-                                    runCatching { store.recordSnapshot(updated) }
-                                        .onSuccess { persistenceStatus = "asset added" }
-                                        .onFailure { persistenceStatus = "save failed" }
-                                }
-                            }
+                            selectAssetForPreview(asset, persistToPrefs = true, persistToStore = true)
                             importStatus = "imported"
                             val proxyFps = importedSourceFps.coerceIn(1, 120)
                             Log.d(
@@ -1704,7 +1836,7 @@ fun KinetixStudioApp(
         view.setDeviceProfile(deviceProfile ?: DeviceCapabilityProfile.tier2Default())
     }
     // Phase 5D: Node Studio edits flow into the same render graph; workspace swaps never reset it.
-    val effectiveNodeGraph = nodeStudioGraphState ?: demoGraph
+    val effectiveNodeGraph = resolveEffectiveNodeGraph(nodeStudioGraphState, demoGraph)
     LaunchedEffect(renderView, demoState, effectiveNodeGraph, previewScale) {
         val view = renderView ?: return@LaunchedEffect
         view.setProjectState(demoState, effectiveNodeGraph)
@@ -1753,7 +1885,13 @@ fun KinetixStudioApp(
 
     LaunchedEffect(debugAutomation) {
         val cfg = debugAutomation ?: return@LaunchedEffect
-        val importedAsset = cfg.importPath?.let { path -> importMediaFile(File(path), persistToPrefs = false) }
+        val importedAsset =
+            cfg.importPath?.let { path ->
+                importMediaFile(File(path), persistToPrefs = false)?.also { asset ->
+                    // Automated runs never pollute kinetix.xml or projects/demo.
+                    selectAssetForPreview(asset, persistToPrefs = false, persistToStore = false)
+                }
+            }
         if (cfg.fullscreen) {
             previewFullscreen = true
         }
@@ -1863,6 +2001,21 @@ fun KinetixStudioApp(
         if (cfg.openGlslEditor) {
             showExportSheet = false
             showGlslEditor = true
+        }
+        // TASK-006F: deterministic paused-frame debug extras (Gate B). Forced last
+        // so it always wins over autoplay: exact pts + exact FX selection.
+        if (cfg.debugFx != null || cfg.seekUs >= 0L) {
+            isPlaying = false
+            onPlayheadChange(cfg.seekUs.takeIf { it >= 0L } ?: 2_000_000L)
+            cfg.debugFx?.let { fx ->
+                nodeStudioGraphState = null
+                selectedEffects =
+                    if (fx == "clean") {
+                        emptyList()
+                    } else {
+                        fx.split(",").map { it.trim() }.filter { it.isNotEmpty() }
+                    }
+            }
         }
         if (cfg.exportInUs >= 0L && cfg.exportOutUs > cfg.exportInUs) {
             inPointUs = cfg.exportInUs
@@ -2266,8 +2419,18 @@ fun KinetixStudioApp(
                                             FxRackPanel(
                                                 selectedEffects = selectedEffects,
                                                 minTouchTarget = minTouchTarget,
-                                                onSelectEffects = { selectedEffects = it },
-                                                onClearFx = { selectedEffects = emptyList() },
+                                                onSelectEffects = { effects ->
+                                                    val selection =
+                                                        applyFxSheetSelection(nodeStudioGraphState, effects)
+                                                    nodeStudioGraphState = selection.nodeStudioGraph
+                                                    selectedEffects = selection.selectedEffects
+                                                },
+                                                onClearFx = {
+                                                    val selection =
+                                                        applyFxSheetSelection(nodeStudioGraphState, emptyList())
+                                                    nodeStudioGraphState = selection.nodeStudioGraph
+                                                    selectedEffects = selection.selectedEffects
+                                                },
                                                 compositeBlendMode = compositeBlendMode,
                                                 onSelectBlendMode = { compositeBlendMode = it },
                                                 kernelEffects = KERNEL_EFFECTS,
@@ -2807,7 +2970,15 @@ fun KinetixStudioApp(
                                     } else {
                                         poolItems.forEach { asset ->
                                             Row(
-                                                Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                                                Modifier
+                                                    .fillMaxWidth()
+                                                    .clickable {
+                                                        selectAssetForPreview(
+                                                            asset,
+                                                            persistToPrefs = true,
+                                                            persistToStore = true,
+                                                        )
+                                                    }.padding(vertical = 4.dp),
                                                 verticalAlignment = Alignment.CenterVertically,
                                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                             ) {
@@ -2893,6 +3064,7 @@ fun KinetixStudioApp(
                                 decoderPool?.let { view.setDecoderPool(it) }
                                 onRegisterRenderView(view)
                                 view.onStats = { stats -> renderStatsState.value = stats }
+                                view.onSourceError = { err -> mediaError = err }
                                 renderView = view
                                 view.setSourcePath(activeSourcePath)
                             }
@@ -2901,6 +3073,42 @@ fun KinetixStudioApp(
                         // CRITICAL: never clip this SurfaceView below API 33.
                         modifier = Modifier.fillMaxSize(),
                     )
+                    // Empty-canvas prompt / decode-error pill: non-blocking overlay
+                    // (no clickable modifier) above the dark preview surface.
+                    if (mediaError != null) {
+                        Row(
+                            modifier =
+                                Modifier
+                                    .align(Alignment.BottomCenter)
+                                    .padding(12.dp)
+                                    .background(ObsidianCard, RShape(10.dp))
+                                    .border(1.dp, ObsidianHairline, RShape(10.dp))
+                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Box(Modifier.size(6.dp).background(StudioWarning, CircleShape))
+                            Text(
+                                text = mediaError.orEmpty(),
+                                color = InkPrimary,
+                                fontSize = 11.sp,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    } else if (activeSourcePath == null && previewVisibleState.value) {
+                        Text(
+                            text = "Import a video or photo to start editing",
+                            color = StudioMuted,
+                            fontSize = 12.sp,
+                            modifier =
+                                Modifier
+                                    .align(Alignment.BottomCenter)
+                                    .padding(16.dp)
+                                    .background(ObsidianCard.copy(alpha = 0.85f), RShape(10.dp))
+                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                        )
+                    }
                     // Layer-1 matchParentSize overlays above AndroidView (Layer 2 reserved for FullscreenExitOverlay)
                     if (previewVisibleState.value) {
                         MagneticAxisGuide(
@@ -3290,8 +3498,11 @@ fun KinetixStudioApp(
                                                     Modifier
                                                         .fillMaxWidth()
                                                         .clickable {
-                                                            activeMediaPath = asset.uri
-                                                            prefs.edit().putString("source_path", asset.uri).apply()
+                                                            selectAssetForPreview(
+                                                                asset,
+                                                                persistToPrefs = true,
+                                                                persistToStore = true,
+                                                            )
                                                             showMedia = false
                                                         },
                                             ) {
