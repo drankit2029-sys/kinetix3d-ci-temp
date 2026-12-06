@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <files-path name="exports" path="exports/" />
+    <cache-path name="export_cache" path="exports/" />
+    <external-files-path name="ext_exports" path="exports/" />
+    <external-path name="ext_movies" path="Movies/Kinetix3D/" />
+    <external-path name="ext_pictures" path="Pictures/Kinetix3D/" />
+    <external-path name="ext_music" path="Music/Kinetix3D/" />
+</paths>

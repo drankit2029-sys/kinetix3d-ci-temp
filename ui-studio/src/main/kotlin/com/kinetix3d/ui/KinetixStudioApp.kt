@@ -10,11 +10,9 @@
 package com.kinetix3d.ui
 
 import android.content.Context
-import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
-import android.net.Uri
 import android.provider.OpenableColumns
 import android.util.Log
 import androidx.activity.compose.BackHandler
@@ -512,6 +510,8 @@ fun KinetixStudioApp(
     exportStateFlow: StateFlow<ExportState> = IdleExportStateFlow,
     onExport: (ExportRequest) -> Unit = {},
     onCancelExport: () -> Unit = {},
+    onOpenExport: (String) -> Unit = {},
+    onShareExport: (String) -> Unit = {},
     projects: List<ProjectSummary> = emptyList(),
     onOpenProject: (String) -> Unit = {},
     onNewProject: () -> Unit = {},
@@ -2520,12 +2520,7 @@ fun KinetixStudioApp(
                                                 onExport = startQuickExport,
                                                 onImport = { importLauncher.launch(arrayOf("video/*", "image/*")) },
                                                 onCancelExport = onCancelExport,
-                                                onOpenExport = { uri ->
-                                                    val intent =
-                                                        Intent(Intent.ACTION_VIEW, Uri.parse(uri))
-                                                            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                                    runCatching { context.startActivity(intent) }
-                                                },
+                                                onOpenExport = onOpenExport,
                                             )
                                             TextButton(onClick = { showExportSheet = true }) {
                                                 Text("Open Export Studio", fontSize = 11.sp)
@@ -3360,21 +3355,8 @@ fun KinetixStudioApp(
                         onExport(request)
                     },
                     onCancel = onCancelExport,
-                    onOpen = { uri ->
-                        val intent =
-                            Intent(Intent.ACTION_VIEW, Uri.parse(uri))
-                                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                        runCatching { context.startActivity(intent) }
-                    },
-                    onShare = { uri ->
-                        val send =
-                            Intent(Intent.ACTION_SEND).apply {
-                                type = "video/mp4"
-                                putExtra(Intent.EXTRA_STREAM, Uri.parse(uri))
-                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                            }
-                        runCatching { context.startActivity(Intent.createChooser(send, "Share export")) }
-                    },
+                    onOpen = onOpenExport,
+                    onShare = onShareExport,
                     onDismiss = { showExportSheet = false },
                     visible = showExportSheet,
                     layoutMode = classifyStudioLayout(configuration.screenWidthDp, configuration.screenHeightDp),
