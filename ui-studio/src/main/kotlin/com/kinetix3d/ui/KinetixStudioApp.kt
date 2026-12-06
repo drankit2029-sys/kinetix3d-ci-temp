@@ -120,13 +120,21 @@ import com.kinetix3d.media.ProxyDecisionPolicy
 import com.kinetix3d.media.ScheduledClip
 import com.kinetix3d.media.WaveformGenerator
 import com.kinetix3d.model.AssetKind
+import com.kinetix3d.model.BuiltInTransitions
 import com.kinetix3d.model.DeviceCapabilityProfile
 import com.kinetix3d.model.DirtyRenderLock
+import com.kinetix3d.model.GraphNode
 import com.kinetix3d.model.HardwareTier
 import com.kinetix3d.model.MediaAssetDescriptor
+import com.kinetix3d.model.NodeGraph
+import com.kinetix3d.model.NodeInput
+import com.kinetix3d.model.OperatorSearchIndex
+import com.kinetix3d.model.PresetBundle
+import com.kinetix3d.model.PresetBundleCodec
 import com.kinetix3d.model.ProjectEditor
 import com.kinetix3d.model.ProjectState
 import com.kinetix3d.model.TransientMutationManager
+import com.kinetix3d.model.Vec2
 import com.kinetix3d.model.VideoMime
 import com.kinetix3d.model.displayName
 import com.kinetix3d.platform.api.PlatformApi
@@ -158,6 +166,7 @@ import com.kinetix3d.ui.theme.ObsidianSegmentedBar
 import com.kinetix3d.ui.theme.PreviewTelemetryPill
 import com.kinetix3d.ui.theme.StudioIcons
 import com.kinetix3d.ui.theme.sanitizeTelemetryDisplayName
+import kotlinx.collections.immutable.toPersistentMap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -215,6 +224,10 @@ data class DebugAutomationConfig(
     val openGraphEditor: Boolean = false,
     val enableOnionSkin: Boolean = false,
     val enablePolygonPen: Boolean = false,
+    // Phase 5D (3 unique = false defaults, zero collision with existing keys)
+    val openNodeStudio: Boolean = false,
+    val openOperatorSearch: Boolean = false,
+    val enableViewerSplit: Boolean = false,
     val nonce: Long = System.nanoTime(),
 )
 
@@ -400,7 +413,27 @@ fun KinetixStudioApp(
     var showShortcuts by remember { mutableStateOf(false) }
     var precisionPillActive by remember { mutableStateOf(false) }
     var textInputFocusedRaw by remember { mutableStateOf(false) }
-    val isTextInputFocused by remember { derivedStateOf { textInputFocusedRaw || precisionPillActive } }
+    // ---- Phase 5D: workspace mode + preview parking + viewer split + deep search + presets ----
+    // Hoisted above any workspace swap so playback (PlaybackClock) is never torn down.
+    val workspaceModeState = remember { mutableStateOf(StudioWorkspaceMode.TIMELINE) }
+    // 0x0 parking: when false Layer-1 measures 0x0 WITHOUT removing SurfaceView (zero EGL teardown).
+    val previewVisibleState = remember { mutableStateOf(true) }
+    var viewerSplitEnabled by remember { mutableStateOf(false) }
+    var compareNodeId by remember { mutableStateOf<String?>(null) }
+    var splitFractionState by remember { mutableStateOf(0.5f) }
+    var showOperatorSearch by remember { mutableStateOf(false) }
+    var operatorSearchActive by remember { mutableStateOf(false) }
+    var showPresetManager by remember { mutableStateOf(false) }
+    var pendingKpresetImportBytes by remember { mutableStateOf<ByteArray?>(null) }
+    var kpresetExportBytes by remember { mutableStateOf<ByteArray>(ByteArray(0)) }
+    var kpresetExportName by remember { mutableStateOf("preset.kpreset") }
+    var nodeStudioGraphState by remember { mutableStateOf<NodeGraph?>(null) }
+    var selectedNodeStudioId by remember { mutableStateOf<String?>(null) }
+    val operatorSearchIndex = remember { OperatorSearchIndex.fromCatalog() }
+
+    val isTextInputFocused by remember {
+        derivedStateOf { textInputFocusedRaw || precisionPillActive || operatorSearchActive || showOperatorSearch }
+    }
     var exportBitRate by remember { mutableIntStateOf(12_000_000) }
     var exportWidth by remember { mutableIntStateOf(1920) }
     var exportHeight by remember { mutableIntStateOf(1080) }
@@ -858,6 +891,35 @@ fun KinetixStudioApp(
         }.onFailure {
             importStatus = "import failed: ${it.message}"
         }.getOrNull()
+
+    // Phase 5D: KPRS .kpreset SAF import/export (zero Activity coupling in PresetPackageManager)
+    val kpresetImportLauncher =
+        rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            if (uri != null) {
+                scope.launch {
+                    val bytes =
+                        runCatching {
+                            withContext(Dispatchers.IO) {
+                                context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                            }
+                        }.getOrNull()
+                    if (bytes != null) pendingKpresetImportBytes = bytes
+                }
+            }
+        }
+    val kpresetExportLauncher =
+        rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
+            if (uri != null) {
+                val bytes = kpresetExportBytes
+                scope.launch {
+                    runCatching {
+                        withContext(Dispatchers.IO) {
+                            context.contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
+                        }
+                    }
+                }
+            }
+        }
 
     val importLauncher =
         rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -1558,10 +1620,22 @@ fun KinetixStudioApp(
         val view = renderView ?: return@LaunchedEffect
         view.setDeviceProfile(deviceProfile ?: DeviceCapabilityProfile.tier2Default())
     }
-    LaunchedEffect(renderView, demoState, demoGraph, previewScale) {
+    // Phase 5D: Node Studio edits flow into the same render graph; workspace swaps never reset it.
+    val effectiveNodeGraph = nodeStudioGraphState ?: demoGraph
+    LaunchedEffect(renderView, demoState, effectiveNodeGraph, previewScale) {
         val view = renderView ?: return@LaunchedEffect
-        view.setProjectState(demoState, demoGraph)
+        view.setProjectState(demoState, effectiveNodeGraph)
         view.setPreviewScale(previewScale)
+    }
+    // Phase 5D A/B viewer split: imperative forward, KinetixRecomp stays 0.
+    val activeCompareNodeId =
+        compareNodeId ?: effectiveNodeGraph.nodes.keys.firstOrNull { it != effectiveNodeGraph.outputNodeId }
+    LaunchedEffect(renderView, viewerSplitEnabled, activeCompareNodeId, splitFractionState, effectiveNodeGraph) {
+        val view = renderView ?: return@LaunchedEffect
+        view.setViewerSplit(
+            compareNodeId = if (viewerSplitEnabled) activeCompareNodeId else null,
+            splitFraction = splitFractionState,
+        )
     }
     LaunchedEffect(renderView, activeSourcePath) {
         val view = renderView ?: return@LaunchedEffect
@@ -1616,6 +1690,48 @@ fun KinetixStudioApp(
         }
         if (cfg.enablePolygonPen) {
             polygonPenEnabled = true
+        }
+        // Phase 5D Node Studio workspace (clock stays hoisted across the swap)
+        if (cfg.openNodeStudio) {
+            workspaceModeState.value = StudioWorkspaceMode.NODE_STUDIO
+        }
+        // Phase 5D operator deep search sheet
+        if (cfg.openOperatorSearch) {
+            showOperatorSearch = true
+        }
+        // Phase 5D A/B viewer split: switch workspace back to TIMELINE, show preview,
+        // close any open modal/search sheet BEFORE enabling split so it is never occluded.
+        if (cfg.enableViewerSplit) {
+            workspaceModeState.value = StudioWorkspaceMode.TIMELINE
+            previewVisibleState.value = true
+            previewFullscreen = false
+            showOperatorSearch = false
+            operatorSearchActive = false
+            showPresetManager = false
+            showShortcuts = false
+            showSettings = false
+            showProjects = false
+            showMedia = false
+            showMarkers = false
+            showEq = false
+            showPortraitSheet = false
+            tagAssetId = null
+            precisionPillActive = false
+            // mutually exclusive with pen/loupe
+            polygonPenEnabled = false
+            loupeActive = false
+            renderView?.setLoupeSpec(LoupeSpec())
+            compareNodeId =
+                compareNodeId
+                    ?: effectiveNodeGraph.nodes.keys.firstOrNull { it != effectiveNodeGraph.outputNodeId }
+            viewerSplitEnabled = true
+            renderView?.setViewerSplit(
+                compareNodeId =
+                    compareNodeId ?: effectiveNodeGraph.nodes.keys.firstOrNull {
+                        it != effectiveNodeGraph.outputNodeId
+                    },
+                splitFraction = splitFractionState,
+            )
         }
         if (cfg.exportInUs >= 0L && cfg.exportOutUs > cfg.exportInUs) {
             inPointUs = cfg.exportInUs
@@ -1680,7 +1796,11 @@ fun KinetixStudioApp(
                                         showShortcuts ||
                                         showEq ||
                                         showPortraitSheet ||
-                                        precisionPillActive
+                                        precisionPillActive ||
+                                        // Phase 5D: operator search sheet + preset manager suppress hw keys
+                                        showOperatorSearch ||
+                                        operatorSearchActive ||
+                                        showPresetManager
                                 if (isTextInputFocused || hasModalDialog) {
                                     return@onPreviewKeyEvent false
                                 }
@@ -1864,6 +1984,37 @@ fun KinetixStudioApp(
                                     tint = InkSecondary,
                                 )
                             }
+                            // Phase 5D: TIMELINE <-> NODE_STUDIO workspace toggle (clock stays hoisted)
+                            ObsidianSegmentedBar(
+                                items = listOf("Timeline", "Node Studio"),
+                                selectedIndex =
+                                    if (workspaceModeState.value ==
+                                        StudioWorkspaceMode.NODE_STUDIO
+                                    ) {
+                                        1
+                                    } else {
+                                        0
+                                    },
+                                onSelect = { idx ->
+                                    workspaceModeState.value =
+                                        if (idx == 1) StudioWorkspaceMode.NODE_STUDIO else StudioWorkspaceMode.TIMELINE
+                                },
+                                minTouchTarget = minTouchTarget,
+                            )
+                            ObsidianIconButton(
+                                icon = StudioIcons.Search,
+                                contentDescription = "Operator search",
+                                onClick = { showOperatorSearch = true },
+                                minTouchTarget = minTouchTarget,
+                                tint = InkSecondary,
+                            )
+                            ObsidianIconButton(
+                                icon = StudioIcons.Sliders,
+                                contentDescription = "Presets",
+                                onClick = { showPresetManager = true },
+                                minTouchTarget = minTouchTarget,
+                                tint = InkSecondary,
+                            )
                             Box(
                                 modifier =
                                     Modifier
@@ -2319,6 +2470,129 @@ fun KinetixStudioApp(
                         }
                     }
 
+                    // ---- Phase 5D Node Studio workspace ----
+                    fun mutateNodeStudioGraph(block: (NodeGraph) -> NodeGraph) {
+                        nodeStudioGraphState = block(effectiveNodeGraph)
+                    }
+
+                    fun nodeStudioAddNode(
+                        schemaId: String,
+                        modeId: String?,
+                        worldPosition: Vec2,
+                    ) {
+                        val id = "n-${System.nanoTime()}"
+                        mutateNodeStudioGraph { g ->
+                            g.copy(
+                                nodes =
+                                    g.nodes.put(
+                                        id,
+                                        GraphNode(
+                                            nodeId = id,
+                                            schemaId = schemaId,
+                                            modeId = modeId,
+                                            canvasPosition = worldPosition,
+                                        ),
+                                    ),
+                            )
+                        }
+                    }
+
+                    fun nodeStudioConnect(
+                        fromNodeId: String,
+                        fromSocket: String,
+                        toNodeId: String,
+                        toSocket: String,
+                    ) {
+                        mutateNodeStudioGraph { g ->
+                            val target = g.nodes[toNodeId] ?: return@mutateNodeStudioGraph g
+                            g.copy(
+                                nodes =
+                                    g.nodes.put(
+                                        toNodeId,
+                                        target.copy(
+                                            inputs =
+                                                target.inputs.put(
+                                                    toSocket,
+                                                    NodeInput.FromNode(fromNodeId, fromSocket),
+                                                ),
+                                        ),
+                                    ),
+                            )
+                        }
+                    }
+
+                    fun nodeStudioDisconnect(
+                        toNodeId: String,
+                        toSocket: String,
+                    ) {
+                        mutateNodeStudioGraph { g ->
+                            val target = g.nodes[toNodeId] ?: return@mutateNodeStudioGraph g
+                            g.copy(nodes = g.nodes.put(toNodeId, target.copy(inputs = target.inputs.remove(toSocket))))
+                        }
+                    }
+
+                    fun nodeStudioToggleBypass(nodeId: String) {
+                        mutateNodeStudioGraph { g ->
+                            val node = g.nodes[nodeId] ?: return@mutateNodeStudioGraph g
+                            g.copy(nodes = g.nodes.put(nodeId, node.copy(enabled = !node.enabled)))
+                        }
+                    }
+
+                    fun nodeStudioDelete(nodeId: String) {
+                        mutateNodeStudioGraph { g ->
+                            val pruned =
+                                g.nodes
+                                    .filterKeys { it != nodeId }
+                                    .mapValues { (_, node) ->
+                                        node.copy(
+                                            inputs =
+                                                node.inputs
+                                                    .filterValues { input ->
+                                                        input !is NodeInput.FromNode || input.nodeId != nodeId
+                                                    }.toPersistentMap(),
+                                        )
+                                    }.toPersistentMap()
+                            g.copy(nodes = pruned)
+                        }
+                    }
+
+                    fun nodeStudioMove(
+                        nodeId: String,
+                        worldPosition: Vec2,
+                    ) {
+                        mutateNodeStudioGraph { g ->
+                            val node = g.nodes[nodeId] ?: return@mutateNodeStudioGraph g
+                            g.copy(nodes = g.nodes.put(nodeId, node.copy(canvasPosition = worldPosition)))
+                        }
+                    }
+
+                    val nodeStudioSlot: @Composable (Modifier) -> Unit = { slotModifier ->
+                        NodeStudioCanvas(
+                            graph = effectiveNodeGraph,
+                            modifier = slotModifier.fillMaxSize(),
+                            selectedNodeId = selectedNodeStudioId,
+                            layoutMode = studioLayoutMode,
+                            pipPreview = null,
+                            onRequestAddNode = { worldPos -> nodeStudioAddNode("kinetix.blur", null, worldPos) },
+                            onSelectNode = { id -> selectedNodeStudioId = id },
+                            onConnectNodes = {
+                                from,
+                                fromSock,
+                                to,
+                                toSock,
+                                ->
+                                nodeStudioConnect(from, fromSock, to, toSock)
+                            },
+                            onDisconnectEdge = { to, toSock -> nodeStudioDisconnect(to, toSock) },
+                            onSpliceNode = { wire, nodeId ->
+                                nodeStudioConnect(nodeId, "out", wire.toNodeId, wire.toSocket)
+                            },
+                            onToggleBypass = { id -> nodeStudioToggleBypass(id) },
+                            onDeleteNode = { id -> nodeStudioDelete(id) },
+                            onNodeMoved = { id, pos -> nodeStudioMove(id, pos) },
+                        )
+                    }
+
                     StudioShellRouter(
                         layoutMode = studioLayoutMode,
                         heightDp = maxHeight.value.toInt(),
@@ -2330,6 +2604,8 @@ fun KinetixStudioApp(
                         sidePanelSlot = { mod -> sidePanel(mod, true) },
                         telemetrySlot = telemetry,
                         bottomSheetSlot = bottomSheet,
+                        workspaceMode = workspaceModeState.value,
+                        nodeStudioSlot = nodeStudioSlot,
                         bottomDockSlot = { mod ->
                             Row(
                                 modifier = mod,
@@ -2460,8 +2736,13 @@ fun KinetixStudioApp(
                                     } else {
                                         previewBoundsState.value
                                     }
-                                val w = target.width.coerceIn(0, constraints.maxWidth)
-                                val h = target.height.coerceIn(0, constraints.maxHeight)
+                                // Phase 5D 0x0 parking: when preview hidden, measure 0x0 but keep
+                                // SurfaceView mounted (zero detach / EGL teardown); nothing placed.
+                                val previewVisible = previewVisibleState.value
+                                val w =
+                                    if (!previewVisible) 0 else target.width.coerceIn(0, constraints.maxWidth)
+                                val h =
+                                    if (!previewVisible) 0 else target.height.coerceIn(0, constraints.maxHeight)
                                 val p = measurable.measure(Constraints.fixed(w, h))
                                 layout(w, h) {
                                     if (w > 0 && h > 0) p.place(0, 0)
@@ -2509,18 +2790,20 @@ fun KinetixStudioApp(
                         modifier = Modifier.fillMaxSize(),
                     )
                     // Layer-1 matchParentSize overlays above AndroidView (Layer 2 reserved for FullscreenExitOverlay)
-                    MagneticAxisGuide(
-                        axisLock = previewAxisLock,
-                        modifier = Modifier.matchParentSize(),
-                    )
+                    if (previewVisibleState.value) {
+                        MagneticAxisGuide(
+                            axisLock = previewAxisLock,
+                            modifier = Modifier.matchParentSize(),
+                        )
+                    }
                     OffsetLoupeOverlay(
                         anchorXPx = loupeAnchorPx.x,
                         anchorYPx = loupeAnchorPx.y,
                         containerWidthPx = loupeContainerSize.width,
                         containerHeightPx = loupeContainerSize.height,
                         modifier = Modifier.matchParentSize(),
-                        visible = loupeActive,
-                        active = loupeActive,
+                        visible = loupeActive && !viewerSplitEnabled && previewVisibleState.value,
+                        active = loupeActive && !viewerSplitEnabled,
                         onLoupeStateChanged = { loupeState ->
                             renderView?.setLoupeSpec(
                                 LoupeSpec(
@@ -2537,10 +2820,28 @@ fun KinetixStudioApp(
                     )
                     PolygonPenOverlay(
                         modifier = Modifier.matchParentSize(),
-                        enabled = polygonPenEnabled && !previewFullscreen,
+                        enabled =
+                            polygonPenEnabled && !previewFullscreen && previewVisibleState.value && !viewerSplitEnabled,
                         onContourChanged = { _, _ -> },
                     )
-                    if (!previewFullscreen) {
+                    // Layer-1 ViewerSplitOverlay (matchParentSize): mutually exclusive with
+                    // PolygonPenOverlay / OffsetLoupeOverlay; hidden when !previewVisibleState.value.
+                    // Forward onSplitFractionChanged imperatively; KinetixRecomp stays 0.
+                    val viewerSplitVisible =
+                        viewerSplitEnabled &&
+                            previewVisibleState.value &&
+                            !loupeActive
+                    if (viewerSplitVisible) {
+                        ViewerSplitOverlay(
+                            modifier = Modifier.matchParentSize(),
+                            onSplitFractionChanged = { fraction ->
+                                splitFractionState = fraction
+                                // imperative forward; KinetixRecomp==0
+                                renderView?.setViewerSplit(activeCompareNodeId, fraction)
+                            },
+                        )
+                    }
+                    if (!previewFullscreen && previewVisibleState.value) {
                         Box(
                             modifier =
                                 Modifier
@@ -2553,6 +2854,68 @@ fun KinetixStudioApp(
                 // Layer 2: fullscreen exit overlay
                 if (previewFullscreen) {
                     FullscreenExitOverlay(onExit = { previewFullscreen = false })
+                }
+
+                // Phase 5D Layer-1 sheet: operator deep search (onTextInputOrModalActiveChange ->
+                // hasModalDialog + isTextInputFocused so hardware Space/J/K/L never fire while searching).
+                OperatorDeepSearchSheet(
+                    searchIndex = operatorSearchIndex,
+                    visible = showOperatorSearch,
+                    onInsertOperator = { schemaId, modeId ->
+                        val g = effectiveNodeGraph
+                        val id = "n-${System.nanoTime()}"
+                        nodeStudioGraphState =
+                            g.copy(
+                                nodes =
+                                    g.nodes.put(
+                                        id,
+                                        GraphNode(
+                                            nodeId = id,
+                                            schemaId = schemaId,
+                                            modeId = modeId,
+                                            canvasPosition = Vec2.ZERO,
+                                        ),
+                                    ),
+                            )
+                        showOperatorSearch = false
+                    },
+                    onDismiss = { showOperatorSearch = false },
+                    onTextInputOrModalActiveChange = { active ->
+                        operatorSearchActive = active
+                    },
+                )
+
+                // Phase 5D preset manager: KPRS .kpreset SAF import/export + all 8 BuiltInTransitions.all.
+                // PresetPackageManager applies its own .verticalScroll; host in a BOUNDED non-scrollable slot.
+                if (showPresetManager) {
+                    Box(
+                        modifier =
+                            Modifier
+                                .fillMaxSize()
+                                .background(ObsidianPanel),
+                    ) {
+                        Column(modifier = Modifier.fillMaxSize().padding(12.dp)) {
+                            PresetPackageManager(
+                                modifier = Modifier.fillMaxWidth().weight(1f),
+                                builtInPresets = BuiltInTransitions.all,
+                                pendingImportBytes = pendingKpresetImportBytes,
+                                onApplyPreset = { bundle -> nodeStudioGraphState = bundle.graph },
+                                onExportPresetBytes = { bundle, bytes ->
+                                    kpresetExportBytes = bytes
+                                    kpresetExportName = "${bundle.name}.kpreset"
+                                    kpresetExportLauncher.launch(kpresetExportName)
+                                },
+                                onRequestImportBytes = { kpresetImportLauncher.launch(arrayOf("*/*")) },
+                            )
+                            ObsidianIconButton(
+                                icon = StudioIcons.Close,
+                                contentDescription = "Close presets",
+                                onClick = { showPresetManager = false },
+                                minTouchTarget = 48.dp,
+                                tint = InkSecondary,
+                            )
+                        }
+                    }
                 }
                 if (showShortcuts) {
                     ObsidianDialog(

@@ -81,6 +81,22 @@ class ViewerSplitOverlayMathTest {
     }
 
     @Test
+    fun handleHitTestingNonSquareCenter() {
+        // Non-square center: hit must use handleCenterYPx for the Y term (not handleCenterXPx).
+        // Center (100, 500); a touch on the X-center but far in Y must MISS;
+        // a touch on the Y-center but far in X must MISS; near both hits.
+        assertFalse(isSplitHandleHit(100f, 500f + 500f, 100f, 500f, density = 1f))
+        assertFalse(isSplitHandleHit(100f + 500f, 500f, 100f, 500f, density = 1f))
+        // Y term uses handleCenterYPx (500), not handleCenterXPx (100):
+        // touch at X=100,Y=500+21 hits; X=100,Y=100+21 with center Y=500 misses.
+        assertTrue(isSplitHandleHit(100f, 500f + 21f, 100f, 500f, density = 1f))
+        assertFalse(isSplitHandleHit(100f, 100f + 21f, 100f, 500f, density = 1f))
+        // asymmetric center rectangle (centerX != centerY) still hits at its own center
+        assertTrue(isSplitHandleHit(80f, 640f, 80f, 640f, density = 1f))
+        assertFalse(isSplitHandleHit(80f, 80f, 80f, 640f, density = 1f))
+    }
+
+    @Test
     fun handleHitDensitySafe() {
         assertTrue(isSplitHandleHit(100f, 100f, 100f, 100f, density = 0f))
         assertTrue(isSplitHandleHit(100f, 100f, 100f, 100f, density = -1f))

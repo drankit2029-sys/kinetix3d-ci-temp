@@ -333,11 +333,20 @@ class RenderThread(
     }
 
     private fun renderFrame() {
-        // Single-fence pacing: at most one GLES30.glFenceSync per frame; always glDeleteSync in finally.
+        renderFrameInternal()
+    }
+
+    private fun renderFrameInternal() {
+        val core = eglCore ?: return
+        val pattern = renderer ?: return
+        val fboPool = pool ?: return
+        // Phase 5B hardening: makeCurrent BEFORE any GL; single fence inside; always glDeleteSync in finally.
+        if (!core.makeCurrent()) return
         var sync: Long = 0L
         try {
-            renderFrameInternal()
-            if (eglCore != null) {
+            renderFrameContent(core, pattern, fboPool)
+            // Single-fence pacing: at most one GLES30.glFenceSync per frame; guard on ES3 context.
+            if (core.isEs3) {
                 sync = GLES30.glFenceSync(GLES30.GL_SYNC_GPU_COMMANDS_COMPLETE, 0)
             }
         } finally {
@@ -345,11 +354,11 @@ class RenderThread(
         }
     }
 
-    private fun renderFrameInternal() {
-        val core = eglCore ?: return
-        val pattern = renderer ?: return
-        val fboPool = pool ?: return
-        if (!core.makeCurrent()) return
+    private fun renderFrameContent(
+        core: EglCore,
+        pattern: TestPatternRenderer,
+        fboPool: ReferenceCountedFboPool,
+    ) {
         val startNanos = System.nanoTime()
 
         val ticket = pendingTicket.getAndSet(null)

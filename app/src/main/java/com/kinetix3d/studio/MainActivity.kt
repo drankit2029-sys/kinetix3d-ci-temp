@@ -138,6 +138,10 @@ class MainActivity : ComponentActivity() {
         val openGraphEditor = intent.getBooleanExtra("kinetix_open_graph_editor", false)
         val enableOnionSkin = intent.getBooleanExtra("kinetix_enable_onion_skin", false)
         val enablePolygonPen = intent.getBooleanExtra("kinetix_enable_polygon_pen", false)
+        // Phase 5D strict snake-case extras, FLAG_DEBUGGABLE-gated (zero collision with existing keys)
+        val openNodeStudio = intent.getBooleanExtra("kinetix_open_node_studio", false)
+        val openOperatorSearch = intent.getBooleanExtra("kinetix_open_operator_search", false)
+        val enableViewerSplit = intent.getBooleanExtra("kinetix_enable_viewer_split", false)
         val hasAny =
             importPath != null ||
                 autoPlay ||
@@ -148,7 +152,10 @@ class MainActivity : ComponentActivity() {
                 openTrackpad ||
                 openGraphEditor ||
                 enableOnionSkin ||
-                enablePolygonPen
+                enablePolygonPen ||
+                openNodeStudio ||
+                openOperatorSearch ||
+                enableViewerSplit
         if (!hasAny) return null
         return DebugAutomationConfig(
             importPath = importPath,
@@ -161,6 +168,9 @@ class MainActivity : ComponentActivity() {
             openGraphEditor = openGraphEditor,
             enableOnionSkin = enableOnionSkin,
             enablePolygonPen = enablePolygonPen,
+            openNodeStudio = openNodeStudio,
+            openOperatorSearch = openOperatorSearch,
+            enableViewerSplit = enableViewerSplit,
             nonce = System.nanoTime(),
         )
     }

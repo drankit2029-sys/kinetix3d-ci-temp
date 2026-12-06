@@ -133,801 +133,814 @@ class DagRenderExecutor(
         // A/B split capture target (never FBO 0)
         val abCompare = compareNodeId
         var compareKeep: ReferenceCountedFboPool.Handle? = null
-        for (tile in plan.tiles) {
-            val roi = tile.requiredRoI
-            val roiWidth =
-                roi.width
-                    .toInt()
-                    .coerceAtLeast(1)
-            val roiHeight =
-                roi.height
-                    .toInt()
-                    .coerceAtLeast(1)
-            val offsetX = roi.left / viewportWidth
-            val offsetY = roi.top / viewportHeight
-            val scaleX = roiWidth.toFloat() / viewportWidth
-            val scaleY = roiHeight.toFloat() / viewportHeight
-            var currentFramebuffer = 0
-            var currentTexture = source.textureId
-            var currentHandle: ReferenceCountedFboPool.Handle? = null
+        // Phase 5B hardening: compareKeep is ALWAYS released exactly once in finally,
+        // even on early pool.acquire(...) == null / early-return paths (no leak, no double-release).
+        try {
+            for (tile in plan.tiles) {
+                val roi = tile.requiredRoI
+                val roiWidth =
+                    roi.width
+                        .toInt()
+                        .coerceAtLeast(1)
+                val roiHeight =
+                    roi.height
+                        .toInt()
+                        .coerceAtLeast(1)
+                val offsetX = roi.left / viewportWidth
+                val offsetY = roi.top / viewportHeight
+                val scaleX = roiWidth.toFloat() / viewportWidth
+                val scaleY = roiHeight.toFloat() / viewportHeight
+                var currentFramebuffer = 0
+                var currentTexture = source.textureId
+                var currentHandle: ReferenceCountedFboPool.Handle? = null
 
-            for (pass in plan.passes) {
-                when (pass.schemaId) {
-                    NodeSchemaIds.GROUP_INPUT -> {
-                        if (pass.nodeId == OVERLAY_INPUT_ID) {
-                            // The composite node samples the overlay source directly.
-                            Unit
-                        } else {
+                for (pass in plan.passes) {
+                    when (pass.schemaId) {
+                        NodeSchemaIds.GROUP_INPUT -> {
+                            if (pass.nodeId == OVERLAY_INPUT_ID) {
+                                // The composite node samples the overlay source directly.
+                                Unit
+                            } else {
+                                val out = pool.acquire(roiWidth, roiHeight) ?: return false
+                                val sourceReady = !source.isExternal || source.isFrameReady
+                                if (source.isExternal && !sourceReady) {
+                                    // never sample an unlatched OES texture: clear output FBO to opaque black
+                                    GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, out.framebufferId)
+                                    GLES20.glViewport(0, 0, roiWidth, roiHeight)
+                                    GLES20.glClearColor(0f, 0f, 0f, 1f)
+                                    GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+                                } else if (source.isExternal) {
+                                    externalPassThrough.render(
+                                        inputTexture = source.textureId,
+                                        outputFramebuffer = out.framebufferId,
+                                        width = roiWidth,
+                                        height = roiHeight,
+                                        tileOffsetX = offsetX,
+                                        tileOffsetY = offsetY,
+                                        tileScaleX = scaleX,
+                                        tileScaleY = scaleY,
+                                        textureMatrix = source.textureMatrix(),
+                                    )
+                                } else {
+                                    passThrough.render(
+                                        inputTexture = source.textureId,
+                                        outputFramebuffer = out.framebufferId,
+                                        width = roiWidth,
+                                        height = roiHeight,
+                                        tileOffsetX = offsetX,
+                                        tileOffsetY = offsetY,
+                                        tileScaleX = scaleX,
+                                        tileScaleY = scaleY,
+                                    )
+                                }
+                                currentHandle?.let { pool.release(it) }
+                                currentHandle = out
+                                currentFramebuffer = out.framebufferId
+                                currentTexture = out.textureId
+                                checkGl(if (sourceReady) "group-input" else "group-input-not-ready")
+                            }
+                        }
+
+                        NodeSchemaIds.GROUP_OUTPUT -> {
+                            if (currentFramebuffer != 0) {
+                                blitToWindow(
+                                    framebuffer = currentFramebuffer,
+                                    tile = tile,
+                                    viewportWidth = viewportWidth,
+                                    viewportHeight = viewportHeight,
+                                    windowWidth = windowWidth,
+                                    windowHeight = windowHeight,
+                                    targetFboId = targetFboId,
+                                )
+                                checkGl("group-output")
+                            }
+                        }
+
+                        "kinetix.color-suite" -> {
                             val out = pool.acquire(roiWidth, roiHeight) ?: return false
-                            val sourceReady = !source.isExternal || source.isFrameReady
-                            if (source.isExternal && !sourceReady) {
-                                // never sample an unlatched OES texture: clear output FBO to opaque black
-                                GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, out.framebufferId)
-                                GLES20.glViewport(0, 0, roiWidth, roiHeight)
-                                GLES20.glClearColor(0f, 0f, 0f, 1f)
-                                GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
-                            } else if (source.isExternal) {
-                                externalPassThrough.render(
-                                    inputTexture = source.textureId,
+                            colorAndTime.renderColorSuite(
+                                inputTexture = currentTexture,
+                                outputFramebuffer = out.framebufferId,
+                                width = roiWidth,
+                                height = roiHeight,
+                                contrast = param(graph, pass.nodeId, "contrast", 1f),
+                                saturation = param(graph, pass.nodeId, "saturation", 1f),
+                                temperature = param(graph, pass.nodeId, "temperature", 0f),
+                                exposure = param(graph, pass.nodeId, "exposure", 0f),
+                                mode = colorSuiteMode(pass.modeId),
+                                shadowColorR = param(graph, pass.nodeId, "shadowColor.r", 0f),
+                                shadowColorG = param(graph, pass.nodeId, "shadowColor.g", 0f),
+                                shadowColorB = param(graph, pass.nodeId, "shadowColor.b", 0f),
+                                shadowColorA = param(graph, pass.nodeId, "shadowColor.a", 1f),
+                                highlightColorR = param(graph, pass.nodeId, "highlightColor.r", 1f),
+                                highlightColorG = param(graph, pass.nodeId, "highlightColor.g", 1f),
+                                highlightColorB = param(graph, pass.nodeId, "highlightColor.b", 1f),
+                                highlightColorA = param(graph, pass.nodeId, "highlightColor.a", 1f),
+                            )
+                            currentHandle?.let { pool.release(it) }
+                            currentHandle = out
+                            currentFramebuffer = out.framebufferId
+                            currentTexture = out.textureId
+                            checkGl("color-suite")
+                        }
+
+                        "kinetix.tiles" -> {
+                            val out = pool.acquire(roiWidth, roiHeight) ?: return false
+                            distortAndStyle.renderTiles(
+                                inputTexture = currentTexture,
+                                outputFramebuffer = out.framebufferId,
+                                width = roiWidth,
+                                height = roiHeight,
+                                gridX = param(graph, pass.nodeId, "gridX", 3f),
+                                gridY = param(graph, pass.nodeId, "gridY", 3f),
+                                angleDegrees = param(graph, pass.nodeId, "angle", 0f),
+                                offsetVertically = param(graph, pass.nodeId, "offsetVertically", 0f) >= 0.5f,
+                                phase = param(graph, pass.nodeId, "phase", 0f),
+                                mode = tileMode(pass.modeId),
+                            )
+                            currentHandle?.let { pool.release(it) }
+                            currentHandle = out
+                            currentFramebuffer = out.framebufferId
+                            currentTexture = out.textureId
+                            checkGl("tiles")
+                        }
+
+                        "kinetix.blur" -> {
+                            val out = pool.acquire(roiWidth, roiHeight) ?: return false
+                            val radiusPx = param(graph, pass.nodeId, "radius", 0.02f) * viewportHeight
+                            val quality = param(graph, pass.nodeId, "quality", 2f).toInt().coerceIn(1, 4)
+                            val ok =
+                                when (pass.modeId ?: "gaussian") {
+                                    "kawase" -> {
+                                        blurAndGlow.renderKawase(
+                                            inputTexture = currentTexture,
+                                            outputFramebuffer = out.framebufferId,
+                                            pool = pool,
+                                            width = roiWidth,
+                                            height = roiHeight,
+                                            radiusPx = radiusPx,
+                                            mipLevels =
+                                                param(
+                                                    graph,
+                                                    pass.nodeId,
+                                                    "mipLevels",
+                                                    4f,
+                                                ).toInt().coerceIn(1, 6),
+                                        )
+                                    }
+
+                                    "bokeh_dof" -> {
+                                        blurAndGlow.renderBokeh(
+                                            inputTexture = currentTexture,
+                                            outputFramebuffer = out.framebufferId,
+                                            width = roiWidth,
+                                            height = roiHeight,
+                                            radiusPx = radiusPx,
+                                            apertureBlades =
+                                                param(
+                                                    graph,
+                                                    pass.nodeId,
+                                                    "apertureBlades",
+                                                    6f,
+                                                ).toInt().coerceIn(5, 8),
+                                            export = export,
+                                        )
+                                        true
+                                    }
+
+                                    "directional_motion" -> {
+                                        blurAndGlow.renderDirectional(
+                                            inputTexture = currentTexture,
+                                            outputFramebuffer = out.framebufferId,
+                                            width = roiWidth,
+                                            height = roiHeight,
+                                            radiusPx = radiusPx,
+                                            angleDegrees = param(graph, pass.nodeId, "angle", 0f),
+                                            mode = BlurAndGlowKernels.BlurMode.DIRECTIONAL,
+                                            quality = quality,
+                                        )
+                                        true
+                                    }
+
+                                    "radial_zoom" -> {
+                                        blurAndGlow.renderRadial(
+                                            inputTexture = currentTexture,
+                                            outputFramebuffer = out.framebufferId,
+                                            width = roiWidth,
+                                            height = roiHeight,
+                                            radiusPx = radiusPx,
+                                            mode = BlurAndGlowKernels.BlurMode.ZOOM,
+                                            quality = quality,
+                                        )
+                                        true
+                                    }
+
+                                    "radial_spin" -> {
+                                        blurAndGlow.renderRadial(
+                                            inputTexture = currentTexture,
+                                            outputFramebuffer = out.framebufferId,
+                                            width = roiWidth,
+                                            height = roiHeight,
+                                            radiusPx = radiusPx,
+                                            mode = BlurAndGlowKernels.BlurMode.RADIAL,
+                                            quality = quality,
+                                        )
+                                        true
+                                    }
+
+                                    "surface_bilateral" -> {
+                                        blurAndGlow.renderSurface(
+                                            inputTexture = currentTexture,
+                                            outputFramebuffer = out.framebufferId,
+                                            width = roiWidth,
+                                            height = roiHeight,
+                                            radiusPx = radiusPx,
+                                            edgeThreshold = 0.1f,
+                                            quality = quality,
+                                        )
+                                        true
+                                    }
+
+                                    "box" -> {
+                                        blurAndGlow.renderDirectional(
+                                            inputTexture = currentTexture,
+                                            outputFramebuffer = out.framebufferId,
+                                            width = roiWidth,
+                                            height = roiHeight,
+                                            radiusPx = radiusPx,
+                                            angleDegrees = 0f,
+                                            mode = BlurAndGlowKernels.BlurMode.BOX,
+                                            quality = quality,
+                                        )
+                                        true
+                                    }
+
+                                    else -> {
+                                        // gaussian -> legacy separable blur semantics via directional kernel
+                                        blurAndGlow.renderDirectional(
+                                            inputTexture = currentTexture,
+                                            outputFramebuffer = out.framebufferId,
+                                            width = roiWidth,
+                                            height = roiHeight,
+                                            radiusPx = radiusPx,
+                                            angleDegrees = 0f,
+                                            mode = BlurAndGlowKernels.BlurMode.DIRECTIONAL,
+                                            quality = quality,
+                                        )
+                                        true
+                                    }
+                                }
+                            if (!ok) {
+                                pool.release(out)
+                                currentHandle?.let { pool.release(it) }
+                                return false
+                            }
+                            currentHandle?.let { pool.release(it) }
+                            currentHandle = out
+                            currentFramebuffer = out.framebufferId
+                            currentTexture = out.textureId
+                            checkGl("blur")
+                        }
+
+                        "kinetix.glow" -> {
+                            val out = pool.acquire(roiWidth, roiHeight) ?: return false
+                            val glowMode = pass.modeId ?: "optical_mip"
+                            val ok =
+                                blurAndGlow.renderGlow(
+                                    inputTexture = currentTexture,
+                                    outputFramebuffer = out.framebufferId,
+                                    pool = pool,
+                                    width = roiWidth,
+                                    height = roiHeight,
+                                    threshold = param(graph, pass.nodeId, "threshold", 0.8f),
+                                    intensity = param(graph, pass.nodeId, "intensity", 1f),
+                                    radiusPx = param(graph, pass.nodeId, "radius", 0.03f) * viewportHeight,
+                                    mipLevels = param(graph, pass.nodeId, "mipLevels", 6f).toInt().coerceIn(1, 6),
+                                    tintR = param(graph, pass.nodeId, "tint.r", 1f),
+                                    tintG = param(graph, pass.nodeId, "tint.g", 1f),
+                                    tintB = param(graph, pass.nodeId, "tint.b", 1f),
+                                    tintA = param(graph, pass.nodeId, "tint.a", 1f),
+                                    saber = glowMode == "saber",
+                                )
+                            if (!ok) {
+                                pool.release(out)
+                                currentHandle?.let { pool.release(it) }
+                                return false
+                            }
+                            currentHandle?.let { pool.release(it) }
+                            currentHandle = out
+                            currentFramebuffer = out.framebufferId
+                            currentTexture = out.textureId
+                            checkGl("glow")
+                        }
+
+                        "kinetix.warp" -> {
+                            val out = pool.acquire(roiWidth, roiHeight) ?: return false
+                            warp.render(
+                                inputTexture = currentTexture,
+                                outputFramebuffer = out.framebufferId,
+                                width = roiWidth,
+                                height = roiHeight,
+                                amplitude = param(graph, pass.nodeId, "amplitude", 0.02f),
+                                frequency = param(graph, pass.nodeId, "frequency", 4f),
+                                seed = param(graph, pass.nodeId, "seed", 0f),
+                                timeSeconds = ptsUs / 1_000_000f,
+                                mode =
+                                    modeIndex(
+                                        pass.modeId,
+                                        "turbulent",
+                                        "displace_map",
+                                        "wave",
+                                        "swirl",
+                                        "bulge",
+                                        "bezier_mesh",
+                                        "liquify",
+                                    ),
+                            )
+                            currentHandle?.let { pool.release(it) }
+                            currentHandle = out
+                            currentFramebuffer = out.framebufferId
+                            currentTexture = out.textureId
+                            checkGl("warp")
+                        }
+
+                        "kinetix.glitch" -> {
+                            val out = pool.acquire(roiWidth, roiHeight) ?: return false
+                            if (pass.modeId == "datamosh") {
+                                // Phase 5B datamosh backed by ColorAndTimeKernels
+                                colorAndTime.renderDatamosh(
+                                    inputTexture = currentTexture,
                                     outputFramebuffer = out.framebufferId,
                                     width = roiWidth,
                                     height = roiHeight,
-                                    tileOffsetX = offsetX,
-                                    tileOffsetY = offsetY,
-                                    tileScaleX = scaleX,
-                                    tileScaleY = scaleY,
-                                    textureMatrix = source.textureMatrix(),
+                                    intensity = param(graph, pass.nodeId, "intensity", 0.5f),
+                                    seed = param(graph, pass.nodeId, "seed", 0f),
                                 )
                             } else {
-                                passThrough.render(
-                                    inputTexture = source.textureId,
+                                glitch.render(
+                                    inputTexture = currentTexture,
                                     outputFramebuffer = out.framebufferId,
                                     width = roiWidth,
                                     height = roiHeight,
-                                    tileOffsetX = offsetX,
-                                    tileOffsetY = offsetY,
-                                    tileScaleX = scaleX,
-                                    tileScaleY = scaleY,
+                                    intensity = param(graph, pass.nodeId, "intensity", 0.5f),
+                                    seed = param(graph, pass.nodeId, "seed", 0f),
+                                    blockSize = param(graph, pass.nodeId, "blockSize", 0.015f),
+                                    timeSeconds = ptsUs / 1_000_000f,
+                                    mode =
+                                        modeIndex(
+                                            pass.modeId,
+                                            "rgb_split",
+                                            "block",
+                                            "scanline",
+                                            "datamosh",
+                                            "pixel_sort",
+                                            "vhs_crt",
+                                            "wave_slice_tear",
+                                        ),
                                 )
                             }
                             currentHandle?.let { pool.release(it) }
                             currentHandle = out
                             currentFramebuffer = out.framebufferId
                             currentTexture = out.textureId
-                            checkGl(if (sourceReady) "group-input" else "group-input-not-ready")
+                            checkGl("glitch")
                         }
-                    }
 
-                    NodeSchemaIds.GROUP_OUTPUT -> {
-                        if (currentFramebuffer != 0) {
-                            blitToWindow(
-                                framebuffer = currentFramebuffer,
-                                tile = tile,
-                                viewportWidth = viewportWidth,
-                                viewportHeight = viewportHeight,
-                                windowWidth = windowWidth,
-                                windowHeight = windowHeight,
-                                targetFboId = targetFboId,
-                            )
-                            checkGl("group-output")
-                        }
-                    }
-
-                    "kinetix.color-suite" -> {
-                        val out = pool.acquire(roiWidth, roiHeight) ?: return false
-                        colorAndTime.renderColorSuite(
-                            inputTexture = currentTexture,
-                            outputFramebuffer = out.framebufferId,
-                            width = roiWidth,
-                            height = roiHeight,
-                            contrast = param(graph, pass.nodeId, "contrast", 1f),
-                            saturation = param(graph, pass.nodeId, "saturation", 1f),
-                            temperature = param(graph, pass.nodeId, "temperature", 0f),
-                            exposure = param(graph, pass.nodeId, "exposure", 0f),
-                            mode = colorSuiteMode(pass.modeId),
-                            shadowColorR = param(graph, pass.nodeId, "shadowColor.r", 0f),
-                            shadowColorG = param(graph, pass.nodeId, "shadowColor.g", 0f),
-                            shadowColorB = param(graph, pass.nodeId, "shadowColor.b", 0f),
-                            shadowColorA = param(graph, pass.nodeId, "shadowColor.a", 1f),
-                            highlightColorR = param(graph, pass.nodeId, "highlightColor.r", 1f),
-                            highlightColorG = param(graph, pass.nodeId, "highlightColor.g", 1f),
-                            highlightColorB = param(graph, pass.nodeId, "highlightColor.b", 1f),
-                            highlightColorA = param(graph, pass.nodeId, "highlightColor.a", 1f),
-                        )
-                        currentHandle?.let { pool.release(it) }
-                        currentHandle = out
-                        currentFramebuffer = out.framebufferId
-                        currentTexture = out.textureId
-                        checkGl("color-suite")
-                    }
-
-                    "kinetix.tiles" -> {
-                        val out = pool.acquire(roiWidth, roiHeight) ?: return false
-                        distortAndStyle.renderTiles(
-                            inputTexture = currentTexture,
-                            outputFramebuffer = out.framebufferId,
-                            width = roiWidth,
-                            height = roiHeight,
-                            gridX = param(graph, pass.nodeId, "gridX", 3f),
-                            gridY = param(graph, pass.nodeId, "gridY", 3f),
-                            angleDegrees = param(graph, pass.nodeId, "angle", 0f),
-                            offsetVertically = param(graph, pass.nodeId, "offsetVertically", 0f) >= 0.5f,
-                            phase = param(graph, pass.nodeId, "phase", 0f),
-                            mode = tileMode(pass.modeId),
-                        )
-                        currentHandle?.let { pool.release(it) }
-                        currentHandle = out
-                        currentFramebuffer = out.framebufferId
-                        currentTexture = out.textureId
-                        checkGl("tiles")
-                    }
-
-                    "kinetix.blur" -> {
-                        val out = pool.acquire(roiWidth, roiHeight) ?: return false
-                        val radiusPx = param(graph, pass.nodeId, "radius", 0.02f) * viewportHeight
-                        val quality = param(graph, pass.nodeId, "quality", 2f).toInt().coerceIn(1, 4)
-                        val ok =
-                            when (pass.modeId ?: "gaussian") {
-                                "kawase" -> {
-                                    blurAndGlow.renderKawase(
-                                        inputTexture = currentTexture,
-                                        outputFramebuffer = out.framebufferId,
-                                        pool = pool,
-                                        width = roiWidth,
-                                        height = roiHeight,
-                                        radiusPx = radiusPx,
-                                        mipLevels = param(graph, pass.nodeId, "mipLevels", 4f).toInt().coerceIn(1, 6),
-                                    )
-                                }
-
-                                "bokeh_dof" -> {
-                                    blurAndGlow.renderBokeh(
-                                        inputTexture = currentTexture,
-                                        outputFramebuffer = out.framebufferId,
-                                        width = roiWidth,
-                                        height = roiHeight,
-                                        radiusPx = radiusPx,
-                                        apertureBlades =
-                                            param(
-                                                graph,
-                                                pass.nodeId,
-                                                "apertureBlades",
-                                                6f,
-                                            ).toInt().coerceIn(5, 8),
-                                        export = export,
-                                    )
-                                    true
-                                }
-
-                                "directional_motion" -> {
-                                    blurAndGlow.renderDirectional(
-                                        inputTexture = currentTexture,
-                                        outputFramebuffer = out.framebufferId,
-                                        width = roiWidth,
-                                        height = roiHeight,
-                                        radiusPx = radiusPx,
-                                        angleDegrees = param(graph, pass.nodeId, "angle", 0f),
-                                        mode = BlurAndGlowKernels.BlurMode.DIRECTIONAL,
-                                        quality = quality,
-                                    )
-                                    true
-                                }
-
-                                "radial_zoom" -> {
-                                    blurAndGlow.renderRadial(
-                                        inputTexture = currentTexture,
-                                        outputFramebuffer = out.framebufferId,
-                                        width = roiWidth,
-                                        height = roiHeight,
-                                        radiusPx = radiusPx,
-                                        mode = BlurAndGlowKernels.BlurMode.ZOOM,
-                                        quality = quality,
-                                    )
-                                    true
-                                }
-
-                                "radial_spin" -> {
-                                    blurAndGlow.renderRadial(
-                                        inputTexture = currentTexture,
-                                        outputFramebuffer = out.framebufferId,
-                                        width = roiWidth,
-                                        height = roiHeight,
-                                        radiusPx = radiusPx,
-                                        mode = BlurAndGlowKernels.BlurMode.RADIAL,
-                                        quality = quality,
-                                    )
-                                    true
-                                }
-
-                                "surface_bilateral" -> {
-                                    blurAndGlow.renderSurface(
-                                        inputTexture = currentTexture,
-                                        outputFramebuffer = out.framebufferId,
-                                        width = roiWidth,
-                                        height = roiHeight,
-                                        radiusPx = radiusPx,
-                                        edgeThreshold = 0.1f,
-                                        quality = quality,
-                                    )
-                                    true
-                                }
-
-                                "box" -> {
-                                    blurAndGlow.renderDirectional(
-                                        inputTexture = currentTexture,
-                                        outputFramebuffer = out.framebufferId,
-                                        width = roiWidth,
-                                        height = roiHeight,
-                                        radiusPx = radiusPx,
-                                        angleDegrees = 0f,
-                                        mode = BlurAndGlowKernels.BlurMode.BOX,
-                                        quality = quality,
-                                    )
-                                    true
-                                }
-
-                                else -> {
-                                    // gaussian -> legacy separable blur semantics via directional kernel
-                                    blurAndGlow.renderDirectional(
-                                        inputTexture = currentTexture,
-                                        outputFramebuffer = out.framebufferId,
-                                        width = roiWidth,
-                                        height = roiHeight,
-                                        radiusPx = radiusPx,
-                                        angleDegrees = 0f,
-                                        mode = BlurAndGlowKernels.BlurMode.DIRECTIONAL,
-                                        quality = quality,
-                                    )
-                                    true
-                                }
-                            }
-                        if (!ok) {
-                            pool.release(out)
-                            currentHandle?.let { pool.release(it) }
-                            return false
-                        }
-                        currentHandle?.let { pool.release(it) }
-                        currentHandle = out
-                        currentFramebuffer = out.framebufferId
-                        currentTexture = out.textureId
-                        checkGl("blur")
-                    }
-
-                    "kinetix.glow" -> {
-                        val out = pool.acquire(roiWidth, roiHeight) ?: return false
-                        val glowMode = pass.modeId ?: "optical_mip"
-                        val ok =
-                            blurAndGlow.renderGlow(
+                        "kinetix.vectorify" -> {
+                            val out = pool.acquire(roiWidth, roiHeight) ?: return false
+                            distortAndStyle.renderVectorify(
                                 inputTexture = currentTexture,
                                 outputFramebuffer = out.framebufferId,
-                                pool = pool,
                                 width = roiWidth,
                                 height = roiHeight,
-                                threshold = param(graph, pass.nodeId, "threshold", 0.8f),
-                                intensity = param(graph, pass.nodeId, "intensity", 1f),
-                                radiusPx = param(graph, pass.nodeId, "radius", 0.03f) * viewportHeight,
-                                mipLevels = param(graph, pass.nodeId, "mipLevels", 6f).toInt().coerceIn(1, 6),
+                                levels = param(graph, pass.nodeId, "levels", 6f).toInt().coerceIn(2, 32),
+                                mode = vectorifyMode(pass.modeId),
+                                edgeThreshold = param(graph, pass.nodeId, "edgeThreshold", 0.2f),
+                                dotScale = param(graph, pass.nodeId, "dotScale", 0.01f),
+                            )
+                            currentHandle?.let { pool.release(it) }
+                            currentHandle = out
+                            currentFramebuffer = out.framebufferId
+                            currentTexture = out.textureId
+                            checkGl("vectorify")
+                        }
+
+                        "kinetix.keyer" -> {
+                            val out = pool.acquire(roiWidth, roiHeight) ?: return false
+                            colorAndTime.renderKeyer(
+                                inputTexture = currentTexture,
+                                outputFramebuffer = out.framebufferId,
+                                width = roiWidth,
+                                height = roiHeight,
+                                keyColorR = param(graph, pass.nodeId, "keyColor.r", 0f),
+                                keyColorG = param(graph, pass.nodeId, "keyColor.g", 1f),
+                                keyColorB = param(graph, pass.nodeId, "keyColor.b", 0f),
+                                keyColorA = param(graph, pass.nodeId, "keyColor.a", 1f),
+                                tolerance = param(graph, pass.nodeId, "tolerance", 0.1f),
+                                softness = param(graph, pass.nodeId, "softness", 0.05f),
+                                despill = param(graph, pass.nodeId, "despill", 0.5f),
+                                choke = param(graph, pass.nodeId, "choke", 0f),
+                                mode = keyerMode(pass.modeId),
+                            )
+                            currentHandle?.let { pool.release(it) }
+                            currentHandle = out
+                            currentFramebuffer = out.framebufferId
+                            currentTexture = out.textureId
+                            checkGl("keyer")
+                        }
+
+                        "kinetix.oscillate" -> {
+                            val out = pool.acquire(roiWidth, roiHeight) ?: return false
+                            distortAndStyle.renderOscillate(
+                                inputTexture = currentTexture,
+                                outputFramebuffer = out.framebufferId,
+                                width = roiWidth,
+                                height = roiHeight,
+                                amplitude = param(graph, pass.nodeId, "amplitude", 0.01f),
+                                frequency = param(graph, pass.nodeId, "frequency", 2f),
+                                seed = param(graph, pass.nodeId, "seed", 0f),
+                                timeSeconds = ptsUs / 1_000_000f,
+                                mode = oscillateMode(pass.modeId),
+                                axisLock = param(graph, pass.nodeId, "axisLock", 0f).toInt().coerceIn(0, 3),
+                            )
+                            currentHandle?.let { pool.release(it) }
+                            currentHandle = out
+                            currentFramebuffer = out.framebufferId
+                            currentTexture = out.textureId
+                            checkGl("oscillate")
+                        }
+
+                        "kinetix.optics" -> {
+                            val out = pool.acquire(roiWidth, roiHeight) ?: return false
+                            distortAndStyle.renderOptics(
+                                inputTexture = currentTexture,
+                                outputFramebuffer = out.framebufferId,
+                                width = roiWidth,
+                                height = roiHeight,
+                                strength = param(graph, pass.nodeId, "strength", 0.25f),
+                                length = param(graph, pass.nodeId, "length", 0.06f),
+                                threshold = param(graph, pass.nodeId, "threshold", 0.9f),
                                 tintR = param(graph, pass.nodeId, "tint.r", 1f),
-                                tintG = param(graph, pass.nodeId, "tint.g", 1f),
-                                tintB = param(graph, pass.nodeId, "tint.b", 1f),
-                                tintA = param(graph, pass.nodeId, "tint.a", 1f),
-                                saber = glowMode == "saber",
+                                tintG = param(graph, pass.nodeId, "tint.g", 0.9f),
+                                tintB = param(graph, pass.nodeId, "tint.b", 0.7f),
+                                lightOriginX = param(graph, pass.nodeId, "lightOrigin", 0.5f),
+                                lightOriginY = paramY(graph, pass.nodeId, "lightOrigin", 0.5f),
+                                mode = opticsMode(pass.modeId),
                             )
-                        if (!ok) {
-                            pool.release(out)
                             currentHandle?.let { pool.release(it) }
-                            return false
+                            currentHandle = out
+                            currentFramebuffer = out.framebufferId
+                            currentTexture = out.textureId
+                            checkGl("optics")
                         }
-                        currentHandle?.let { pool.release(it) }
-                        currentHandle = out
-                        currentFramebuffer = out.framebufferId
-                        currentTexture = out.textureId
-                        checkGl("glow")
-                    }
 
-                    "kinetix.warp" -> {
-                        val out = pool.acquire(roiWidth, roiHeight) ?: return false
-                        warp.render(
-                            inputTexture = currentTexture,
-                            outputFramebuffer = out.framebufferId,
-                            width = roiWidth,
-                            height = roiHeight,
-                            amplitude = param(graph, pass.nodeId, "amplitude", 0.02f),
-                            frequency = param(graph, pass.nodeId, "frequency", 4f),
-                            seed = param(graph, pass.nodeId, "seed", 0f),
-                            timeSeconds = ptsUs / 1_000_000f,
-                            mode =
-                                modeIndex(
-                                    pass.modeId,
-                                    "turbulent",
-                                    "displace_map",
-                                    "wave",
-                                    "swirl",
-                                    "bulge",
-                                    "bezier_mesh",
-                                    "liquify",
-                                ),
-                        )
-                        currentHandle?.let { pool.release(it) }
-                        currentHandle = out
-                        currentFramebuffer = out.framebufferId
-                        currentTexture = out.textureId
-                        checkGl("warp")
-                    }
-
-                    "kinetix.glitch" -> {
-                        val out = pool.acquire(roiWidth, roiHeight) ?: return false
-                        if (pass.modeId == "datamosh") {
-                            // Phase 5B datamosh backed by ColorAndTimeKernels
-                            colorAndTime.renderDatamosh(
+                        "kinetix.layer-style" -> {
+                            val out = pool.acquire(roiWidth, roiHeight) ?: return false
+                            distortAndStyle.renderLayerStyle(
                                 inputTexture = currentTexture,
                                 outputFramebuffer = out.framebufferId,
                                 width = roiWidth,
                                 height = roiHeight,
-                                intensity = param(graph, pass.nodeId, "intensity", 0.5f),
-                                seed = param(graph, pass.nodeId, "seed", 0f),
+                                widthPx = param(graph, pass.nodeId, "width", 0.004f) * viewportHeight,
+                                softness = param(graph, pass.nodeId, "softness", 0.002f) * viewportHeight,
+                                colorR = param(graph, pass.nodeId, "color.r", 0f),
+                                colorG = param(graph, pass.nodeId, "color.g", 0f),
+                                colorB = param(graph, pass.nodeId, "color.b", 0f),
+                                colorA = param(graph, pass.nodeId, "color.a", 1f),
+                                dashOffset = param(graph, pass.nodeId, "dashOffset", 0f),
+                                angleDegrees = param(graph, pass.nodeId, "angle", 45f),
+                                mode = layerStyleMode(pass.modeId),
                             )
-                        } else {
-                            glitch.render(
+                            currentHandle?.let { pool.release(it) }
+                            currentHandle = out
+                            currentFramebuffer = out.framebufferId
+                            currentTexture = out.textureId
+                            checkGl("layer-style")
+                        }
+
+                        "kinetix.corner-pin" -> {
+                            val out = pool.acquire(roiWidth, roiHeight) ?: return false
+                            val aspect = viewportHeight.toFloat() / viewportWidth
+                            val corners =
+                                floatArrayOf(
+                                    0f + param(graph, pass.nodeId, "topLeft", 0f) * aspect,
+                                    0f + paramY(graph, pass.nodeId, "topLeft", 0f),
+                                    1f + param(graph, pass.nodeId, "topRight", 0f) * aspect,
+                                    0f + paramY(graph, pass.nodeId, "topRight", 0f),
+                                    1f + param(graph, pass.nodeId, "bottomRight", 0f) * aspect,
+                                    1f + paramY(graph, pass.nodeId, "bottomRight", 0f),
+                                    0f + param(graph, pass.nodeId, "bottomLeft", 0f) * aspect,
+                                    1f + paramY(graph, pass.nodeId, "bottomLeft", 0f),
+                                )
+                            val cornerMode = cornerPinMode(pass.modeId)
+                            val inverse =
+                                when (cornerMode) {
+                                    DistortAndStyleKernels.CornerPinMode.PAGE_PEEL,
+                                    DistortAndStyleKernels.CornerPinMode.ISOMETRIC,
+                                    -> IDENTITY_MAT3
+
+                                    else -> Homography.inverseFromUnitSquare(corners) ?: IDENTITY_MAT3
+                                }
+                            distortAndStyle.renderCornerPin(
                                 inputTexture = currentTexture,
                                 outputFramebuffer = out.framebufferId,
                                 width = roiWidth,
                                 height = roiHeight,
-                                intensity = param(graph, pass.nodeId, "intensity", 0.5f),
-                                seed = param(graph, pass.nodeId, "seed", 0f),
-                                blockSize = param(graph, pass.nodeId, "blockSize", 0.015f),
-                                timeSeconds = ptsUs / 1_000_000f,
-                                mode =
-                                    modeIndex(
-                                        pass.modeId,
-                                        "rgb_split",
-                                        "block",
-                                        "scanline",
-                                        "datamosh",
-                                        "pixel_sort",
-                                        "vhs_crt",
-                                        "wave_slice_tear",
-                                    ),
+                                inverseMatrix3x3 = inverse,
+                                mode = cornerMode,
+                                perspective = param(graph, pass.nodeId, "perspective", 0f),
+                                foldAngleDegrees = param(graph, pass.nodeId, "foldAngle", 0f),
+                                foldProgress = param(graph, pass.nodeId, "foldProgress", 0f),
                             )
+                            currentHandle?.let { pool.release(it) }
+                            currentHandle = out
+                            currentFramebuffer = out.framebufferId
+                            currentTexture = out.textureId
+                            checkGl("corner-pin")
                         }
-                        currentHandle?.let { pool.release(it) }
-                        currentHandle = out
-                        currentFramebuffer = out.framebufferId
-                        currentTexture = out.textureId
-                        checkGl("glitch")
-                    }
 
-                    "kinetix.vectorify" -> {
-                        val out = pool.acquire(roiWidth, roiHeight) ?: return false
-                        distortAndStyle.renderVectorify(
-                            inputTexture = currentTexture,
-                            outputFramebuffer = out.framebufferId,
-                            width = roiWidth,
-                            height = roiHeight,
-                            levels = param(graph, pass.nodeId, "levels", 6f).toInt().coerceIn(2, 32),
-                            mode = vectorifyMode(pass.modeId),
-                            edgeThreshold = param(graph, pass.nodeId, "edgeThreshold", 0.2f),
-                            dotScale = param(graph, pass.nodeId, "dotScale", 0.01f),
-                        )
-                        currentHandle?.let { pool.release(it) }
-                        currentHandle = out
-                        currentFramebuffer = out.framebufferId
-                        currentTexture = out.textureId
-                        checkGl("vectorify")
-                    }
-
-                    "kinetix.keyer" -> {
-                        val out = pool.acquire(roiWidth, roiHeight) ?: return false
-                        colorAndTime.renderKeyer(
-                            inputTexture = currentTexture,
-                            outputFramebuffer = out.framebufferId,
-                            width = roiWidth,
-                            height = roiHeight,
-                            keyColorR = param(graph, pass.nodeId, "keyColor.r", 0f),
-                            keyColorG = param(graph, pass.nodeId, "keyColor.g", 1f),
-                            keyColorB = param(graph, pass.nodeId, "keyColor.b", 0f),
-                            keyColorA = param(graph, pass.nodeId, "keyColor.a", 1f),
-                            tolerance = param(graph, pass.nodeId, "tolerance", 0.1f),
-                            softness = param(graph, pass.nodeId, "softness", 0.05f),
-                            despill = param(graph, pass.nodeId, "despill", 0.5f),
-                            choke = param(graph, pass.nodeId, "choke", 0f),
-                            mode = keyerMode(pass.modeId),
-                        )
-                        currentHandle?.let { pool.release(it) }
-                        currentHandle = out
-                        currentFramebuffer = out.framebufferId
-                        currentTexture = out.textureId
-                        checkGl("keyer")
-                    }
-
-                    "kinetix.oscillate" -> {
-                        val out = pool.acquire(roiWidth, roiHeight) ?: return false
-                        distortAndStyle.renderOscillate(
-                            inputTexture = currentTexture,
-                            outputFramebuffer = out.framebufferId,
-                            width = roiWidth,
-                            height = roiHeight,
-                            amplitude = param(graph, pass.nodeId, "amplitude", 0.01f),
-                            frequency = param(graph, pass.nodeId, "frequency", 2f),
-                            seed = param(graph, pass.nodeId, "seed", 0f),
-                            timeSeconds = ptsUs / 1_000_000f,
-                            mode = oscillateMode(pass.modeId),
-                            axisLock = param(graph, pass.nodeId, "axisLock", 0f).toInt().coerceIn(0, 3),
-                        )
-                        currentHandle?.let { pool.release(it) }
-                        currentHandle = out
-                        currentFramebuffer = out.framebufferId
-                        currentTexture = out.textureId
-                        checkGl("oscillate")
-                    }
-
-                    "kinetix.optics" -> {
-                        val out = pool.acquire(roiWidth, roiHeight) ?: return false
-                        distortAndStyle.renderOptics(
-                            inputTexture = currentTexture,
-                            outputFramebuffer = out.framebufferId,
-                            width = roiWidth,
-                            height = roiHeight,
-                            strength = param(graph, pass.nodeId, "strength", 0.25f),
-                            length = param(graph, pass.nodeId, "length", 0.06f),
-                            threshold = param(graph, pass.nodeId, "threshold", 0.9f),
-                            tintR = param(graph, pass.nodeId, "tint.r", 1f),
-                            tintG = param(graph, pass.nodeId, "tint.g", 0.9f),
-                            tintB = param(graph, pass.nodeId, "tint.b", 0.7f),
-                            lightOriginX = param(graph, pass.nodeId, "lightOrigin", 0.5f),
-                            lightOriginY = paramY(graph, pass.nodeId, "lightOrigin", 0.5f),
-                            mode = opticsMode(pass.modeId),
-                        )
-                        currentHandle?.let { pool.release(it) }
-                        currentHandle = out
-                        currentFramebuffer = out.framebufferId
-                        currentTexture = out.textureId
-                        checkGl("optics")
-                    }
-
-                    "kinetix.layer-style" -> {
-                        val out = pool.acquire(roiWidth, roiHeight) ?: return false
-                        distortAndStyle.renderLayerStyle(
-                            inputTexture = currentTexture,
-                            outputFramebuffer = out.framebufferId,
-                            width = roiWidth,
-                            height = roiHeight,
-                            widthPx = param(graph, pass.nodeId, "width", 0.004f) * viewportHeight,
-                            softness = param(graph, pass.nodeId, "softness", 0.002f) * viewportHeight,
-                            colorR = param(graph, pass.nodeId, "color.r", 0f),
-                            colorG = param(graph, pass.nodeId, "color.g", 0f),
-                            colorB = param(graph, pass.nodeId, "color.b", 0f),
-                            colorA = param(graph, pass.nodeId, "color.a", 1f),
-                            dashOffset = param(graph, pass.nodeId, "dashOffset", 0f),
-                            angleDegrees = param(graph, pass.nodeId, "angle", 45f),
-                            mode = layerStyleMode(pass.modeId),
-                        )
-                        currentHandle?.let { pool.release(it) }
-                        currentHandle = out
-                        currentFramebuffer = out.framebufferId
-                        currentTexture = out.textureId
-                        checkGl("layer-style")
-                    }
-
-                    "kinetix.corner-pin" -> {
-                        val out = pool.acquire(roiWidth, roiHeight) ?: return false
-                        val aspect = viewportHeight.toFloat() / viewportWidth
-                        val corners =
-                            floatArrayOf(
-                                0f + param(graph, pass.nodeId, "topLeft", 0f) * aspect,
-                                0f + paramY(graph, pass.nodeId, "topLeft", 0f),
-                                1f + param(graph, pass.nodeId, "topRight", 0f) * aspect,
-                                0f + paramY(graph, pass.nodeId, "topRight", 0f),
-                                1f + param(graph, pass.nodeId, "bottomRight", 0f) * aspect,
-                                1f + paramY(graph, pass.nodeId, "bottomRight", 0f),
-                                0f + param(graph, pass.nodeId, "bottomLeft", 0f) * aspect,
-                                1f + paramY(graph, pass.nodeId, "bottomLeft", 0f),
+                        "kinetix.copy-background" -> {
+                            val out = pool.acquire(roiWidth, roiHeight) ?: return false
+                            distortAndStyle.renderCopyBackground(
+                                currentTexture = currentTexture,
+                                underlyingCompositeTextureId = underlyingCompositeTextureId,
+                                outputFramebuffer = out.framebufferId,
+                                width = roiWidth,
+                                height = roiHeight,
+                                blurRadius = param(graph, pass.nodeId, "blurRadius", 0.015f),
+                                tint = param(graph, pass.nodeId, "tint", 0f),
+                                liquid = (pass.modeId ?: "copy_background") == "liquid",
+                                ior = param(graph, pass.nodeId, "ior", 1.15f),
+                                fresnel = param(graph, pass.nodeId, "fresnel", 0.35f),
                             )
-                        val cornerMode = cornerPinMode(pass.modeId)
-                        val inverse =
-                            when (cornerMode) {
-                                DistortAndStyleKernels.CornerPinMode.PAGE_PEEL,
-                                DistortAndStyleKernels.CornerPinMode.ISOMETRIC,
-                                -> IDENTITY_MAT3
+                            currentHandle?.let { pool.release(it) }
+                            currentHandle = out
+                            currentFramebuffer = out.framebufferId
+                            currentTexture = out.textureId
+                            checkGl("copy-background")
+                        }
 
-                                else -> Homography.inverseFromUnitSquare(corners) ?: IDENTITY_MAT3
+                        "kinetix.time-fx" -> {
+                            val out = pool.acquire(roiWidth, roiHeight) ?: return false
+                            val tfMode = pass.modeId ?: "echo"
+                            if (tfMode == "datamosh") {
+                                colorAndTime.renderDatamosh(
+                                    inputTexture = currentTexture,
+                                    outputFramebuffer = out.framebufferId,
+                                    width = roiWidth,
+                                    height = roiHeight,
+                                    intensity = param(graph, pass.nodeId, "intensity", 0.5f),
+                                    seed = param(graph, pass.nodeId, "seed", 0f),
+                                )
+                            } else {
+                                colorAndTime.renderTimeFx(
+                                    inputTexture = currentTexture,
+                                    outputFramebuffer = out.framebufferId,
+                                    width = roiWidth,
+                                    height = roiHeight,
+                                    mode = timeFxMode(tfMode),
+                                    shutterAngle = param(graph, pass.nodeId, "shutterAngle", 180f),
+                                    stepSeconds = param(graph, pass.nodeId, "stepSeconds", 0.1f),
+                                    echoCount = param(graph, pass.nodeId, "echoCount", 3f).toInt().coerceIn(1, 32),
+                                    timeSeconds = ptsUs / 1_000_000f,
+                                    tier = profile.tier,
+                                )
                             }
-                        distortAndStyle.renderCornerPin(
-                            inputTexture = currentTexture,
-                            outputFramebuffer = out.framebufferId,
-                            width = roiWidth,
-                            height = roiHeight,
-                            inverseMatrix3x3 = inverse,
-                            mode = cornerMode,
-                            perspective = param(graph, pass.nodeId, "perspective", 0f),
-                            foldAngleDegrees = param(graph, pass.nodeId, "foldAngle", 0f),
-                            foldProgress = param(graph, pass.nodeId, "foldProgress", 0f),
-                        )
-                        currentHandle?.let { pool.release(it) }
-                        currentHandle = out
-                        currentFramebuffer = out.framebufferId
-                        currentTexture = out.textureId
-                        checkGl("corner-pin")
-                    }
+                            currentHandle?.let { pool.release(it) }
+                            currentHandle = out
+                            currentFramebuffer = out.framebufferId
+                            currentTexture = out.textureId
+                            checkGl("time-fx")
+                        }
 
-                    "kinetix.copy-background" -> {
-                        val out = pool.acquire(roiWidth, roiHeight) ?: return false
-                        distortAndStyle.renderCopyBackground(
-                            currentTexture = currentTexture,
-                            underlyingCompositeTextureId = underlyingCompositeTextureId,
-                            outputFramebuffer = out.framebufferId,
-                            width = roiWidth,
-                            height = roiHeight,
-                            blurRadius = param(graph, pass.nodeId, "blurRadius", 0.015f),
-                            tint = param(graph, pass.nodeId, "tint", 0f),
-                            liquid = (pass.modeId ?: "copy_background") == "liquid",
-                            ior = param(graph, pass.nodeId, "ior", 1.15f),
-                            fresnel = param(graph, pass.nodeId, "fresnel", 0.35f),
-                        )
-                        currentHandle?.let { pool.release(it) }
-                        currentHandle = out
-                        currentFramebuffer = out.framebufferId
-                        currentTexture = out.textureId
-                        checkGl("copy-background")
-                    }
-
-                    "kinetix.time-fx" -> {
-                        val out = pool.acquire(roiWidth, roiHeight) ?: return false
-                        val tfMode = pass.modeId ?: "echo"
-                        if (tfMode == "datamosh") {
-                            colorAndTime.renderDatamosh(
+                        "kinetix.particles2d" -> {
+                            val out = pool.acquire(roiWidth, roiHeight) ?: return false
+                            particles2D.render(
                                 inputTexture = currentTexture,
                                 outputFramebuffer = out.framebufferId,
                                 width = roiWidth,
                                 height = roiHeight,
-                                intensity = param(graph, pass.nodeId, "intensity", 0.5f),
-                                seed = param(graph, pass.nodeId, "seed", 0f),
-                            )
-                        } else {
-                            colorAndTime.renderTimeFx(
-                                inputTexture = currentTexture,
-                                outputFramebuffer = out.framebufferId,
-                                width = roiWidth,
-                                height = roiHeight,
-                                mode = timeFxMode(tfMode),
-                                shutterAngle = param(graph, pass.nodeId, "shutterAngle", 180f),
-                                stepSeconds = param(graph, pass.nodeId, "stepSeconds", 0.1f),
-                                echoCount = param(graph, pass.nodeId, "echoCount", 3f).toInt().coerceIn(1, 32),
+                                count = param(graph, pass.nodeId, "count", 2000f).toInt().coerceAtLeast(0),
                                 timeSeconds = ptsUs / 1_000_000f,
+                                seed = param(graph, pass.nodeId, "seed", 0f).toInt(),
+                                birthRate = param(graph, pass.nodeId, "birthRate", 100f),
+                                lifetime = param(graph, pass.nodeId, "lifetime", 2f),
+                                gravity = param(graph, pass.nodeId, "gravity", 9.8f),
+                                drag = param(graph, pass.nodeId, "drag", 0.1f),
+                                turbulence = param(graph, pass.nodeId, "turbulence", 0f),
+                                floorY = param(graph, pass.nodeId, "floorY", 0.85f),
+                                restitution = param(graph, pass.nodeId, "restitution", 0.5f),
+                                export = export,
                                 tier = profile.tier,
                             )
+                            currentHandle?.let { pool.release(it) }
+                            currentHandle = out
+                            currentFramebuffer = out.framebufferId
+                            currentTexture = out.textureId
+                            checkGl("particles2d")
                         }
-                        currentHandle?.let { pool.release(it) }
-                        currentHandle = out
-                        currentFramebuffer = out.framebufferId
-                        currentTexture = out.textureId
-                        checkGl("time-fx")
-                    }
 
-                    "kinetix.particles2d" -> {
-                        val out = pool.acquire(roiWidth, roiHeight) ?: return false
-                        particles2D.render(
-                            inputTexture = currentTexture,
-                            outputFramebuffer = out.framebufferId,
-                            width = roiWidth,
-                            height = roiHeight,
-                            count = param(graph, pass.nodeId, "count", 2000f).toInt().coerceAtLeast(0),
-                            timeSeconds = ptsUs / 1_000_000f,
-                            seed = param(graph, pass.nodeId, "seed", 0f).toInt(),
-                            birthRate = param(graph, pass.nodeId, "birthRate", 100f),
-                            lifetime = param(graph, pass.nodeId, "lifetime", 2f),
-                            gravity = param(graph, pass.nodeId, "gravity", 9.8f),
-                            drag = param(graph, pass.nodeId, "drag", 0.1f),
-                            turbulence = param(graph, pass.nodeId, "turbulence", 0f),
-                            floorY = param(graph, pass.nodeId, "floorY", 0.85f),
-                            restitution = param(graph, pass.nodeId, "restitution", 0.5f),
-                            export = export,
-                            tier = profile.tier,
-                        )
-                        currentHandle?.let { pool.release(it) }
-                        currentHandle = out
-                        currentFramebuffer = out.framebufferId
-                        currentTexture = out.textureId
-                        checkGl("particles2d")
-                    }
-
-                    "kinetix.text2d" -> {
-                        val out = pool.acquire(roiWidth, roiHeight) ?: return false
-                        text2D.render(
-                            graph = graph,
-                            nodeId = pass.nodeId,
-                            outputFramebuffer = out.framebufferId,
-                            width = roiWidth,
-                            height = roiHeight,
-                            ptsUs = ptsUs,
-                            overrides = lastOverrides,
-                            timeSeconds = ptsUs / 1_000_000f,
-                        )
-                        currentHandle?.let { pool.release(it) }
-                        currentHandle = out
-                        currentFramebuffer = out.framebufferId
-                        currentTexture = out.textureId
-                        checkGl("text2d")
-                    }
-
-                    "kinetix.composite" -> {
-                        val out = pool.acquire(roiWidth, roiHeight) ?: return false
-                        val overlay = overlaySource
-                        if (overlay == null) {
-                            passThrough.render(
-                                inputTexture = currentTexture,
+                        "kinetix.text2d" -> {
+                            val out = pool.acquire(roiWidth, roiHeight) ?: return false
+                            text2D.render(
+                                graph = graph,
+                                nodeId = pass.nodeId,
                                 outputFramebuffer = out.framebufferId,
                                 width = roiWidth,
                                 height = roiHeight,
+                                ptsUs = ptsUs,
+                                overrides = lastOverrides,
+                                timeSeconds = ptsUs / 1_000_000f,
+                            )
+                            currentHandle?.let { pool.release(it) }
+                            currentHandle = out
+                            currentFramebuffer = out.framebufferId
+                            currentTexture = out.textureId
+                            checkGl("text2d")
+                        }
+
+                        "kinetix.composite" -> {
+                            val out = pool.acquire(roiWidth, roiHeight) ?: return false
+                            val overlay = overlaySource
+                            if (overlay == null) {
+                                passThrough.render(
+                                    inputTexture = currentTexture,
+                                    outputFramebuffer = out.framebufferId,
+                                    width = roiWidth,
+                                    height = roiHeight,
+                                    tileOffsetX = 0f,
+                                    tileOffsetY = 0f,
+                                    tileScaleX = 1f,
+                                    tileScaleY = 1f,
+                                )
+                            } else {
+                                composite.render(
+                                    baseTexture = currentTexture,
+                                    overlayTexture = overlay.textureId,
+                                    outputFramebuffer = out.framebufferId,
+                                    width = roiWidth,
+                                    height = roiHeight,
+                                    opacity = param(graph, pass.nodeId, "opacity", 1f),
+                                    overlayExternal = overlay.isExternal,
+                                    overlayMatrix = overlay.textureMatrix(),
+                                    blendMode = param(graph, pass.nodeId, "blendMode", 0f).toInt(),
+                                )
+                            }
+                            currentHandle?.let { pool.release(it) }
+                            currentHandle = out
+                            currentFramebuffer = out.framebufferId
+                            currentTexture = out.textureId
+                            checkGl("composite")
+                        }
+
+                        "kinetix.polygon" -> {
+                            val node = graph.nodes[pass.nodeId]
+                            val target = DagParamResolver.resolveTargetPolygon(node, lastPolygons)
+                            val out = pool.acquire(roiWidth, roiHeight) ?: return false
+                            // clear output then draw SDF
+                            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, out.framebufferId)
+                            GLES20.glViewport(0, 0, roiWidth, roiHeight)
+                            GLES20.glClearColor(0f, 0f, 0f, 0f)
+                            GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+                            if (target != null) {
+                                val secondId = (node?.inputs?.get("booleanOtherPolygonId") as? NodeInput.Literal)?.value
+                                val second = secondId?.let { lastPolygons[it] }
+                                polygonSdf.draw(
+                                    shape = target,
+                                    second = second,
+                                    width = roiWidth,
+                                    height = roiHeight,
+                                    outputFramebuffer = out.framebufferId,
+                                )
+                            } else {
+                                // no polygon: pass through input
+                                passThrough.render(
+                                    inputTexture = currentTexture,
+                                    outputFramebuffer = out.framebufferId,
+                                    width = roiWidth,
+                                    height = roiHeight,
+                                    tileOffsetX = 0f,
+                                    tileOffsetY = 0f,
+                                    tileScaleX = 1f,
+                                    tileScaleY = 1f,
+                                )
+                            }
+                            currentHandle?.let { pool.release(it) }
+                            currentHandle = out
+                            currentFramebuffer = out.framebufferId
+                            currentTexture = out.textureId
+                            checkGl("polygon")
+                        }
+
+                        "kinetix.follow-path" -> {
+                            val node = graph.nodes[pass.nodeId]
+                            val target = DagParamResolver.resolveTargetPolygon(node, lastPolygons)
+                            val out = pool.acquire(roiWidth, roiHeight) ?: return false
+                            val mode = node?.modeId ?: "transform"
+                            if (target != null && mode == "curve_deform") {
+                                val points = PolygonEvaluator.flatten(target)
+                                val table = PolygonEvaluator.toArcLengthTable(points)
+                                val strength = param(graph, pass.nodeId, "deformStrength", 1f)
+                                val version =
+                                    (target.polygonId.hashCode().toLong() shl 32) xor target.vertices.size.toLong()
+                                curveDeform.render(
+                                    table = table,
+                                    polygonVersion = version,
+                                    deformStrength = strength,
+                                    width = roiWidth,
+                                    height = roiHeight,
+                                    sourceTextureId = currentTexture,
+                                    outputFramebuffer = out.framebufferId,
+                                )
+                            } else if (target != null) {
+                                // Transform mode: evaluate FollowPathEvaluator (per spec) then pass through.
+                                val points = PolygonEvaluator.flatten(target)
+                                val table = PolygonEvaluator.toArcLengthTable(points)
+                                val progress = param(graph, pass.nodeId, "progress", 0f)
+                                val orient = param(graph, pass.nodeId, "orientToPath", 0f) >= 0.5f
+                                val rotOffset = param(graph, pass.nodeId, "rotationOffset", 0f)
+                                val loopMode = param(graph, pass.nodeId, "loopMode", 0f).toInt()
+                                FollowPathEvaluator.evaluate(
+                                    table = table,
+                                    progress = progress,
+                                    orientToPath = orient,
+                                    rotationOffsetDegrees = rotOffset,
+                                    loopMode = loopMode,
+                                )
+                                passThrough.render(
+                                    inputTexture = currentTexture,
+                                    outputFramebuffer = out.framebufferId,
+                                    width = roiWidth,
+                                    height = roiHeight,
+                                    tileOffsetX = 0f,
+                                    tileOffsetY = 0f,
+                                    tileScaleX = 1f,
+                                    tileScaleY = 1f,
+                                )
+                            } else {
+                                passThrough.render(
+                                    inputTexture = currentTexture,
+                                    outputFramebuffer = out.framebufferId,
+                                    width = roiWidth,
+                                    height = roiHeight,
+                                    tileOffsetX = 0f,
+                                    tileOffsetY = 0f,
+                                    tileScaleX = 1f,
+                                    tileScaleY = 1f,
+                                )
+                            }
+                            currentHandle?.let { pool.release(it) }
+                            currentHandle = out
+                            currentFramebuffer = out.framebufferId
+                            currentTexture = out.textureId
+                            checkGl("follow-path")
+                        }
+
+                        else -> {
+                            Unit
+                        }
+                    }
+                    // A/B split: capture compareNodeId output into a stable FBO (not released per-pass)
+                    if (!export && abCompare != null && pass.nodeId == abCompare && currentTexture != 0) {
+                        if (compareKeep == null) {
+                            compareKeep = pool.acquire(viewportWidth, viewportHeight)
+                        }
+                        compareKeep?.let { keep ->
+                            passThrough.render(
+                                inputTexture = currentTexture,
+                                outputFramebuffer = keep.framebufferId,
+                                width = keep.width,
+                                height = keep.height,
                                 tileOffsetX = 0f,
                                 tileOffsetY = 0f,
                                 tileScaleX = 1f,
                                 tileScaleY = 1f,
                             )
-                        } else {
-                            composite.render(
-                                baseTexture = currentTexture,
-                                overlayTexture = overlay.textureId,
-                                outputFramebuffer = out.framebufferId,
-                                width = roiWidth,
-                                height = roiHeight,
-                                opacity = param(graph, pass.nodeId, "opacity", 1f),
-                                overlayExternal = overlay.isExternal,
-                                overlayMatrix = overlay.textureMatrix(),
-                                blendMode = param(graph, pass.nodeId, "blendMode", 0f).toInt(),
-                            )
                         }
-                        currentHandle?.let { pool.release(it) }
-                        currentHandle = out
-                        currentFramebuffer = out.framebufferId
-                        currentTexture = out.textureId
-                        checkGl("composite")
-                    }
-
-                    "kinetix.polygon" -> {
-                        val node = graph.nodes[pass.nodeId]
-                        val target = DagParamResolver.resolveTargetPolygon(node, lastPolygons)
-                        val out = pool.acquire(roiWidth, roiHeight) ?: return false
-                        // clear output then draw SDF
-                        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, out.framebufferId)
-                        GLES20.glViewport(0, 0, roiWidth, roiHeight)
-                        GLES20.glClearColor(0f, 0f, 0f, 0f)
-                        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
-                        if (target != null) {
-                            val secondId = (node?.inputs?.get("booleanOtherPolygonId") as? NodeInput.Literal)?.value
-                            val second = secondId?.let { lastPolygons[it] }
-                            polygonSdf.draw(
-                                shape = target,
-                                second = second,
-                                width = roiWidth,
-                                height = roiHeight,
-                                outputFramebuffer = out.framebufferId,
-                            )
-                        } else {
-                            // no polygon: pass through input
-                            passThrough.render(
-                                inputTexture = currentTexture,
-                                outputFramebuffer = out.framebufferId,
-                                width = roiWidth,
-                                height = roiHeight,
-                                tileOffsetX = 0f,
-                                tileOffsetY = 0f,
-                                tileScaleX = 1f,
-                                tileScaleY = 1f,
-                            )
-                        }
-                        currentHandle?.let { pool.release(it) }
-                        currentHandle = out
-                        currentFramebuffer = out.framebufferId
-                        currentTexture = out.textureId
-                        checkGl("polygon")
-                    }
-
-                    "kinetix.follow-path" -> {
-                        val node = graph.nodes[pass.nodeId]
-                        val target = DagParamResolver.resolveTargetPolygon(node, lastPolygons)
-                        val out = pool.acquire(roiWidth, roiHeight) ?: return false
-                        val mode = node?.modeId ?: "transform"
-                        if (target != null && mode == "curve_deform") {
-                            val points = PolygonEvaluator.flatten(target)
-                            val table = PolygonEvaluator.toArcLengthTable(points)
-                            val strength = param(graph, pass.nodeId, "deformStrength", 1f)
-                            val version =
-                                (target.polygonId.hashCode().toLong() shl 32) xor target.vertices.size.toLong()
-                            curveDeform.render(
-                                table = table,
-                                polygonVersion = version,
-                                deformStrength = strength,
-                                width = roiWidth,
-                                height = roiHeight,
-                                sourceTextureId = currentTexture,
-                                outputFramebuffer = out.framebufferId,
-                            )
-                        } else if (target != null) {
-                            // Transform mode: evaluate FollowPathEvaluator (per spec) then pass through.
-                            val points = PolygonEvaluator.flatten(target)
-                            val table = PolygonEvaluator.toArcLengthTable(points)
-                            val progress = param(graph, pass.nodeId, "progress", 0f)
-                            val orient = param(graph, pass.nodeId, "orientToPath", 0f) >= 0.5f
-                            val rotOffset = param(graph, pass.nodeId, "rotationOffset", 0f)
-                            val loopMode = param(graph, pass.nodeId, "loopMode", 0f).toInt()
-                            FollowPathEvaluator.evaluate(
-                                table = table,
-                                progress = progress,
-                                orientToPath = orient,
-                                rotationOffsetDegrees = rotOffset,
-                                loopMode = loopMode,
-                            )
-                            passThrough.render(
-                                inputTexture = currentTexture,
-                                outputFramebuffer = out.framebufferId,
-                                width = roiWidth,
-                                height = roiHeight,
-                                tileOffsetX = 0f,
-                                tileOffsetY = 0f,
-                                tileScaleX = 1f,
-                                tileScaleY = 1f,
-                            )
-                        } else {
-                            passThrough.render(
-                                inputTexture = currentTexture,
-                                outputFramebuffer = out.framebufferId,
-                                width = roiWidth,
-                                height = roiHeight,
-                                tileOffsetX = 0f,
-                                tileOffsetY = 0f,
-                                tileScaleX = 1f,
-                                tileScaleY = 1f,
-                            )
-                        }
-                        currentHandle?.let { pool.release(it) }
-                        currentHandle = out
-                        currentFramebuffer = out.framebufferId
-                        currentTexture = out.textureId
-                        checkGl("follow-path")
-                    }
-
-                    else -> {
-                        Unit
                     }
                 }
-                // A/B split: capture compareNodeId output into a stable FBO (not released per-pass)
-                if (!export && abCompare != null && pass.nodeId == abCompare && currentTexture != 0) {
-                    if (compareKeep == null) {
-                        compareKeep = pool.acquire(viewportWidth, viewportHeight)
-                    }
-                    compareKeep?.let { keep ->
-                        passThrough.render(
-                            inputTexture = currentTexture,
-                            outputFramebuffer = keep.framebufferId,
-                            width = keep.width,
-                            height = keep.height,
-                            tileOffsetX = 0f,
-                            tileOffsetY = 0f,
-                            tileScaleX = 1f,
-                            tileScaleY = 1f,
-                        )
-                    }
+                currentHandle?.let { pool.release(it) }
+            }
+
+            // ---- Phase 5B A/B split blit (scissor split into targetFboId; never FBO 0) ----
+            if (!export && abCompare != null) {
+                val keep = compareKeep
+                if (keep != null) {
+                    blitAbSplit(
+                        targetFboId = targetFboId,
+                        compareTextureId = keep.textureId,
+                        windowWidth = windowWidth,
+                        windowHeight = windowHeight,
+                        splitFraction = splitFraction.coerceIn(0f, 1f),
+                    )
                 }
             }
-            currentHandle?.let { pool.release(it) }
+            return true
+        } finally {
+            // single release point; removes duplicate manual pool.release(keep)
+            compareKeep?.let { pool.release(it) }
+            compareKeep = null
         }
-
-        // ---- Phase 5B A/B split blit (scissor split into targetFboId; never FBO 0) ----
-        if (!export && abCompare != null) {
-            val keep = compareKeep
-            if (keep != null) {
-                blitAbSplit(
-                    targetFboId = targetFboId,
-                    compareTextureId = keep.textureId,
-                    windowWidth = windowWidth,
-                    windowHeight = windowHeight,
-                    splitFraction = splitFraction.coerceIn(0f, 1f),
-                )
-                pool.release(keep)
-            }
-        }
-        return true
     }
 
     /**

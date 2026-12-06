@@ -22,6 +22,17 @@ enum class StudioFocusMode {
     FOCUS_DECK,
 }
 
+/**
+ * Phase 5D workspace mode. TIMELINE keeps the classic NLE shell; NODE_STUDIO
+ * swaps the timeline slot for the Obsidian [NodeStudioCanvas] while keeping
+ * the single permanently mounted preview surface (0x0 parking, zero
+ * SurfaceView detach / EGL teardown) and the hoisted PlaybackClock intact.
+ */
+enum class StudioWorkspaceMode {
+    TIMELINE,
+    NODE_STUDIO,
+}
+
 fun classifyStudioLayout(
     widthDp: Int,
     heightDp: Int,

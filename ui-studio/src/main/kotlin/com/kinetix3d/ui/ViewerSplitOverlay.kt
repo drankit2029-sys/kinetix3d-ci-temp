@@ -123,7 +123,6 @@ fun BoxScope.ViewerSplitOverlay(
         modifier = modifier.matchParentSize(),
     ) {
         val widthPx = constraints.maxWidth.toFloat()
-        val heightPx = constraints.maxHeight.toFloat()
 
         // wipe line — reads fraction inside draw only
         Canvas(modifier = Modifier.fillMaxSize()) {
@@ -156,7 +155,8 @@ fun BoxScope.ViewerSplitOverlay(
                     .offset {
                         IntOffset(
                             x = (widthPx * fractionState.value - handlePx / 2f).roundToInt(),
-                            y = ((heightPx - handlePx) / 2f).roundToInt(),
+                            // Alignment.CenterStart already centers vertically; no extra y offset (fix double vertical offset).
+                            y = 0,
                         )
                     }.size(SPLIT_HANDLE_SIZE)
                     .background(ObsidianPanel.copy(alpha = 0.9f), CircleShape)
