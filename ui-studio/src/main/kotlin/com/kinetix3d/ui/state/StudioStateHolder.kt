@@ -75,10 +75,14 @@ class StudioStateHolder(
     val tagTextState = mutableStateOf("")
     val precisionPillActiveState = mutableStateOf(false)
     val textInputFocusedRawState = mutableStateOf(false)
+    val showPresetShareSheetState = mutableStateOf(false)
+    val showPrivacySheetState = mutableStateOf(false)
 
     // ---- Timeline range ----
     val inPointUsState = mutableLongStateOf(0L)
     val outPointUsState = mutableLongStateOf(0L)
+    val beatMarkersUsState = mutableStateOf<List<Long>>(emptyList())
+    val beatSnapEnabledState = mutableStateOf(true)
 
     // ---- Persistence status ----
     val persistenceStatusState = mutableStateOf("in-memory demo")

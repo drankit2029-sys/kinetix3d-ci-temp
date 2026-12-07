@@ -743,6 +743,8 @@ internal fun StudioTimelinePanel(
         minTouchTarget = minTouchTarget,
         focusMode = focusMode,
         onToggleFocusMode = onToggleFocusMode,
+        beatMarkersUs = holder.beatMarkersUsState.value,
+        beatSnapEnabled = holder.beatSnapEnabledState.value,
         modifier = modifier.clip(RoundedCornerShape(12.dp)),
     )
 }
@@ -1387,6 +1389,20 @@ internal fun StudioDialogHost(
                     ) {
                         Text("Share Diagnostics")
                     }
+                    Button(
+                        onClick = { holder.showPrivacySheetState.value = true },
+                        modifier =
+                            Modifier
+                                .fillMaxWidth()
+                                .defaultMinSize(minHeight = 44.dp),
+                        colors =
+                            ButtonDefaults.buttonColors(
+                                containerColor = ObsidianCard,
+                                contentColor = KinetixCyan,
+                            ),
+                    ) {
+                        Text("Privacy & Data Safety")
+                    }
                 }
             },
             confirmButton = {
@@ -1439,16 +1455,53 @@ internal fun StudioDialogHost(
                     },
                     onRequestImportBytes = { media.launchKpresetImport() },
                 )
-                ObsidianIconButton(
-                    icon = StudioIcons.Close,
-                    contentDescription = "Close presets",
-                    onClick = { nodeGraph.showPresetManagerState.value = false },
-                    minTouchTarget = 48.dp,
-                    tint = InkSecondary,
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Button(
+                        onClick = { holder.showPresetShareSheetState.value = true },
+                        modifier =
+                            Modifier
+                                .weight(1f)
+                                .defaultMinSize(minHeight = 44.dp),
+                        colors =
+                            ButtonDefaults.buttonColors(
+                                containerColor = ObsidianCard,
+                                contentColor = KinetixCyan,
+                            ),
+                    ) {
+                        Text("Share / Import Card")
+                    }
+                    ObsidianIconButton(
+                        icon = StudioIcons.Close,
+                        contentDescription = "Close presets",
+                        onClick = { nodeGraph.showPresetManagerState.value = false },
+                        minTouchTarget = 48.dp,
+                        tint = InkSecondary,
+                    )
+                }
             }
         }
     }
+    PresetShareCardSheet(
+        visible = holder.showPresetShareSheetState.value,
+        graph = effectiveNodeGraph,
+        onDismiss = { holder.showPresetShareSheetState.value = false },
+        onImportPayload = { payload ->
+            nodeGraph.applyPreset(PresetShareCardUiHelper.toNodeGraph(payload))
+            holder.showPresetShareSheetState.value = false
+        },
+        onTextInputOrModalActiveChange = { active ->
+            holder.textInputFocusedRawState.value = active
+        },
+    )
+    PrivacyComplianceSheet(
+        visible = holder.showPrivacySheetState.value,
+        onDismiss = { holder.showPrivacySheetState.value = false },
+        onShareDiagnostics = onShareDiagnostics,
+    )
     StudioOverlaySheets(
         holder = holder,
         exportStateFlow = exportStateFlow,
@@ -1751,7 +1804,10 @@ internal fun Modifier.studioKeyboardShortcuts(
                 holder.nodeGraph.showPresetManagerState.value ||
                 // Phase 6D: export studio + live GLSL editor
                 holder.export.showExportSheetState.value ||
-                holder.nodeGraph.showGlslEditorState.value
+                holder.nodeGraph.showGlslEditorState.value ||
+                // Phase 7B: preset share card + privacy sheets
+                holder.showPresetShareSheetState.value ||
+                holder.showPrivacySheetState.value
         if (isTextInputFocused || hasModalDialog) {
             return@onPreviewKeyEvent false
         }

@@ -254,6 +254,8 @@ fun TimelinePanel(
     minTouchTarget: Dp = 44.dp,
     focusMode: StudioFocusMode = StudioFocusMode.BALANCED,
     onToggleFocusMode: () -> Unit = {},
+    beatMarkersUs: List<Long> = emptyList(),
+    beatSnapEnabled: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     var pxPerSecond by remember { mutableFloatStateOf(72f) }
@@ -674,6 +676,11 @@ fun TimelinePanel(
                         .horizontalScroll(horizontalScrollState)
                         .verticalScroll(trackVerticalScrollState),
             ) {
+                BeatMarkersOverlay(
+                    beatsUs = beatMarkersUs,
+                    durationUs = durationUs,
+                    modifier = Modifier.matchParentSize(),
+                )
                 TimelineStaticTracksLayer(
                     project = project,
                     playheadUsProvider = playheadUsProvider,
@@ -699,6 +706,8 @@ fun TimelinePanel(
                     width = timelineWidth,
                     rulerHeight = 0.dp,
                     trackHeight = trackHeight,
+                    beatMarkersUs = beatMarkersUs,
+                    beatSnapEnabled = beatSnapEnabled,
                 )
                 TimelinePlayheadOverlay(
                     playheadUsProvider = playheadUsProvider,
@@ -738,6 +747,8 @@ private fun TimelineStaticTracksLayer(
     width: Dp,
     rulerHeight: Dp,
     trackHeight: Dp,
+    beatMarkersUs: List<Long> = emptyList(),
+    beatSnapEnabled: Boolean = false,
 ) {
     val recompCount = remember { intArrayOf(0) }
     SideEffect {
@@ -767,6 +778,8 @@ private fun TimelineStaticTracksLayer(
     val currentOnMoveClipStart by rememberUpdatedState(onMoveClipStart)
     val currentOnMoveClip by rememberUpdatedState(onMoveClip)
     val currentOnMoveClipEnd by rememberUpdatedState(onMoveClipEnd)
+    val currentBeatMarkersUs by rememberUpdatedState(beatMarkersUs)
+    val currentBeatSnapEnabled by rememberUpdatedState(beatSnapEnabled)
 
     val snapThresholdUs =
         if (widthPx > 0f) {
@@ -774,6 +787,25 @@ private fun TimelineStaticTracksLayer(
         } else {
             0L
         }
+
+    fun snapBeatCandidate(candidateUs: Long): Long =
+        if (currentBeatSnapEnabled && currentBeatMarkersUs.isNotEmpty()) {
+            BeatSnapMath.snapToNearestBeat(candidateUs, currentBeatMarkersUs)
+        } else {
+            candidateUs
+        }
+
+    /** Beat-snap first (when enabled + markers present); fall back to existing snap targets. */
+    fun snapClipCandidate(
+        candidateUs: Long,
+        targetsUs: List<Long>,
+    ): Long {
+        if (currentBeatSnapEnabled && currentBeatMarkersUs.isNotEmpty()) {
+            val beatSnapped = BeatSnapMath.snapToNearestBeat(candidateUs, currentBeatMarkersUs)
+            if (beatSnapped != candidateUs) return beatSnapped
+        }
+        return snapUs(candidateUs, targetsUs, snapThresholdUs)
+    }
 
     Canvas(
         modifier =
@@ -809,7 +841,8 @@ private fun TimelineStaticTracksLayer(
                                 currentOnSelectClip(if (hit.id == currentSelectedClipId) null else hit.id)
                             } else {
                                 // Seeking must not clear the selection: Split/Delete act on it.
-                                currentOnPlayheadChange(xToUs(offset.x, widthPx, durationUs))
+                                val candidateUs = xToUs(offset.x, widthPx, durationUs)
+                                currentOnPlayheadChange(snapBeatCandidate(candidateUs))
                             }
                         }
                     }
@@ -905,12 +938,12 @@ private fun TimelineStaticTracksLayer(
                                     if (hit.edge ==
                                         ClipEdge.START
                                     ) {
-                                        snapUs(rawStart, targets, snapThresholdUs)
+                                        snapClipCandidate(rawStart, targets)
                                     } else {
                                         rawStart
                                     }
                                 val newEnd =
-                                    if (hit.edge == ClipEdge.END) snapUs(rawEnd, targets, snapThresholdUs) else rawEnd
+                                    if (hit.edge == ClipEdge.END) snapClipCandidate(rawEnd, targets) else rawEnd
                                 currentOnTrimClip(hit.clip.id, newStart, newEnd)
                             } else if (moving != null) {
                                 moveDeltaUsLocal += (dragX / widthPx * durationUs.toFloat()).toLong()
@@ -922,9 +955,9 @@ private fun TimelineStaticTracksLayer(
                                         markers = currentMarkers,
                                         excludeClipId = moving.id,
                                     )
-                                val snappedStart = snapUs(rawStart, targets, snapThresholdUs)
+                                val snappedStart = snapClipCandidate(rawStart, targets)
                                 val rawEnd = rawStart + moving.durationUs
-                                val snappedEnd = snapUs(rawEnd, targets, snapThresholdUs)
+                                val snappedEnd = snapClipCandidate(rawEnd, targets)
                                 val finalStart =
                                     when {
                                         snappedStart != rawStart -> snappedStart
