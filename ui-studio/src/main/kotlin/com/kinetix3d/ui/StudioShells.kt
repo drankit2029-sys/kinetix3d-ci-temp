@@ -61,6 +61,7 @@ fun StudioShellRouter(
                 previewSlot = previewSlot,
                 timelineSlot = effectiveTimelineSlot,
                 sidePanelSlot = sidePanelSlot,
+                topBarSlot = topBarSlot,
             )
         }
 
@@ -115,30 +116,32 @@ fun CompactLandscapeShell(
     previewSlot: @Composable (Modifier) -> Unit,
     timelineSlot: @Composable (Modifier) -> Unit,
     sidePanelSlot: @Composable (Modifier) -> Unit,
+    topBarSlot: @Composable (Modifier) -> Unit = {},
 ) {
-    val timelineWeight =
-        when (focusMode) {
-            StudioFocusMode.BALANCED -> 0.48f
-            StudioFocusMode.FOCUS_TIMELINE -> 0.72f
-            StudioFocusMode.FOCUS_PREVIEW -> 0.28f
-            StudioFocusMode.FOCUS_DECK -> 0.72f
-        }
+    val weights =
+        AdaptiveViewportLayoutMath.weightsFor(StudioLayoutMode.COMPACT_LANDSCAPE, focusMode)
     Column(modifier = Modifier.fillMaxSize()) {
+        topBarSlot(
+            Modifier
+                .fillMaxWidth()
+                .height(weights.topBarHeightDp.dp),
+        )
+        HDivider()
         Row(
             modifier =
                 Modifier
                     .fillMaxWidth()
-                    .weight(1f - timelineWeight),
+                    .weight(weights.previewHeightWeight),
         ) {
             previewSlot(
                 Modifier
-                    .weight(0.52f)
+                    .weight(weights.previewWidthWeight)
                     .fillMaxHeight(),
             )
             VDivider()
             sidePanelSlot(
                 Modifier
-                    .weight(0.48f)
+                    .weight(weights.sidePanelWidthWeight)
                     .fillMaxHeight(),
             )
         }
@@ -146,7 +149,7 @@ fun CompactLandscapeShell(
         timelineSlot(
             Modifier
                 .fillMaxWidth()
-                .weight(timelineWeight),
+                .weight(weights.timelineHeightWeight),
         )
     }
 }
@@ -162,30 +165,26 @@ fun CompactPortraitShell(
     bottomSheetSlot: @Composable () -> Unit,
     bottomDockSlot: (@Composable (Modifier) -> Unit)? = null,
 ) {
-    val previewWeight =
-        when (focusMode) {
-            StudioFocusMode.FOCUS_PREVIEW -> 0.48f
-            StudioFocusMode.FOCUS_DECK -> 0.28f
-            else -> 0.36f
-        }
+    val weights =
+        AdaptiveViewportLayoutMath.weightsFor(StudioLayoutMode.COMPACT_PORTRAIT, focusMode)
     Column(modifier = Modifier.fillMaxSize()) {
         topBarSlot(
             Modifier
                 .fillMaxWidth()
-                .height(44.dp),
+                .height(weights.topBarHeightDp.dp),
         )
         HDivider()
         previewSlot(
             Modifier
                 .fillMaxWidth()
-                .weight(previewWeight),
+                .weight(weights.previewHeightWeight),
         )
         HDivider()
         telemetrySlot(Modifier.fillMaxWidth())
         timelineSlot(
             Modifier
                 .fillMaxWidth()
-                .weight(1f - previewWeight),
+                .weight(weights.timelineHeightWeight),
         )
         bottomDockSlot?.let { dock ->
             HDivider()
@@ -207,18 +206,21 @@ fun MediumFoldableShell(
     sidePanelSlot: @Composable (Modifier) -> Unit,
     topBarSlot: @Composable (Modifier) -> Unit,
 ) {
+    // FIX-005: vertical/width split from AdaptiveViewportLayoutMath (focus-independent).
+    val weights =
+        AdaptiveViewportLayoutMath.weightsFor(StudioLayoutMode.MEDIUM_FOLDABLE, StudioFocusMode.BALANCED)
     Column(modifier = Modifier.fillMaxSize()) {
-        topBarSlot(Modifier.fillMaxWidth().height(44.dp))
+        topBarSlot(Modifier.fillMaxWidth().height(weights.topBarHeightDp.dp))
         HDivider()
         Row(
             modifier =
                 Modifier
                     .fillMaxWidth()
-                    .weight(0.58f),
+                    .weight(weights.previewHeightWeight),
         ) {
             previewSlot(
                 Modifier
-                    .weight(0.58f)
+                    .weight(weights.previewWidthWeight)
                     .fillMaxHeight(),
             )
             // Static 16.dp center spacer (zero androidx.window dep) + 1.dp hairline dividers on both panes.
@@ -227,7 +229,7 @@ fun MediumFoldableShell(
             VDivider()
             sidePanelSlot(
                 Modifier
-                    .weight(0.42f)
+                    .weight(weights.sidePanelWidthWeight)
                     .fillMaxHeight(),
             )
         }
@@ -235,7 +237,7 @@ fun MediumFoldableShell(
         timelineSlot(
             Modifier
                 .fillMaxWidth()
-                .weight(0.42f),
+                .weight(weights.timelineHeightWeight),
         )
     }
 }
@@ -248,14 +250,18 @@ fun ExpandedDesktopShell(
     topBarSlot: @Composable (Modifier) -> Unit,
     mediaPoolSlot: @Composable (Modifier) -> Unit = {},
 ) {
+    // FIX-005: vertical split from AdaptiveViewportLayoutMath; the fixed
+    // 240.dp media pool / weight(1f) preview / 280.dp side rails are preserved.
+    val weights =
+        AdaptiveViewportLayoutMath.weightsFor(StudioLayoutMode.EXPANDED_DESKTOP, StudioFocusMode.BALANCED)
     Column(modifier = Modifier.fillMaxSize()) {
-        topBarSlot(Modifier.fillMaxWidth().height(44.dp))
+        topBarSlot(Modifier.fillMaxWidth().height(weights.topBarHeightDp.dp))
         HDivider()
         Row(
             modifier =
                 Modifier
                     .fillMaxWidth()
-                    .weight(0.62f),
+                    .weight(weights.previewHeightWeight),
         ) {
             mediaPoolSlot(
                 Modifier
@@ -279,7 +285,7 @@ fun ExpandedDesktopShell(
         timelineSlot(
             Modifier
                 .fillMaxWidth()
-                .weight(0.38f),
+                .weight(weights.timelineHeightWeight),
         )
     }
 }

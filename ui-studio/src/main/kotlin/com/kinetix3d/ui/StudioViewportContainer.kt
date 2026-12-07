@@ -203,6 +203,12 @@ internal fun StudioViewportContainer(
             // CRITICAL: never clip this SurfaceView below API 33.
             modifier = Modifier.fillMaxSize(),
         )
+        // FIX-005: calibrated obsidian grid on the empty/error canvas (never pure
+        // black). Zero-recomp Canvas, no pointer input, reads no playhead state.
+        // Rendered right above AndroidView and below the prompt/recovery card.
+        if (previewVisibleState.value && (activeSourcePath == null || mediaError != null)) {
+            CalibratedViewportGrid(modifier = Modifier.matchParentSize())
+        }
         // Empty-canvas prompt / decode-error pill: non-blocking overlay
         // (no clickable modifier) above the dark preview surface.
         if (mediaError != null) {
@@ -270,17 +276,41 @@ internal fun StudioViewportContainer(
                 }
             }
         } else if (activeSourcePath == null && previewVisibleState.value) {
-            Text(
-                text = "Import a video or photo to start editing",
-                color = InkSecondary,
-                fontSize = 12.sp,
+            Column(
                 modifier =
                     Modifier
-                        .align(Alignment.BottomCenter)
+                        .align(Alignment.Center)
                         .padding(16.dp)
                         .background(ObsidianCard.copy(alpha = 0.85f), RoundedCornerShape(10.dp))
+                        .border(1.dp, ObsidianHairline, RoundedCornerShape(10.dp))
                         .padding(horizontal = 12.dp, vertical = 8.dp),
-            )
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = "Import a video or photo to start editing",
+                    color = InkSecondary,
+                    fontSize = 12.sp,
+                )
+                Box(
+                    modifier =
+                        Modifier
+                            .defaultMinSize(minWidth = 44.dp, minHeight = 44.dp)
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(KinetixCyan, RoundedCornerShape(999.dp))
+                            .clickable(role = Role.Button) { onRelinkMedia() }
+                            .padding(horizontal = 16.dp, vertical = 8.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = "Import Media",
+                        color = KinetixOnCyan,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                    )
+                }
+            }
         }
         // Layer-1 matchParentSize overlays above AndroidView (Layer 2 reserved for FullscreenExitOverlay)
         if (previewVisibleState.value) {
@@ -405,6 +435,105 @@ internal fun StudioViewportContainer(
 
 /** Amber alias kept local so the theme stays the single source of truth. */
 private val KinetixAmberAlias = com.kinetix3d.ui.theme.KinetixAmber
+
+/**
+ * FIX-005 calibrated obsidian technical grid for the empty/error viewport.
+ * Pure-Compose Canvas: zero pointer input / clickable (touches pass through to
+ * the layer below), never reads playhead state, zero-size guarded.
+ */
+@Composable
+private fun CalibratedViewportGrid(modifier: Modifier = Modifier) {
+    val baseColor = Color(0xFF0B0D12)
+    val gridColor = Color(0xFF1A202C)
+    val frameColor = Color(0xFF263042)
+    Canvas(modifier = modifier) {
+        if (size.width <= 0f || size.height <= 0f) return@Canvas
+        drawRect(baseColor)
+        val stepPx = 24.dp.toPx()
+        if (stepPx > 0f) {
+            var x = stepPx
+            while (x < size.width) {
+                drawLine(gridColor, Offset(x, 0f), Offset(x, size.height), strokeWidth = 1f)
+                x += stepPx
+            }
+            var y = stepPx
+            while (y < size.height) {
+                drawLine(gridColor, Offset(0f, y), Offset(size.width, y), strokeWidth = 1f)
+                y += stepPx
+            }
+        }
+        val centerX = size.width / 2f
+        val centerY = size.height / 2f
+        val reticlePx = 24.dp.toPx()
+        drawLine(
+            frameColor,
+            Offset(centerX - reticlePx, centerY),
+            Offset(centerX + reticlePx, centerY),
+            strokeWidth = 1f,
+        )
+        drawLine(
+            frameColor,
+            Offset(centerX, centerY - reticlePx),
+            Offset(centerX, centerY + reticlePx),
+            strokeWidth = 1f,
+        )
+        drawCircle(
+            frameColor,
+            radius = 6.dp.toPx(),
+            center = Offset(centerX, centerY),
+            style =
+                androidx.compose.ui.graphics.drawscope
+                    .Stroke(width = 1f),
+        )
+        val insetPx = 16.dp.toPx()
+        val armPx = 24.dp.toPx()
+        // Corner framing brackets.
+        drawLine(frameColor, Offset(insetPx, insetPx), Offset(insetPx + armPx, insetPx), strokeWidth = 1f)
+        drawLine(frameColor, Offset(insetPx, insetPx), Offset(insetPx, insetPx + armPx), strokeWidth = 1f)
+        drawLine(
+            frameColor,
+            Offset(size.width - insetPx - armPx, insetPx),
+            Offset(size.width - insetPx, insetPx),
+            strokeWidth = 1f,
+        )
+        drawLine(
+            frameColor,
+            Offset(size.width - insetPx, insetPx),
+            Offset(size.width - insetPx, insetPx + armPx),
+            strokeWidth = 1f,
+        )
+        drawLine(
+            frameColor,
+            Offset(insetPx, size.height - insetPx - armPx),
+            Offset(insetPx, size.height - insetPx),
+            strokeWidth = 1f,
+        )
+        drawLine(
+            frameColor,
+            Offset(insetPx, size.height - insetPx),
+            Offset(insetPx + armPx, size.height - insetPx),
+            strokeWidth = 1f,
+        )
+        drawLine(
+            frameColor,
+            Offset(size.width - insetPx, size.height - insetPx - armPx),
+            Offset(
+                size.width - insetPx,
+                size.height - insetPx,
+            ),
+            strokeWidth = 1f,
+        )
+        drawLine(
+            frameColor,
+            Offset(size.width - insetPx - armPx, size.height - insetPx),
+            Offset(
+                size.width - insetPx,
+                size.height - insetPx,
+            ),
+            strokeWidth = 1f,
+        )
+    }
+}
 
 /** Cyan `#22D3EE` magnetic axis guide rendered inside Layer-1's `(w, h)` preview Box. */
 @Composable

@@ -20,16 +20,16 @@ import android.util.Log
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.ime
-import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.material3.Scaffold
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -680,12 +680,14 @@ fun KinetixStudioApp(
     KinetixTheme {
         Scaffold(
             modifier = Modifier.fillMaxSize(),
-            containerColor = StudioBackground,
+            containerColor = ObsidianCanvas,
+            contentWindowInsets = WindowInsets.safeDrawing,
         ) { innerPadding ->
             Box(
                 modifier =
                     Modifier
                         .fillMaxSize()
+                        .background(ObsidianCanvas)
                         .onGloballyPositioned { rootCoordsHolder[0] = it },
             ) {
                 BoxWithConstraints(
@@ -693,8 +695,6 @@ fun KinetixStudioApp(
                         Modifier
                             .fillMaxSize()
                             .padding(innerPadding)
-                            .displayCutoutPadding()
-                            .imePadding()
                             .focusRequester(focusRequester)
                             .focusable()
                             .studioKeyboardShortcuts(holder, isTextInputFocused) { timelineProject.durationUs },

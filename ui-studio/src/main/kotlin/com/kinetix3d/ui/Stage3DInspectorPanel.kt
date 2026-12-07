@@ -29,6 +29,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -87,10 +88,20 @@ fun Stage3DInspectorPanel(
     onImportGlb: () -> Unit = {},
 ) {
     val touchTarget = Stage3DViewportMath.touchTarget(layoutMode, 0)
-    var state by remember(initial) { mutableStateOf(initial) }
+    // FIX-005: do not key state on `initial` — upserting a missing node on the
+    // first drag changes `initial` mid-gesture and would reset the slider.
+    // External sync (undo/redo) applies only while no slider is dragging.
+    var state by remember { mutableStateOf(initial) }
+    val latestState = remember { arrayOf(state) }
+    val isDragging = remember { booleanArrayOf(false) }
+    LaunchedEffect(initial) {
+        if (!isDragging[0]) {
+            state = initial
+            latestState[0] = initial
+        }
+    }
     // Synchronous mirror of the latest state so a pointer-release commit can
     // never capture stale pre-tap state (fast tap-and-release included).
-    val latestState = remember { arrayOf(state) }
     latestState[0] = state
     val currentOnStateCommit by rememberUpdatedState(onStateCommit)
 
@@ -154,6 +165,7 @@ fun Stage3DInspectorPanel(
                 valueRange = 10f..120f,
                 onValueChange = { update(state.copy(fovDeg = it)) },
                 onValueChangeFinished = onSliderFinished,
+                onDragStateChanged = { dragging -> isDragging[0] = dragging },
                 minTouchTarget = touchTarget,
             )
             InspectorSliderRow(
@@ -163,6 +175,7 @@ fun Stage3DInspectorPanel(
                 valueRange = 0.01f..1f,
                 onValueChange = { update(state.copy(nearPlane = it)) },
                 onValueChangeFinished = onSliderFinished,
+                onDragStateChanged = { dragging -> isDragging[0] = dragging },
                 minTouchTarget = touchTarget,
             )
             InspectorSliderRow(
@@ -172,6 +185,7 @@ fun Stage3DInspectorPanel(
                 valueRange = 10f..500f,
                 onValueChange = { update(state.copy(farPlane = it)) },
                 onValueChangeFinished = onSliderFinished,
+                onDragStateChanged = { dragging -> isDragging[0] = dragging },
                 minTouchTarget = touchTarget,
             )
             InspectorSliderRow(
@@ -181,6 +195,7 @@ fun Stage3DInspectorPanel(
                 valueRange = 1.4f..16f,
                 onValueChange = { update(state.copy(aperture = it)) },
                 onValueChangeFinished = onSliderFinished,
+                onDragStateChanged = { dragging -> isDragging[0] = dragging },
                 minTouchTarget = touchTarget,
             )
         }
@@ -201,6 +216,7 @@ fun Stage3DInspectorPanel(
                 valueRange = 0f..2f,
                 onValueChange = { update(state.copy(keyLight = it)) },
                 onValueChangeFinished = onSliderFinished,
+                onDragStateChanged = { dragging -> isDragging[0] = dragging },
                 minTouchTarget = touchTarget,
             )
             InspectorSliderRow(
@@ -210,6 +226,7 @@ fun Stage3DInspectorPanel(
                 valueRange = 0f..2f,
                 onValueChange = { update(state.copy(fillLight = it)) },
                 onValueChangeFinished = onSliderFinished,
+                onDragStateChanged = { dragging -> isDragging[0] = dragging },
                 minTouchTarget = touchTarget,
             )
             InspectorSliderRow(
@@ -219,6 +236,7 @@ fun Stage3DInspectorPanel(
                 valueRange = 0f..2f,
                 onValueChange = { update(state.copy(rimLight = it)) },
                 onValueChangeFinished = onSliderFinished,
+                onDragStateChanged = { dragging -> isDragging[0] = dragging },
                 minTouchTarget = touchTarget,
             )
             InspectorToggleRow(
@@ -320,6 +338,7 @@ private fun InspectorSliderRow(
     valueRange: ClosedFloatingPointRange<Float>,
     onValueChange: (Float) -> Unit,
     onValueChangeFinished: () -> Unit = {},
+    onDragStateChanged: (Boolean) -> Unit = {},
     minTouchTarget: Dp,
 ) {
     Column(modifier = Modifier.fillMaxWidth()) {
@@ -333,6 +352,7 @@ private fun InspectorSliderRow(
             valueRange = valueRange,
             onValueChange = onValueChange,
             onValueChangeFinished = onValueChangeFinished,
+            onDragStateChanged = onDragStateChanged,
             minTouchTarget = minTouchTarget,
         )
     }
@@ -344,12 +364,14 @@ private fun InspectorSlider(
     valueRange: ClosedFloatingPointRange<Float>,
     onValueChange: (Float) -> Unit,
     onValueChangeFinished: () -> Unit = {},
+    onDragStateChanged: (Boolean) -> Unit = {},
     minTouchTarget: Dp,
 ) {
     val span = (valueRange.endInclusive - valueRange.start).coerceAtLeast(0.0001f)
     val fraction = ((value - valueRange.start) / span).coerceIn(0f, 1f)
     val currentOnValueChange by rememberUpdatedState(onValueChange)
     val currentOnValueChangeFinished by rememberUpdatedState(onValueChangeFinished)
+    val currentOnDragStateChanged by rememberUpdatedState(onDragStateChanged)
     BoxWithConstraints(
         modifier =
             Modifier
@@ -359,23 +381,29 @@ private fun InspectorSlider(
                     awaitEachGesture {
                         if (size.width <= 0) return@awaitEachGesture
                         val widthPx = size.width.toFloat()
-                        val down = awaitFirstDown(requireUnconsumed = false)
+                        try {
+                            val down = awaitFirstDown(requireUnconsumed = false)
+                            // FIX-005: block external `initial` sync for the whole gesture.
+                            currentOnDragStateChanged(true)
 
-                        fun emit(x: Float) {
-                            val raw = valueRange.start + (x / widthPx).coerceIn(0f, 1f) * span
-                            currentOnValueChange(raw.coerceIn(valueRange.start, valueRange.endInclusive))
+                            fun emit(x: Float) {
+                                val raw = valueRange.start + (x / widthPx).coerceIn(0f, 1f) * span
+                                currentOnValueChange(raw.coerceIn(valueRange.start, valueRange.endInclusive))
+                            }
+                            emit(down.position.x)
+                            down.consume()
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val change = event.changes.firstOrNull() ?: break
+                                if (!change.pressed) break
+                                emit(change.position.x)
+                                change.consume()
+                            }
+                            // Pointer release (or gesture end): commit once with latest.
+                            currentOnValueChangeFinished()
+                        } finally {
+                            currentOnDragStateChanged(false)
                         }
-                        emit(down.position.x)
-                        down.consume()
-                        while (true) {
-                            val event = awaitPointerEvent()
-                            val change = event.changes.firstOrNull() ?: break
-                            if (!change.pressed) break
-                            emit(change.position.x)
-                            change.consume()
-                        }
-                        // Pointer release (or gesture end): commit once with latest.
-                        currentOnValueChangeFinished()
                     }
                 },
         contentAlignment = Alignment.CenterStart,
