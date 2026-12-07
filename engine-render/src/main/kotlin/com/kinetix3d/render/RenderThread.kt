@@ -138,6 +138,11 @@ class RenderThread(
 
     fun setTransientOverrides(overrides: com.kinetix3d.model.TransientOverrideMap) {
         transientOverrides = overrides
+        lastTicket?.let {
+            val updated = it.copy(overrides = overrides)
+            lastTicket = updated
+            pendingTicket.set(updated)
+        }
         requestRender()
     }
 
@@ -496,7 +501,9 @@ class RenderThread(
                             overlayPtsUs = ticket.overlayPtsUs,
                             targetFboId = targetFboId,
                             polygons = ticket.polygons,
-                            overrides = ticket.overrides,
+                            overrides = ticket.overrides.merge(transientOverrides),
+                            clipTransform = ticket.clipTransform,
+                            activeClipId = ticket.activeClipId,
                             compareNodeId = ticket.compareNodeId,
                             splitFraction = ticket.splitFraction,
                             profile = profile ?: DeviceCapabilityProfile.tier2Default(),

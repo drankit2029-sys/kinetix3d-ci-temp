@@ -24,9 +24,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.kinetix3d.model.OverrideKey
+import com.kinetix3d.model.TransformBlock
 import com.kinetix3d.model.TransientMutationManager
 import com.kinetix3d.model.TransientOverrideMap
 import com.kinetix3d.platform.api.HapticsAndInputApiManager
+import com.kinetix3d.render.ClipTransformMath
 import com.kinetix3d.ui.theme.InkPrimary
 import com.kinetix3d.ui.theme.InkSecondary
 import com.kinetix3d.ui.theme.KinetixAmber
@@ -107,13 +109,78 @@ fun OmniTrackpadDeck(
     targetId: String = "",
     hapticsAndInput: HapticsAndInputApiManager? = null,
     transientMutationManager: TransientMutationManager = remember { TransientMutationManager() },
+    initialTransform: TransformBlock = TransformBlock(),
+    onCommitOverrides: (TransientOverrideMap) -> Unit = {},
 ) {
     var mode by remember { mutableStateOf(OmniTrackpadMode.MOVE) }
     var twoFinger by remember { mutableStateOf(false) }
     var axisLock by remember { mutableStateOf(AxisLock.NONE) }
 
-    // real 3rd-axis state (per-mode property), committed once on pointer up / pill commit
-    var thirdAxisValue by remember { mutableFloatStateOf(0f) }
+    val seedX: Float
+    val seedY: Float
+    val seedThirdAxis: Float
+    val deltaScale: Float
+    val xPropertyPath: String
+    val yPropertyPath: String
+    when (mode) {
+        OmniTrackpadMode.MOVE -> {
+            seedX = initialTransform.position.x
+            seedY = initialTransform.position.y
+            seedThirdAxis = initialTransform.position.z
+            deltaScale = 1f / 400f
+            xPropertyPath = "transform.pos.x"
+            yPropertyPath = "transform.pos.y"
+        }
+
+        OmniTrackpadMode.PIVOT -> {
+            seedX = initialTransform.anchor.x
+            seedY = initialTransform.anchor.y
+            seedThirdAxis = initialTransform.anchor.z
+            deltaScale = 1f / 400f
+            xPropertyPath = "transform.anchor.x"
+            yPropertyPath = "transform.anchor.y"
+        }
+
+        OmniTrackpadMode.ROTATE -> {
+            seedX = 0f
+            seedY = 0f
+            seedThirdAxis = ClipTransformMath.extractRotationZDeg(initialTransform.rotation)
+            deltaScale = 0.5f
+            xPropertyPath = "transform.rotation.x"
+            yPropertyPath = "transform.rotation.y"
+        }
+
+        OmniTrackpadMode.SCALE -> {
+            seedX = initialTransform.scale.x
+            seedY = initialTransform.scale.y
+            seedThirdAxis = initialTransform.scale.z
+            deltaScale = 1f / 400f
+            xPropertyPath = "transform.scale.x"
+            yPropertyPath = "transform.scale.y"
+        }
+
+        OmniTrackpadMode.CAMERA -> {
+            seedX = 0f
+            seedY = 0f
+            seedThirdAxis = 0f
+            deltaScale = 1f / 400f
+            xPropertyPath = "camera.pan.x"
+            yPropertyPath = "camera.pan.y"
+        }
+
+        OmniTrackpadMode.PEN -> {
+            seedX = 0f
+            seedY = 0f
+            seedThirdAxis = 0f
+            deltaScale = 1f / 400f
+            xPropertyPath = "vertex.pos.x"
+            yPropertyPath = "vertex.pos.y"
+        }
+    }
+
+    // real 3rd-axis state (per-mode property), committed once on pointer up / pill commit;
+    // keyed on (targetId, mode, initialTransform) so mode/clip switches and Undo re-seed cleanly
+    var thirdAxisValue by remember(targetId, mode, initialTransform) { mutableFloatStateOf(seedThirdAxis) }
 
     val haptics = hapticsAndInput ?: rememberHapticsAndInputApiManager()
     val thirdAxis = OmniTrackpadThirdAxis.getValue(mode)
@@ -126,10 +193,14 @@ fun OmniTrackpadDeck(
         if (targetId.isNotEmpty()) {
             val key = OverrideKey(targetId, thirdAxis.propertyPath)
             transientMutationManager.set(key, value)
-            // emit 2-arg OverrideKey update imperatively (zero recomposition)...
-            onTransientOverridesChanged(transientMutationManager.snapshot())
-            // ...committing exactly once on pointer up / pill commit
-            if (commit) transientMutationManager.commit()
+            if (commit) {
+                val committedMap = transientMutationManager.commit()
+                onCommitOverrides(TransientOverrideMap.of(committedMap))
+                onTransientOverridesChanged(TransientOverrideMap.EMPTY)
+            } else {
+                // emit 2-arg OverrideKey update imperatively (zero recomposition)
+                onTransientOverridesChanged(transientMutationManager.snapshot())
+            }
         }
     }
 
@@ -181,10 +252,12 @@ fun OmniTrackpadDeck(
             contentAlignment = Alignment.Center,
         ) {
             OmniPlanarPad(
-                x = 0f,
-                y = 0f,
+                x = seedX,
+                y = seedY,
                 modifier = Modifier.fillMaxWidth().height(180.dp),
                 targetId = targetId,
+                xPropertyPath = xPropertyPath,
+                yPropertyPath = yPropertyPath,
                 canvasZoom = canvasZoom,
                 transientMutationManager = transientMutationManager,
                 hapticsAndInput = haptics,
@@ -194,6 +267,13 @@ fun OmniTrackpadDeck(
                     onAxisLockChanged(lock)
                 },
                 onTwoFingerGearChanged = { twoFinger = it },
+                onCommit = { committedMap ->
+                    if (committedMap.isNotEmpty()) {
+                        onCommitOverrides(TransientOverrideMap.of(committedMap))
+                        onTransientOverridesChanged(TransientOverrideMap.EMPTY)
+                    }
+                },
+                deltaScale = deltaScale,
             )
         }
 
