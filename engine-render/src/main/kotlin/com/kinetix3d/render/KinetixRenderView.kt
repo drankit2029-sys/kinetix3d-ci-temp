@@ -234,11 +234,17 @@ class KinetixRenderView
             val activeClip =
                 videoClips.firstOrNull { playheadUs in it.timelineInUs until it.timelineOutUs }
                     ?: videoClips.firstOrNull()
+            val remappedPtsUs =
+                if (activeClip != null) {
+                    ClipTimeRemapEvaluator.evaluateSourcePtsUs(activeClip, playheadUs)
+                } else {
+                    playheadUs
+                }
             renderThread.setTicket(
                 RenderTicket(
                     state = state,
                     overrides = transientOverrides,
-                    ptsUs = playheadUs,
+                    ptsUs = remappedPtsUs,
                     previewScale = previewScale,
                     generation = 1L,
                     graph = projectGraph ?: demoClipGraph(),

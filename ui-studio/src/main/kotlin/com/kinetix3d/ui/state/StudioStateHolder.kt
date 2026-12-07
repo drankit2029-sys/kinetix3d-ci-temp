@@ -26,6 +26,8 @@ import com.kinetix3d.model.ProjectState
 import com.kinetix3d.render.KinetixRenderView
 import com.kinetix3d.render.RenderStats
 import com.kinetix3d.ui.AxisLock
+import com.kinetix3d.ui.CurveParamTarget
+import com.kinetix3d.ui.GraphEditorMode
 import com.kinetix3d.ui.SafeZonePreset
 import com.kinetix3d.ui.StudioFocusMode
 import com.kinetix3d.ui.StudioWorkspaceMode
@@ -61,6 +63,8 @@ class StudioStateHolder(
     val previewFullscreenState = mutableStateOf(false)
     val compareNodeIdState = mutableStateOf<String?>(null)
     val showPortraitSheetState = mutableStateOf(false)
+    val graphEditorModeState = mutableStateOf(GraphEditorMode.VALUE)
+    val selectedCurveParamState = mutableStateOf<CurveParamTarget?>(null)
 
     // ---- Modals / focus flags ----
     val showSettingsState = mutableStateOf(false)

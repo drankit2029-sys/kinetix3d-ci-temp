@@ -11,12 +11,14 @@ import androidx.compose.runtime.Stable
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import com.kinetix3d.model.ClipNode
+import com.kinetix3d.model.KeyframeCurve
 import com.kinetix3d.model.MediaAssetDescriptor
 import com.kinetix3d.model.ProjectEditor
 import com.kinetix3d.model.ProjectState
 import com.kinetix3d.model.TrackType
 import com.kinetix3d.model.TransientOverrideMap
 import com.kinetix3d.render.ClipTransformMath
+import com.kinetix3d.ui.CurveGraphBinding
 
 @Stable
 class TimelineEditCoordinator(
@@ -108,6 +110,34 @@ class TimelineEditCoordinator(
                 compositions = demoState.compositions.putting(composition.compositionId, updatedComposition),
             )
         applyEdit(updated)
+        onPersist(updated, "clip transform saved")
+    }
+
+    /**
+     * Commits a finished speed-curve gesture (one Undo entry + one persist per
+     * gesture, never per drag frame) through [CurveGraphBinding].
+     */
+    fun updateClipSpeedCurve(
+        clipId: String,
+        curve: KeyframeCurve<Float>,
+    ) {
+        if (clipId.isEmpty()) return
+        if (demoState.activeComposition().clips[clipId] == null) return
+        val updated = CurveGraphBinding.commitSpeedCurve(demoState, clipId, curve)
+        applyEdit(updated)
+        onPersist(updated, "speed curve saved")
+    }
+
+    /** Resets a clip's speed curve to a constant rate; one Undo entry + persist. */
+    fun resetClipSpeedToConstant(
+        clipId: String,
+        rate: Float = 1f,
+    ) {
+        if (clipId.isEmpty()) return
+        if (demoState.activeComposition().clips[clipId] == null) return
+        val updated = CurveGraphBinding.resetSpeedToConstant(demoState, clipId, rate)
+        applyEdit(updated)
+        onPersist(updated, "speed curve reset")
     }
 
     /** TASK-006F: rebind the active/first V1 clip to [asset]; returns (state, playhead). */

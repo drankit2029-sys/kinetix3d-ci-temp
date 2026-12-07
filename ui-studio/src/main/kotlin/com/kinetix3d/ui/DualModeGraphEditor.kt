@@ -4,6 +4,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -13,8 +14,10 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -96,9 +99,15 @@ fun DualModeGraphEditor(
             ),
         ),
     onCurveChanged: (KeyframeCurve<Float>) -> Unit = {},
+    onCurveCommit: (KeyframeCurve<Float>) -> Unit = {},
     easing: Easing = Easing.Linear,
     onEasingChanged: (Easing) -> Unit = {},
     hapticsAndInput: HapticsAndInputApiManager? = null,
+    paramOptions: List<CurveParamTarget> = emptyList(),
+    selectedParam: CurveParamTarget? = null,
+    onSelectParam: (CurveParamTarget) -> Unit = {},
+    onResetSpeedToConstant: (() -> Unit)? = null,
+    emptyMessage: String? = null,
 ) {
     var localMode by remember(mode) { mutableStateOf(mode) }
     val currentMode = localMode
@@ -137,25 +146,56 @@ fun DualModeGraphEditor(
                 handleHitRadiusPx = handleHitRadiusPx,
                 haptics = haptics,
                 onCurveChanged = onCurveChanged,
+                onCurveCommit = onCurveCommit,
             )
             // tabular monospace axis labels
             Text(
-                text = if (currentMode == GraphEditorMode.VALUE) "t (s)" else "dV/dt",
+                text = "t (s)",
                 color = InkSecondary,
                 style = KinetixTimecodeStyle,
                 modifier = Modifier.align(Alignment.BottomStart).padding(4.dp),
             )
             Text(
-                text = if (currentMode == GraphEditorMode.VALUE) "value" else "vel",
+                text = if (currentMode == GraphEditorMode.VALUE) "value" else "speed ×",
                 color = InkSecondary,
                 style = KinetixTimecodeStyle,
                 modifier = Modifier.align(Alignment.TopStart).padding(4.dp),
             )
         }
 
-        // one-tap easing preset chips
+        // parameter selector strip (VALUE mode): choose which real
+        // ParamChannel curve this editor binds to.
+        if (currentMode == GraphEditorMode.VALUE && paramOptions.isNotEmpty()) {
+            Row(
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                paramOptions.forEach { target ->
+                    EasingChip(
+                        label = target.label,
+                        selected =
+                            selectedParam != null &&
+                                selectedParam.nodeId == target.nodeId &&
+                                selectedParam.paramKey == target.paramKey,
+                        onClick = { onSelectParam(target) },
+                    )
+                }
+            }
+        }
+
+        if (!emptyMessage.isNullOrBlank()) {
+            Text(
+                text = emptyMessage,
+                color = InkSecondary,
+                style = KinetixTimecodeStyle,
+                modifier = Modifier.padding(horizontal = 4.dp),
+            )
+        }
+
+        // one-tap easing preset chips (horizontally scrollable on compact phones)
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -166,6 +206,14 @@ fun DualModeGraphEditor(
                     selected = easing == preset.easing,
                     onClick = { onEasingChanged(preset.easing) },
                 )
+            }
+            if (currentMode == GraphEditorMode.VELOCITY && onResetSpeedToConstant != null) {
+                TextButton(
+                    onClick = onResetSpeedToConstant,
+                    modifier = Modifier.defaultMinSize(minWidth = 44.dp, minHeight = 44.dp),
+                ) {
+                    Text("Reset 1x", color = KinetixCyan, style = KinetixTimecodeStyle, maxLines = 1)
+                }
             }
         }
 
@@ -189,6 +237,7 @@ private fun GraphCanvas(
     handleHitRadiusPx: Float,
     haptics: HapticsAndInputApiManager,
     onCurveChanged: (KeyframeCurve<Float>) -> Unit,
+    onCurveCommit: (KeyframeCurve<Float>) -> Unit = {},
 ) {
     // non-recomp drag state
     val drag =
@@ -197,48 +246,79 @@ private fun GraphCanvas(
                 var active = false
             }
         }
+    // Updated-state reads inside a never-restarting pointerInput(Unit) coroutine:
+    // live preview callbacks/curve changes must not restart the gesture mid-drag.
+    val currentCurve by rememberUpdatedState(curve)
+    val currentMode by rememberUpdatedState(mode)
+    val currentHandleHitRadiusPx by rememberUpdatedState(handleHitRadiusPx)
+    val currentOnCurveChanged by rememberUpdatedState(onCurveChanged)
+    val currentOnCurveCommit by rememberUpdatedState(onCurveCommit)
 
     Canvas(
         modifier =
-            modifier.pointerInput(curve, mode, handleHitRadiusPx) {
-                val w = size.width
-                val h = size.height
+            modifier.pointerInput(Unit) {
                 awaitPointerEventScope {
+                    var pendingCurve: KeyframeCurve<Float>? = null
                     while (true) {
                         val event = awaitPointerEvent()
                         val change = event.changes.firstOrNull() ?: continue
+                        val w = size.width.toFloat()
+                        val h = size.height.toFloat()
+                        if (w <= 0f || h <= 0f) continue
+                        // handleHitRadiusPx is read through updated state so the
+                        // >=28.dp hit radius can change without restarting the drag.
+                        @Suppress("UNUSED_VARIABLE")
+                        val hitRadiusPx = currentHandleHitRadiusPx
                         when (event.type) {
                             PointerEventType.Press -> {
                                 drag.active = true
+                                pendingCurve = null
+                                change.consume()
                             }
 
                             PointerEventType.Release -> {
                                 drag.active = false
+                                change.consume()
+                                pendingCurve?.let { currentOnCurveCommit(it) }
+                                pendingCurve = null
                             }
 
                             PointerEventType.Move -> {
+                                change.consume()
                                 // non-recomp drag updates; snapping + haptic on snap
-                                if (drag.active && curve.keyframes.isNotEmpty()) {
-                                    val keys = curve.keyframes
-                                    val startUs = curve.startTimeUs
-                                    val endUs = curve.endTimeUs.coerceAtLeast(startUs + 1)
+                                val liveCurve = currentCurve
+                                if (drag.active && liveCurve.keyframes.isNotEmpty()) {
+                                    val keys = liveCurve.keyframes
+                                    val startUs = liveCurve.startTimeUs
+                                    val endUs = liveCurve.endTimeUs.coerceAtLeast(startUs + 1)
                                     // map tap to time + value
                                     val nx = (change.position.x / w).coerceIn(0f, 1f)
                                     val ny = (1f - change.position.y / h).coerceIn(0f, 1f)
-                                    // snap value to 0/0.5/1 with haptic
-                                    val snapped = GraphEditorMath.snapToPreset(ny)
-                                    if (snapped != ny) haptics.clickKeyframeSnap()
+                                    val snapped =
+                                        if (currentMode == GraphEditorMode.VELOCITY) {
+                                            val rawSpeed = 0.1f + ny * 3.9f
+                                            val snappedSpeed =
+                                                GraphEditorMath.snapToPreset(
+                                                    rawSpeed,
+                                                    targets = listOf(0.5f, 1f, 2f, 4f),
+                                                    threshold = 0.1f,
+                                                )
+                                            if (snappedSpeed != rawSpeed) haptics.clickKeyframeSnap()
+                                            snappedSpeed
+                                        } else {
+                                            // snap value to 0/0.5/1 with haptic
+                                            val snappedValue = GraphEditorMath.snapToPreset(ny)
+                                            if (snappedValue != ny) haptics.clickKeyframeSnap()
+                                            snappedValue
+                                        }
                                     // find nearest keyframe to retime/set value
                                     val idx = nearestKeyIndex(keys, startUs, endUs, nx)
-                                    val timeUs = keys[idx].timeUs
                                     val updated = keys.toMutableList()
                                     updated[idx] = updated[idx].copy(value = snapped)
-                                    onCurveChanged(
-                                        curve.copy(keyframes = updated.sortedBy { it.timeUs }.also { /* keep time */ }),
-                                    )
-                                    // no-op time change to satisfy retime hook
-                                    @Suppress("UNUSED_VARIABLE")
-                                    val t = timeUs
+                                    val updatedCurve =
+                                        liveCurve.copy(keyframes = updated.sortedBy { it.timeUs })
+                                    pendingCurve = updatedCurve
+                                    currentOnCurveChanged(updatedCurve)
                                 }
                             }
 
@@ -271,7 +351,9 @@ private fun GraphCanvas(
                     if (mode == GraphEditorMode.VALUE) {
                         GraphEditorMath.sampleValueCurve(curve, t)
                     } else {
-                        GraphEditorMath.sampleVelocityCurve(curve, t)
+                        // VELOCITY plots the speed-multiplier curve itself, not
+                        // its dV/dt derivative (see valueToY 0..4 mapping below).
+                        GraphEditorMath.sampleValueCurve(curve, t)
                     }
                 val px = w * i / steps
                 val py = valueToY(v, h, mode)
@@ -349,18 +431,22 @@ private fun SpringXyPad(
                     .background(ObsidianCanvas, RoundedCornerShape(8.dp))
                     .border(1.dp, ObsidianHairline, RoundedCornerShape(8.dp))
                     .pointerInput(Unit) {
-                        val w = size.width
-                        val h = size.height
                         awaitPointerEventScope {
                             while (true) {
                                 val event = awaitPointerEvent()
                                 val change = event.changes.firstOrNull() ?: continue
+                                val w = size.width.toFloat()
+                                val h = size.height.toFloat()
+                                if (w <= 0f || h <= 0f) continue
                                 if (event.type == PointerEventType.Press || event.type == PointerEventType.Move) {
+                                    change.consume()
                                     val nx = (change.position.x / w).coerceIn(0f, 1f)
                                     val ny = (change.position.y / h).coerceIn(0f, 1f)
                                     // screen Y down; invert so top = high damping
                                     val spring = GraphEditorMath.easingSpringFromXY(nx, 1f - ny)
                                     currentOnSpringChanged(spring)
+                                } else if (event.type == PointerEventType.Release) {
+                                    change.consume()
                                 }
                             }
                         }
@@ -420,8 +506,12 @@ private fun valueToY(
     h: Float,
     mode: GraphEditorMode,
 ): Float {
-    val range = if (mode == GraphEditorMode.VALUE) 1f else 4f
-    val nv = (v / range).coerceIn(-1f, 1f)
+    if (mode == GraphEditorMode.VELOCITY) {
+        // Speed multipliers map linearly over 0..4 so the plotted curve and
+        // the keyframe diamonds (both routed through here) align 1:1.
+        return h * (1f - (v / 4f).coerceIn(0f, 1f))
+    }
+    val nv = (v / 1f).coerceIn(-1f, 1f)
     return h * (1f - (nv + 1f) / 2f)
 }
 

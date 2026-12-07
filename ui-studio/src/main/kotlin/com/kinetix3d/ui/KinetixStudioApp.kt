@@ -708,7 +708,13 @@ fun KinetixStudioApp(
                         previewSlot = { mod -> StudioPreviewPane(mod, holder) },
                         timelineSlot = { mod ->
                             if (studioLayoutMode == StudioLayoutMode.COMPACT_PORTRAIT) {
-                                StudioTimelineDeck(mod, holder, minTouchTarget, { activeClip }) { panelMod ->
+                                StudioTimelineDeck(
+                                    mod,
+                                    holder,
+                                    minTouchTarget,
+                                    { activeClip },
+                                    effectiveNodeGraph = effectiveNodeGraph,
+                                ) { panelMod ->
                                     StudioTimelinePanel(
                                         modifier = panelMod,
                                         holder = holder,

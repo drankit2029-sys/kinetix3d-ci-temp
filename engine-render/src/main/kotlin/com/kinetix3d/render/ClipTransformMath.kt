@@ -89,12 +89,13 @@ object ClipTransformMath {
         lookup(overrides, targetId, PROP_POS_Y)?.let { posY = sanitize(it, 0f) }
         lookup(overrides, targetId, PROP_SCALE_X)?.let { scaleX = clampScale(it) }
         lookup(overrides, targetId, PROP_SCALE_Y)?.let { scaleY = clampScale(it) }
-        // Uniform scale multiplier when present.
-        lookup(overrides, targetId, PROP_SCALE_Z)?.let { multiplier ->
-            val m = sanitize(multiplier, 1f)
-            scaleX = clampScale(scaleX * m)
-            scaleY = clampScale(scaleY * m)
-        }
+        // Uniform Z scale applied only to the resolved output (never baked back
+        // into scale.x/scale.y on commit, so repeated commits cannot run away).
+        val scaleZ =
+            lookup(overrides, targetId, PROP_SCALE_Z)?.let { clampScale(it) }
+                ?: clampScale(base.scale.z)
+        scaleX = clampScale(scaleX * scaleZ)
+        scaleY = clampScale(scaleY * scaleZ)
         lookup(overrides, targetId, PROP_ROTATION_Z)?.let { rotationZDeg = sanitize(it, 0f) }
         lookup(overrides, targetId, PROP_ANCHOR_X)?.let { anchorX = sanitize(it, 0f) }
         lookup(overrides, targetId, PROP_ANCHOR_Y)?.let { anchorY = sanitize(it, 0f) }
@@ -119,7 +120,14 @@ object ClipTransformMath {
      * Forward: `src -> T(pivot) * T(pos) * R(rot) * S(scale) * T(-pivot) * src`
      * Inverse: `out -> T(pivot) * S(1/scale) * R(-rot) * T(-pos) * T(-pivot) * out`
      */
-    fun buildUvMatrix(t: ResolvedClipTransform): FloatArray {
+    fun buildUvMatrix(
+        t: ResolvedClipTransform,
+        aspectRatio: Float = 1f,
+        tileOffsetX: Float = 0f,
+        tileOffsetY: Float = 0f,
+        tileScaleX: Float = 1f,
+        tileScaleY: Float = 1f,
+    ): FloatArray {
         val posX = sanitize(t.posX, 0f)
         val posY = sanitize(t.posY, 0f)
         val scaleX = clampScale(t.scaleX)
@@ -127,6 +135,11 @@ object ClipTransformMath {
         val rotationZDeg = sanitize(t.rotationZDeg, 0f)
         val pivotX = 0.5f + sanitize(t.anchorX, 0f)
         val pivotY = 0.5f + sanitize(t.anchorY, 0f)
+        val safeAspect = if (aspectRatio.isFinite() && aspectRatio > 0f) aspectRatio else 1f
+        val safeTileScaleX = if (tileScaleX.isFinite() && tileScaleX > 0f) tileScaleX else 1f
+        val safeTileScaleY = if (tileScaleY.isFinite() && tileScaleY > 0f) tileScaleY else 1f
+        val safeTileOffsetX = sanitize(tileOffsetX, 0f)
+        val safeTileOffsetY = sanitize(tileOffsetY, 0f)
 
         val rad = Math.toRadians(rotationZDeg.toDouble()).toFloat()
         val invRad = -rad
@@ -135,8 +148,17 @@ object ClipTransformMath {
 
         val toPivot = translation(pivotX, pivotY)
         val invScale = scale(1f / scaleX, 1f / scaleY)
-        val invRotation = rotation(cosInv, sinInv)
-        val invTranslate = translation(-posX, -posY)
+        // Aspect-corrected inverse rotation: S(1/aspect,1) * R(-rot) * S(aspect,1)
+        // so 16:9 / 9:16 frames rotate in physical space with zero shear.
+        val invRotationRaw = rotation(cosInv, sinInv)
+        val invRotation =
+            multiply(
+                scale(1f / safeAspect, 1f),
+                multiply(invRotationRaw, scale(safeAspect, 1f)),
+            )
+        // GL vUv.y = 0 is the bottom of the screen while Compose drag dy is
+        // positive downwards, so +posY must sample higher src.y (image moves down).
+        val invTranslate = translation(-posX, posY)
         val fromPivot = translation(-pivotX, -pivotY)
 
         var m = toPivot
@@ -144,14 +166,32 @@ object ClipTransformMath {
         m = multiply(m, invRotation)
         m = multiply(m, invTranslate)
         m = multiply(m, fromPivot)
+
+        // Multi-tile: tile-local UV -> full composition UV before the inverse
+        // transform around the composition pivot, then back to tile UV for sampling.
+        if (tileScaleX != 1f || tileScaleY != 1f || tileOffsetX != 0f || tileOffsetY != 0f) {
+            val toFull =
+                multiply(
+                    translation(safeTileOffsetX, safeTileOffsetY),
+                    scale(safeTileScaleX, safeTileScaleY),
+                )
+            val fromFull =
+                multiply(
+                    scale(1f / safeTileScaleX, 1f / safeTileScaleY),
+                    translation(-safeTileOffsetX, -safeTileOffsetY),
+                )
+            m = multiply(fromFull, multiply(m, toFull))
+        }
         return m
     }
 
     /**
      * Pure-Kotlin helper computing the updated [TransformBlock] after a
      * transient commit. Rotation is rebuilt as a pure Z-axis quaternion
-     * from the resolved Z rotation; scale.z is treated as a uniform
-     * multiplier over the base z scale (matching [resolveTransform]).
+     * from the resolved Z rotation. Scale.x/y/z are committed independently
+     * (never baking the Z multiplier into x/y), so committing scale.z twice
+     * cannot compound into an exponential runaway; [resolveTransform] applies
+     * the stored scale.z uniformly only to its resolved output.
      */
     fun applyCommittedOverrides(
         base: TransformBlock,
@@ -165,17 +205,21 @@ object ClipTransformMath {
         val anchorZ =
             lookup(committed, targetId, PROP_ANCHOR_Z)?.let { sanitize(it, 0f) }
                 ?: sanitize(base.anchor.z, 0f)
-        val baseScaleZ = clampScale(base.scale.z)
-        val scaleZ =
-            lookup(committed, targetId, PROP_SCALE_Z)?.let { multiplier ->
-                clampScale(baseScaleZ * sanitize(multiplier, 1f))
-            } ?: baseScaleZ
+        val newScaleX =
+            lookup(committed, targetId, PROP_SCALE_X)?.let { clampScale(it) }
+                ?: clampScale(base.scale.x)
+        val newScaleY =
+            lookup(committed, targetId, PROP_SCALE_Y)?.let { clampScale(it) }
+                ?: clampScale(base.scale.y)
+        val newScaleZ =
+            lookup(committed, targetId, PROP_SCALE_Z)?.let { clampScale(it) }
+                ?: clampScale(base.scale.z)
         val rotationRad = Math.toRadians(resolved.rotationZDeg.toDouble()).toFloat()
         return base.copy(
             position = Vec3(resolved.posX, resolved.posY, posZ),
             anchor = Vec3(resolved.anchorX, resolved.anchorY, anchorZ),
             rotation = Quaternion.fromAxisAngle(Vec3(0f, 0f, 1f), rotationRad),
-            scale = Vec3(resolved.scaleX, resolved.scaleY, scaleZ),
+            scale = Vec3(newScaleX, newScaleY, newScaleZ),
         )
     }
 
