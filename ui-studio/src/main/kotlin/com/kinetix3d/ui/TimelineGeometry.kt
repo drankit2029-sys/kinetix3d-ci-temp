@@ -104,6 +104,16 @@ internal fun xToUs(
     return (fraction * durationUs).toLong().coerceIn(0L, durationUs)
 }
 
+internal fun usToX(
+    ptsUs: Long,
+    widthPx: Float,
+    durationUs: Long,
+): Float {
+    if (widthPx <= 0f || durationUs <= 0L) return 0f
+    val fraction = (ptsUs.toDouble() / durationUs.toDouble()).coerceIn(0.0, 1.0)
+    return (fraction * widthPx).toFloat()
+}
+
 /** Snaps [candidateUs] to the nearest target within [thresholdUs]. */
 internal fun snapUs(
     candidateUs: Long,

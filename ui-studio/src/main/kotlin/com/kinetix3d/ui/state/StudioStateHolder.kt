@@ -26,6 +26,7 @@ import com.kinetix3d.model.ProjectState
 import com.kinetix3d.render.KinetixRenderView
 import com.kinetix3d.render.RenderStats
 import com.kinetix3d.ui.AxisLock
+import com.kinetix3d.ui.SafeZonePreset
 import com.kinetix3d.ui.StudioFocusMode
 import com.kinetix3d.ui.StudioWorkspaceMode
 import com.kinetix3d.ui.ViewportOverlayMode
@@ -74,10 +75,14 @@ class StudioStateHolder(
     val tagTextState = mutableStateOf("")
     val precisionPillActiveState = mutableStateOf(false)
     val textInputFocusedRawState = mutableStateOf(false)
+    val showPresetShareSheetState = mutableStateOf(false)
+    val showPrivacySheetState = mutableStateOf(false)
 
     // ---- Timeline range ----
     val inPointUsState = mutableLongStateOf(0L)
     val outPointUsState = mutableLongStateOf(0L)
+    val beatMarkersUsState = mutableStateOf<List<Long>>(emptyList())
+    val beatSnapEnabledState = mutableStateOf(true)
 
     // ---- Persistence status ----
     val persistenceStatusState = mutableStateOf("in-memory demo")
@@ -92,6 +97,7 @@ class StudioStateHolder(
     val loupeAnchorPxState = mutableStateOf(Offset.Zero)
     val loupeContainerSizeState = mutableStateOf(Size.Zero)
     val previewAxisLockState = mutableStateOf(AxisLock.NONE)
+    val safeZonePresetState = mutableStateOf(SafeZonePreset.OFF)
 
     // ---- Audio EQ ----
     val eqLowDbState = mutableStateOf(0f)

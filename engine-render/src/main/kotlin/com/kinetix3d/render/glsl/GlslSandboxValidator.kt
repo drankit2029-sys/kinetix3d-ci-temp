@@ -123,19 +123,36 @@ object GlslSandboxValidator {
     ): GlslValidationResult {
         val errors = ArrayList<GlslError>()
 
+        // -1. ShaderToy adaptation FIRST (single canonical pipeline):
+        //     ShaderToyAdapter.adapt -> SafeGlslPreprocessor.preprocess -> validation.
+        //     Adapted output still obeys every UGC DoS ceiling below.
+        val adaptedSource =
+            when (val adaptation = ShaderToyAdapter.adapt(source)) {
+                is ShaderToyAdaptResult.Ok -> {
+                    adaptation.source
+                }
+
+                is ShaderToyAdaptResult.Unsupported -> {
+                    return GlslValidationResult.Invalid(
+                        errors = adaptation.errors.sortedBy { it.line },
+                        wrappedSource = null,
+                    )
+                }
+            }
+
         // 0. Bounded preprocessing: #define expansion, #include/##/extension bans,
         //    32 KB source / 64 defines / depth 2 / 64 KB expanded ceilings.
-        val preprocessed = SafeGlslPreprocessor.preprocess(source)
+        val preprocessed = SafeGlslPreprocessor.preprocess(adaptedSource)
         if (preprocessed is SafeGlslPreprocessResult.Error) {
-            val noComments = stripComments(source)
-            val params = mergeParams(extractAnnotations(noComments) + extractAnnotations(source))
+            val noComments = stripComments(adaptedSource)
+            val params = mergeParams(extractAnnotations(noComments) + extractAnnotations(adaptedSource))
             return GlslValidationResult.Invalid(
                 errors = preprocessed.errors.sortedBy { it.line },
                 wrappedSource = wrap(sanitizeBody(noComments), params, userUniforms),
             )
         }
         val original = (preprocessed as SafeGlslPreprocessResult.Ok).source
-        val rawSource = source
+        val rawSource = adaptedSource
 
         // 1. Strip comments (annotations parsed from both raw + stripped).
         val noComments = stripComments(original)
