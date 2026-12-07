@@ -63,6 +63,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
@@ -268,6 +269,17 @@ fun TimelinePanel(
     val currentOnPlayheadChange by rememberUpdatedState(onPlayheadChange)
     val currentPlayheadUsProvider by rememberUpdatedState(playheadUsProvider)
     val durationUs = project.durationUs.coerceAtLeast(1_000_000L)
+    val stickyRulerDurationUs = project.durationUs.coerceAtLeast(1_000_000L)
+    val stickyRulerTickStyle = remember { TextStyle(color = TimelineMuted, fontSize = 8.sp) }
+    val stickyRulerTickLayouts =
+        remember(stickyRulerDurationUs, textMeasurer, stickyRulerTickStyle) {
+            val totalSeconds = (stickyRulerDurationUs / 1_000_000L).toInt().coerceAtLeast(1)
+            buildMap {
+                for (second in 0..totalSeconds step 5) {
+                    put(second, textMeasurer.measure(text = "${second}s", style = stickyRulerTickStyle))
+                }
+            }
+        }
     var viewportWidthPx by remember { mutableFloatStateOf(0f) }
     val timelineWidth = ((durationUs / 1_000_000f) * pxPerSecond).dp
     val timelineWidthPx = with(density) { timelineWidth.toPx() }
@@ -561,7 +573,7 @@ fun TimelinePanel(
                             .drawWithCache {
                                 val rulerPx = size.height
                                 val durationUsLocal = currentDurationUs.coerceAtLeast(1_000_000L)
-                                val textMeasurerLocal = textMeasurer
+                                val stickyLayoutsLocal = stickyRulerTickLayouts
                                 val markersLocal = currentMarkers
                                 onDrawBehind {
                                     drawRect(TimelineTrack, size = Size(size.width, rulerPx))
@@ -575,12 +587,9 @@ fun TimelinePanel(
                                             strokeWidth = 1f,
                                         )
                                         if (second % 5 == 0) {
-                                            val layout =
-                                                textMeasurerLocal.measure(
-                                                    text = "${second}s",
-                                                    style = TextStyle(color = TimelineMuted, fontSize = 8.sp),
-                                                )
-                                            drawText(layout, topLeft = Offset(x + 3f, 4f))
+                                            stickyLayoutsLocal[second]?.let {
+                                                drawText(it, topLeft = Offset(x + 3f, 4f))
+                                            }
                                         }
                                     }
                                     if (outPointUs > inPointUs) {
@@ -759,6 +768,43 @@ private fun TimelineStaticTracksLayer(
     val textMeasurer = rememberTextMeasurer()
     val durationUs = project.durationUs.coerceAtLeast(1_000_000L)
     val widthPx = with(density) { width.toPx() }
+    val rulerDurationUs = project.durationUs.coerceAtLeast(1_000_000L)
+    val rulerTickStyle = remember { TextStyle(color = TimelineMuted, fontSize = 8.sp) }
+    val rulerTickLayouts =
+        remember(rulerDurationUs, textMeasurer, rulerTickStyle) {
+            val totalSeconds = (rulerDurationUs / 1_000_000L).toInt().coerceAtLeast(1)
+            buildMap {
+                for (second in 0..totalSeconds step 5) {
+                    put(second, textMeasurer.measure(text = "${second}s", style = rulerTickStyle))
+                }
+            }
+        }
+    val clipLabelStyle =
+        remember { TextStyle(color = InkPrimary, fontSize = 10.sp, fontWeight = FontWeight.Medium) }
+    val clipLabelLayouts =
+        remember(project.tracks, rulerDurationUs, widthPx, textMeasurer, clipLabelStyle) {
+            buildMap {
+                project.tracks.forEach { track ->
+                    track.clips.forEach { clip ->
+                        val maxW =
+                            ((clip.durationUs.toFloat() / rulerDurationUs.toFloat()) * widthPx - 14f)
+                                .toInt()
+                                .coerceAtLeast(1)
+                        put(
+                            clip.id,
+                            textMeasurer.measure(
+                                text = clip.label,
+                                style = clipLabelStyle,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                constraints = Constraints(maxWidth = maxW),
+                            ),
+                        )
+                    }
+                }
+            }
+        }
+    val markerPath = remember { Path() }
     val rulerPx = with(density) { rulerHeight.toPx() }
     val trackPx = with(density) { trackHeight.toPx() }
     val edgeHitPx = with(density) { TRIM_EDGE_HIT_DP.dp.toPx() }
@@ -994,12 +1040,7 @@ private fun TimelineStaticTracksLayer(
             val x = (second.toFloat() / seconds.toFloat()) * size.width
             drawLine(TimelineGrid, Offset(x, 0f), Offset(x, size.height), strokeWidth = 1f)
             if (rulerPx > 0f && second % 5 == 0) {
-                val layout =
-                    textMeasurer.measure(
-                        text = "${second}s",
-                        style = TextStyle(color = TimelineMuted, fontSize = 8.sp),
-                    )
-                drawText(layout, topLeft = Offset(x + 3f, 4f))
+                rulerTickLayouts[second]?.let { drawText(it, topLeft = Offset(x + 3f, 4f)) }
             }
         }
         project.tracks.forEachIndexed { index, track ->
@@ -1105,18 +1146,9 @@ private fun TimelineStaticTracksLayer(
                             cornerRadius = CornerRadius(2.dp.toPx(), 2.dp.toPx()),
                         )
                     }
-                    val layout =
-                        textMeasurer.measure(
-                            text = clip.label,
-                            style = TextStyle(color = InkPrimary, fontSize = 10.sp, fontWeight = FontWeight.Medium),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            constraints =
-                                Constraints(
-                                    maxWidth = (right - left - 14f).toInt().coerceAtLeast(1),
-                                ),
-                        )
-                    drawText(layout, topLeft = Offset(left + 8f, rectTop + 6f))
+                    clipLabelLayouts[clip.id]?.let {
+                        drawText(it, topLeft = Offset(left + 8f, rectTop + 6f))
+                    }
                 }
         }
         if (rulerPx > 0f) {
@@ -1124,15 +1156,13 @@ private fun TimelineStaticTracksLayer(
                 val x = (marker.ptsUs.toFloat() / durationUs.toFloat()) * size.width
                 drawLine(KinetixAmber, Offset(x, 0f), Offset(x, rulerPx), strokeWidth = 1.5f)
                 val d = 4.dp.toPx()
-                val diamond =
-                    androidx.compose.ui.graphics.Path().apply {
-                        moveTo(x, 0f)
-                        lineTo(x + d, d)
-                        lineTo(x, d * 2f)
-                        lineTo(x - d, d)
-                        close()
-                    }
-                drawPath(diamond, color = KinetixAmber)
+                markerPath.reset()
+                markerPath.moveTo(x, 0f)
+                markerPath.lineTo(x + d, d)
+                markerPath.lineTo(x, d * 2f)
+                markerPath.lineTo(x - d, d)
+                markerPath.close()
+                drawPath(markerPath, color = KinetixAmber)
             }
         }
         if (outPointUs > inPointUs) {
@@ -1154,7 +1184,9 @@ private const val SNAP_DP = 10f
 
 @Composable
 private fun TimecodeBadge(playheadUsProvider: () -> Long) {
-    val quantizedUs = (playheadUsProvider() / 50_000L) * 50_000L
+    val quantizedUs by remember(playheadUsProvider) {
+        derivedStateOf { (playheadUsProvider() / 100_000L) * 100_000L }
+    }
     Box(
         modifier =
             Modifier
@@ -1180,6 +1212,7 @@ private fun TimelinePlayheadOverlay(
     maxHeightPx: Float? = null,
     modifier: Modifier = Modifier,
 ) {
+    val capPath = remember { Path() }
     androidx.compose.foundation.layout.Spacer(
         modifier =
             modifier.drawBehind {
@@ -1198,16 +1231,14 @@ private fun TimelinePlayheadOverlay(
                     // Scrubber cap
                     val capW = 10.dp.toPx()
                     val capH = 12.dp.toPx()
-                    val path =
-                        androidx.compose.ui.graphics.Path().apply {
-                            moveTo(px - capW / 2f, 0f)
-                            lineTo(px + capW / 2f, 0f)
-                            lineTo(px + capW / 2f, capH * 0.65f)
-                            lineTo(px, capH)
-                            lineTo(px - capW / 2f, capH * 0.65f)
-                            close()
-                        }
-                    drawPath(path, color = KinetixCyan)
+                    capPath.reset()
+                    capPath.moveTo(px - capW / 2f, 0f)
+                    capPath.lineTo(px + capW / 2f, 0f)
+                    capPath.lineTo(px + capW / 2f, capH * 0.65f)
+                    capPath.lineTo(px, capH)
+                    capPath.lineTo(px - capW / 2f, capH * 0.65f)
+                    capPath.close()
+                    drawPath(capPath, color = KinetixCyan)
                 }
             },
     )

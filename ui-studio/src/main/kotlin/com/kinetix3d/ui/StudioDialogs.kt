@@ -43,7 +43,9 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -108,6 +110,7 @@ import com.kinetix3d.ui.theme.StudioIcons
 import kotlinx.collections.immutable.persistentMapOf
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
 import java.io.File
 import java.util.Locale
 
@@ -1200,6 +1203,7 @@ internal fun StudioDialogHost(
     val media = holder.mediaImport
     val nodeGraph = holder.nodeGraph
     val settings = timeline.demoState.settings
+    val modalScope = rememberCoroutineScope()
 
     holder.showShortcutsState.value.let { show ->
         if (show) {
@@ -1503,7 +1507,10 @@ internal fun StudioDialogHost(
                     Button(
                         onClick = {
                             holder.showProjectsState.value = false
-                            holder.showStarterTemplatesState.value = true
+                            modalScope.launch {
+                                withFrameNanos { }
+                                holder.showStarterTemplatesState.value = true
+                            }
                         },
                         modifier =
                             Modifier

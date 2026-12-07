@@ -11,14 +11,14 @@
 package com.kinetix3d.ui
 
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Text
@@ -51,20 +51,22 @@ fun StarterTemplateGallerySheet(
         onDismiss = onDismiss,
         title = "Starter Templates",
     ) {
-        Column(
+        LazyColumn(
             modifier =
                 modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 4.dp)
-                    .verticalScroll(rememberScrollState()),
+                    .heightIn(max = 480.dp)
+                    .padding(horizontal = 4.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Text(
-                text = "No permissions needed — pick a look and make it yours.",
-                color = InkSecondary,
-                fontSize = 12.sp,
-            )
-            templates.forEach { template ->
+            item(key = "subtitle") {
+                Text(
+                    text = "No permissions needed — pick a look and make it yours.",
+                    color = InkSecondary,
+                    fontSize = 12.sp,
+                )
+            }
+            items(items = templates, key = { it.id }) { template ->
                 ObsidianCard(modifier = Modifier.fillMaxWidth()) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
