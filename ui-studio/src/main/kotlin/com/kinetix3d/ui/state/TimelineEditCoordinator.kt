@@ -15,6 +15,8 @@ import com.kinetix3d.model.MediaAssetDescriptor
 import com.kinetix3d.model.ProjectEditor
 import com.kinetix3d.model.ProjectState
 import com.kinetix3d.model.TrackType
+import com.kinetix3d.model.TransientOverrideMap
+import com.kinetix3d.render.ClipTransformMath
 
 @Stable
 class TimelineEditCoordinator(
@@ -84,6 +86,28 @@ class TimelineEditCoordinator(
         demoState = next
         selectedClipIdState.value = null
         onPersist(next, "redo saved")
+    }
+
+    /**
+     * Commits transient clip-transform overrides into [ProjectState] through
+     * the undo stack (FIX-002): resolves the clip, applies
+     * [ClipTransformMath.applyCommittedOverrides], and records one edit.
+     */
+    fun updateClipTransform(
+        clipId: String,
+        committed: TransientOverrideMap,
+    ) {
+        if (clipId.isEmpty() || committed.isEmpty) return
+        val composition = demoState.activeComposition()
+        val clip = composition.clips[clipId] ?: return
+        val updatedTransform = ClipTransformMath.applyCommittedOverrides(clip.transform, committed, clipId)
+        val updatedComposition =
+            composition.copy(clips = composition.clips.putting(clipId, clip.copy(transform = updatedTransform)))
+        val updated =
+            demoState.copy(
+                compositions = demoState.compositions.putting(composition.compositionId, updatedComposition),
+            )
+        applyEdit(updated)
     }
 
     /** TASK-006F: rebind the active/first V1 clip to [asset]; returns (state, playhead). */

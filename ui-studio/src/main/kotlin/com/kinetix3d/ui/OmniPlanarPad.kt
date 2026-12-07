@@ -105,6 +105,7 @@ fun OmniPlanarPad(
      * (Y), matching `DagRenderExecutor.paramY(...)`. 2-arg keys only.
      */
     vec2ParamKey: String? = null,
+    deltaScale: Float = 1f,
 ) {
     val haptics = hapticsAndInput ?: rememberHapticsAndInputApiManager()
     val s = remember { PadState() }
@@ -125,6 +126,7 @@ fun OmniPlanarPad(
     val currentOnAxisLockChanged by rememberUpdatedState(onAxisLockChanged)
     val currentOnTwoFingerGearChanged by rememberUpdatedState(onTwoFingerGearChanged)
     val currentOnCommit by rememberUpdatedState(onCommit)
+    val currentDeltaScale by rememberUpdatedState(deltaScale)
     val currentHaptics by rememberUpdatedState(haptics)
     val currentTransientMutationManager by rememberUpdatedState(transientMutationManager)
 
@@ -219,10 +221,13 @@ fun OmniPlanarPad(
                                         val effDx = if (s.axisLock == AxisLock.LOCKED_Y) 0f else outDx
                                         val effDy = if (s.axisLock == AxisLock.LOCKED_X) 0f else outDy
 
-                                        s.accX += effDx
-                                        s.accY += effDy
+                                        val scaledDx = effDx * currentDeltaScale
+                                        val scaledDy = effDy * currentDeltaScale
 
-                                        currentOnDelta(effDx, effDy, count >= 2)
+                                        s.accX += scaledDx
+                                        s.accY += scaledDy
+
+                                        currentOnDelta(scaledDx, scaledDy, count >= 2)
 
                                         val targetId = currentTargetId
                                         val tmm = currentTransientMutationManager

@@ -18,6 +18,7 @@ import com.kinetix3d.model.NodeGraph
 import com.kinetix3d.model.NodeInput
 import com.kinetix3d.model.PolygonShape
 import com.kinetix3d.model.Stage3DAndSimSchemas
+import com.kinetix3d.model.TransformBlock
 import com.kinetix3d.model.TransientOverrideMap
 import com.kinetix3d.render.glsl.GlslError
 import com.kinetix3d.render.glsl.LiveGlslSandboxKernel
@@ -63,6 +64,7 @@ class DagRenderExecutor(
     private val composite = CompositeKernel()
     private val polygonSdf = PolygonSdfKernel()
     private val curveDeform = CurveDeformKernel()
+    private val clipTransformKernel = ClipTransformKernel()
 
     // ---- Phase 5B kernels ----
     private val blurAndGlow = BlurAndGlowKernels()
@@ -178,6 +180,7 @@ class DagRenderExecutor(
         initOptional("particles3D") { particles3D.initialize() }
         initOptional("wboitQuad") { initWboitQuad() }
         initOptional("abQuad") { initAbQuad() }
+        initOptional("clipTransform") { clipTransformKernel.initialize() }
         return true
     }
 
@@ -198,6 +201,8 @@ class DagRenderExecutor(
         splitFraction: Float = 1f,
         profile: DeviceCapabilityProfile = DeviceCapabilityProfile.tier2Default(),
         export: Boolean = false,
+        clipTransform: TransformBlock = TransformBlock(),
+        activeClipId: String = "",
     ): Boolean {
         source.setPlaying(playing)
         source.update(ptsUs)
@@ -246,6 +251,8 @@ class DagRenderExecutor(
                         underlyingCompositeTextureId = underlyingCompositeTextureId,
                         polygons = polygons,
                         overrides = overrides,
+                        clipTransform = clipTransform,
+                        activeClipId = activeClipId,
                         profile = profile,
                         export = export,
                     )
@@ -315,6 +322,8 @@ class DagRenderExecutor(
         underlyingCompositeTextureId: Int,
         polygons: Map<String, PolygonShape>,
         overrides: TransientOverrideMap,
+        clipTransform: TransformBlock,
+        activeClipId: String,
         profile: DeviceCapabilityProfile,
         export: Boolean,
     ) {
@@ -340,6 +349,8 @@ class DagRenderExecutor(
         ctx.underlyingCompositeTextureId = underlyingCompositeTextureId
         ctx.polygons = polygons
         ctx.overrides = overrides
+        ctx.clipTransform = clipTransform
+        ctx.activeClipId = activeClipId
         ctx.profile = profile
         ctx.export = export
         ctx.currentFramebuffer = 0
@@ -407,6 +418,20 @@ class DagRenderExecutor(
 
     private fun execGroupOutput(ctx: NodePassContext): Boolean {
         if (ctx.currentFramebuffer != 0) {
+            val resolved =
+                ClipTransformMath.resolveTransform(ctx.clipTransform, ctx.overrides, ctx.activeClipId)
+            if (!ClipTransformMath.isIdentity(resolved) && !kernelInit.isFailed("clipTransform")) {
+                val out = pool.acquire(ctx.roiWidth, ctx.roiHeight) ?: return false
+                clipTransformKernel.draw(
+                    ctx.currentTexture,
+                    out.framebufferId,
+                    ctx.roiWidth,
+                    ctx.roiHeight,
+                    ClipTransformMath.buildUvMatrix(resolved),
+                )
+                adoptOutput(ctx, out)
+                checkGl("clip-transform")
+            }
             blitToWindow(
                 framebuffer = ctx.currentFramebuffer,
                 tile = ctx.tile,
@@ -1462,6 +1487,7 @@ class DagRenderExecutor(
         composite.release()
         polygonSdf.release()
         curveDeform.release()
+        clipTransformKernel.release()
         onionSkinPass.release()
         loupeOverlayPass.release()
         phase4Quad.release()

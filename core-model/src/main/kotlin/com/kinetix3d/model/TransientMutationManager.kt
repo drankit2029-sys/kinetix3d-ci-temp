@@ -37,8 +37,20 @@ class TransientOverrideMap private constructor(
     internal fun withValues(updates: Map<OverrideKey, Float>): TransientOverrideMap =
         if (updates.isEmpty()) this else TransientOverrideMap(values + updates)
 
+    /** Merges [other] over this snapshot; entries in [other] win on key collisions. */
+    fun merge(other: TransientOverrideMap): TransientOverrideMap =
+        when {
+            other.isEmpty -> this
+            isEmpty -> other
+            else -> TransientOverrideMap(values + other.values)
+        }
+
     companion object {
         val EMPTY = TransientOverrideMap(emptyMap())
+
+        /** Builds a snapshot from [values]; returns [EMPTY] for an empty map. */
+        fun of(values: Map<OverrideKey, Float>): TransientOverrideMap =
+            if (values.isEmpty()) EMPTY else TransientOverrideMap(values.toMap())
     }
 }
 

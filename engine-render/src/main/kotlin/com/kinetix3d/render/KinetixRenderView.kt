@@ -18,6 +18,8 @@ import com.kinetix3d.model.DeviceCapabilityProfile
 import com.kinetix3d.model.GpuCodecQuirks
 import com.kinetix3d.model.NodeGraph
 import com.kinetix3d.model.ProjectState
+import com.kinetix3d.model.TrackType
+import com.kinetix3d.model.TransformBlock
 import com.kinetix3d.model.TransientOverrideMap
 import com.kinetix3d.render.glsl.GlslError
 import kotlinx.collections.immutable.persistentMapOf
@@ -226,6 +228,12 @@ class KinetixRenderView
         private fun postDemoTicket() {
             ticketPosted = true
             val state = projectState ?: demoState()
+            val comp = state.activeComposition()
+            val videoClips =
+                comp.clips.values.filter { comp.trackById(it.trackId)?.type == TrackType.VIDEO }
+            val activeClip =
+                videoClips.firstOrNull { playheadUs in it.timelineInUs until it.timelineOutUs }
+                    ?: videoClips.firstOrNull()
             renderThread.setTicket(
                 RenderTicket(
                     state = state,
@@ -241,6 +249,8 @@ class KinetixRenderView
                     polygons = polygons,
                     compareNodeId = viewerCompareNodeId,
                     splitFraction = viewerSplitFraction,
+                    clipTransform = activeClip?.transform ?: TransformBlock(),
+                    activeClipId = activeClip?.clipId ?: "",
                 ),
             )
         }

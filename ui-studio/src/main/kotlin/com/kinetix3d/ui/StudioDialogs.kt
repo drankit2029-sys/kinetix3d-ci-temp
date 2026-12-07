@@ -78,6 +78,8 @@ import com.kinetix3d.model.NodeSchemaIds
 import com.kinetix3d.model.ProjectEditor
 import com.kinetix3d.model.ProjectState
 import com.kinetix3d.model.Stage3DAndSimSchemas
+import com.kinetix3d.model.TransformBlock
+import com.kinetix3d.model.TransientOverrideMap
 import com.kinetix3d.model.displayName
 import com.kinetix3d.platform.project.ProjectSummary
 import com.kinetix3d.render.KinetixRenderView
@@ -611,10 +613,25 @@ internal fun StudioSidePanel(
             // Trackpad / Curve: non-scrollable, weight(1f); never inside a modal bottom sheet
             when (effectiveTab) {
                 TRACKPAD_TAB -> {
+                    val clipId = holder.selectedClipIdState.value ?: activeClipProvider()?.clipId ?: ""
+                    val activeTransform =
+                        holder.timeline.demoState
+                            .activeComposition()
+                            .clips[clipId]
+                            ?.transform ?: TransformBlock()
                     OmniTrackpadDeck(
                         modifier = Modifier.weight(1f),
-                        targetId = holder.selectedClipIdState.value ?: activeClipProvider()?.clipId ?: "",
+                        targetId = clipId,
                         transientMutationManager = nodeGraph.transientMutationManager,
+                        initialTransform = activeTransform,
+                        onCommitOverrides = { committed ->
+                            val commitClipId =
+                                holder.selectedClipIdState.value ?: activeClipProvider()?.clipId ?: ""
+                            if (commitClipId.isNotEmpty() && !committed.isEmpty) {
+                                holder.timeline.updateClipTransform(commitClipId, committed)
+                            }
+                            holder.renderViewState.value?.setTransientOverrides(TransientOverrideMap.EMPTY)
+                        },
                         onTransientOverridesChanged = {
                             renderView?.setTransientOverrides(
                                 nodeGraph.transientMutationManager.snapshot(),
@@ -661,10 +678,25 @@ internal fun StudioTimelineDeck(
             }
 
             LOWER_DECK_TRACKPAD -> {
+                val clipId = holder.selectedClipIdState.value ?: activeClipProvider()?.clipId ?: ""
+                val activeTransform =
+                    holder.timeline.demoState
+                        .activeComposition()
+                        .clips[clipId]
+                        ?.transform ?: TransformBlock()
                 OmniTrackpadDeck(
                     modifier = Modifier.weight(1f).padding(8.dp),
-                    targetId = holder.selectedClipIdState.value ?: activeClipProvider()?.clipId ?: "",
+                    targetId = clipId,
                     transientMutationManager = holder.nodeGraph.transientMutationManager,
+                    initialTransform = activeTransform,
+                    onCommitOverrides = { committed ->
+                        val commitClipId =
+                            holder.selectedClipIdState.value ?: activeClipProvider()?.clipId ?: ""
+                        if (commitClipId.isNotEmpty() && !committed.isEmpty) {
+                            holder.timeline.updateClipTransform(commitClipId, committed)
+                        }
+                        holder.renderViewState.value?.setTransientOverrides(TransientOverrideMap.EMPTY)
+                    },
                     onTransientOverridesChanged = {
                         holder.renderViewState.value?.setTransientOverrides(
                             holder.nodeGraph.transientMutationManager.snapshot(),

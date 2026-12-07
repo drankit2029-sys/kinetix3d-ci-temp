@@ -11,6 +11,7 @@ import com.kinetix3d.model.DeviceCapabilityProfile
 import com.kinetix3d.model.NodeGraph
 import com.kinetix3d.model.NodeSchemaIds
 import com.kinetix3d.model.PolygonShape
+import com.kinetix3d.model.TransformBlock
 import com.kinetix3d.model.TransientOverrideMap
 import com.kinetix3d.render.plan.RenderPassPlan
 import com.kinetix3d.render.plan.RenderPlan
@@ -106,6 +107,8 @@ class NodePassContext {
     var underlyingCompositeTextureId: Int = 0
     var polygons: Map<String, PolygonShape> = emptyMap()
     var overrides: TransientOverrideMap = TransientOverrideMap.EMPTY
+    var clipTransform: TransformBlock = TransformBlock()
+    var activeClipId: String = ""
     lateinit var profile: DeviceCapabilityProfile
     var export: Boolean = false
     var currentTexture: Int = 0
