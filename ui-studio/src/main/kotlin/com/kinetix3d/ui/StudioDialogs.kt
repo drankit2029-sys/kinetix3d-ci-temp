@@ -83,6 +83,7 @@ import com.kinetix3d.platform.project.ProjectSummary
 import com.kinetix3d.render.KinetixRenderView
 import com.kinetix3d.render.LoupeSpec
 import com.kinetix3d.render.RenderStats
+import com.kinetix3d.render.glsl.BuiltinGlslRecipes
 import com.kinetix3d.ui.state.NodeGraphCoordinator
 import com.kinetix3d.ui.state.StudioStateHolder
 import com.kinetix3d.ui.theme.InkPrimary
@@ -1529,6 +1530,7 @@ internal fun StudioOverlaySheets(
         visible = nodeGraph.showGlslEditorState.value,
         compileError = nodeGraph.glslCompileErrorState.value,
         layoutMode = layoutMode,
+        recipes = BuiltinGlslRecipes.ALL.map { GlslRecipeUi(it.id, it.name, it.source) },
     )
 }
 

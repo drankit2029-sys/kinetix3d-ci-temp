@@ -41,14 +41,9 @@ class LiveGlslSandboxKernel {
      * [lastErrors] populated.
      */
     fun compile(userSource: String): Boolean {
-        // Bounded preprocessing first: surface #include/##/define-bomb/oversize errors
-        // without ever touching EGL.
-        val preprocessed = SafeGlslPreprocessor.preprocess(userSource)
-        if (preprocessed is SafeGlslPreprocessResult.Error) {
-            lastErrors = preprocessed.errors
-            ensureFallbackOrLastGood()
-            return false
-        }
+        // Single canonical pipeline: [GlslSandboxValidator.validate] runs
+        // ShaderToyAdapter.adapt -> SafeGlslPreprocessor.preprocess -> validation.
+        // No redundant SafeGlslPreprocessor call here.
         val validation = GlslSandboxValidator.validate(userSource)
         if (validation is GlslValidationResult.Invalid) {
             lastErrors = validation.errors
@@ -83,9 +78,32 @@ class LiveGlslSandboxKernel {
         return true
     }
 
-    /** Draw the active (or fallback) program full-screen. */
-    fun draw() {
+    /**
+     * Draw the active (or fallback) program full-screen.
+     *
+     * Defaulted params preserve 100% backward compatibility. Binds runtime
+     * uniforms whenever the linked program declares them:
+     * `uSource` (texture unit 0), `uTexture` (texture unit 0),
+     * `uTime` ([timeSec]), `uResolution` ([width], [height]).
+     */
+    fun draw(
+        timeSec: Float = 0f,
+        width: Int = 1,
+        height: Int = 1,
+    ) {
         val quad = activeQuad ?: fallbackQuad ?: return
+        val program = quad.programId
+        if (program != 0) {
+            GLES20.glUseProgram(program)
+            val uSource = GLES20.glGetUniformLocation(program, "uSource")
+            if (uSource >= 0) GLES20.glUniform1i(uSource, 0)
+            val uTexture = GLES20.glGetUniformLocation(program, "uTexture")
+            if (uTexture >= 0) GLES20.glUniform1i(uTexture, 0)
+            val uTime = GLES20.glGetUniformLocation(program, "uTime")
+            if (uTime >= 0) GLES20.glUniform1f(uTime, timeSec)
+            val uResolution = GLES20.glGetUniformLocation(program, "uResolution")
+            if (uResolution >= 0) GLES20.glUniform2f(uResolution, width.toFloat(), height.toFloat())
+        }
         quad.draw()
     }
 
