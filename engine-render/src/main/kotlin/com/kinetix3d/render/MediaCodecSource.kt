@@ -90,11 +90,17 @@ class MediaCodecSource(
     override fun initialize(): Boolean {
         try {
             val file = File(path)
-            if (!file.isFile) return false
+            if (!file.isFile) {
+                Log.w(TAG, "MediaCodecSource.initialize: not a file for $path")
+                return false
+            }
             val textures = IntArray(1)
             GLES20.glGenTextures(1, textures, 0)
             textureId = textures[0]
-            if (textureId == 0) return false
+            if (textureId == 0) {
+                Log.w(TAG, "MediaCodecSource.initialize: glGenTextures returned 0 for $path")
+                return false
+            }
             configureTexture(textureId)
             val st = SurfaceTexture(textureId)
             st.setOnFrameAvailableListener {
@@ -126,8 +132,8 @@ class MediaCodecSource(
             }
             Log.d(TAG, "decoder ready for $path")
             return true
-        } catch (throwable: Throwable) {
-            Log.w(TAG, "MediaCodec source init failed for $path", throwable)
+        } catch (t: Throwable) {
+            Log.e(TAG, "MediaCodecSource.initialize failed for $path", t)
             release()
             return false
         }

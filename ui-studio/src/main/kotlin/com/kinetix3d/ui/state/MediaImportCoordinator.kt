@@ -99,6 +99,56 @@ class MediaImportCoordinator(
         }
     }
 
+    /**
+     * TASK-FIX-001: drop a broken/stale source so cold launch and preview never
+     * re-feed it to the renderer. Clears the persisted source_path, any running
+     * proxy worker and proxy maps, and removes dead media-pool entries while
+     * clearing `assetId` on clips that referenced them.
+     */
+    fun clearBrokenSource(brokenPath: String? = activeMediaPathState.value) {
+        if (::prefs.isInitialized) {
+            prefs.edit().remove("source_path").apply()
+        }
+        proxyWorkerState.value?.let { worker ->
+            worker.cancel()
+            onUnregisterProxyWorker(worker)
+        }
+        proxyWorkerState.value = null
+        proxyBuildingState.value = false
+        verifiedProxyBySourceState.value = emptyMap()
+        proxyBySourceState.value = emptyMap()
+        activeMediaPathState.value = null
+        mediaErrorState.value = null
+        if (brokenPath != null) {
+            val state = projectStateProvider()
+            val brokenAssetIds =
+                state.mediaPool.values
+                    .filter { it.uri == brokenPath || it.proxyUri == brokenPath }
+                    .map { it.assetId }
+                    .toSet()
+            if (brokenAssetIds.isNotEmpty()) {
+                var mediaPool = state.mediaPool
+                brokenAssetIds.forEach { assetId -> mediaPool = mediaPool.remove(assetId) }
+                var compositions = state.compositions
+                state.compositions.values.forEach { composition ->
+                    if (composition.clips.values.any { it.assetId in brokenAssetIds }) {
+                        var clips = composition.clips
+                        composition.clips.values
+                            .filter { it.assetId in brokenAssetIds }
+                            .forEach { clip ->
+                                clips = clips.putting(clip.clipId, clip.copy(assetId = null))
+                            }
+                        val updatedComposition = composition.copy(clips = clips)
+                        compositions = compositions.putting(composition.compositionId, updatedComposition)
+                    }
+                }
+                val updated = state.copy(mediaPool = mediaPool, compositions = compositions)
+                applyEdit(updated)
+                persistSnapshot(updated, "broken source cleared")
+            }
+        }
+    }
+
     /** Import [file] as a media asset, updating the media pool and proxy pipeline. */
     suspend fun importMediaFile(
         file: File,

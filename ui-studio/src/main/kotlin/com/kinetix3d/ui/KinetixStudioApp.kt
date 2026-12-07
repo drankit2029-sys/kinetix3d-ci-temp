@@ -65,6 +65,8 @@ import androidx.compose.ui.unit.dp
 import com.kinetix3d.media.AllIntraProxyWorker
 import com.kinetix3d.media.AudioPlayback
 import com.kinetix3d.media.DecoderPoolManager
+import com.kinetix3d.media.MediaSourcePathValidator
+import com.kinetix3d.media.MediaSourceValidation
 import com.kinetix3d.media.ScheduledClip
 import com.kinetix3d.model.ClipNode
 import com.kinetix3d.model.DeviceCapabilityProfile
@@ -194,7 +196,7 @@ fun KinetixStudioApp(
     val holder =
         remember {
             StudioStateHolder(
-                initialMediaPath = prefs.getString("source_path", null) ?: mediaPath,
+                initialMediaPath = null,
             )
         }
     val playback = holder.playback
@@ -491,6 +493,35 @@ fun KinetixStudioApp(
     }
 
     // ---- Effects ----
+    // TASK-FIX-001: never blindly hand an unvalidated persisted source_path to the
+    // renderer on cold launch; validate on IO and fall back to a clean canvas.
+    LaunchedEffect(Unit) {
+        withContext(Dispatchers.IO) {
+            val saved = prefs.getString("source_path", null)
+            if (saved != null) {
+                when (val validation = MediaSourcePathValidator.validateLocalPath(saved)) {
+                    is MediaSourceValidation.Valid -> {
+                        media.activeMediaPathState.value = validation.path
+                    }
+
+                    else -> {
+                        Log.w("KinetixMedia", "Clearing stale/non-local source_path=$saved ($validation)")
+                        prefs.edit().remove("source_path").apply()
+                        media.mediaErrorState.value = null
+                        val fallback =
+                            mediaPath?.let { MediaSourcePathValidator.validateLocalPath(it) }
+                        media.activeMediaPathState.value =
+                            (fallback as? MediaSourceValidation.Valid)?.path
+                    }
+                }
+            } else if (mediaPath != null) {
+                val validation = MediaSourcePathValidator.validateLocalPath(mediaPath)
+                if (validation is MediaSourceValidation.Valid) {
+                    media.activeMediaPathState.value = validation.path
+                }
+            }
+        }
+    }
     LaunchedEffect(deviceProfile) {
         val profile = deviceProfile ?: return@LaunchedEffect
         if (exportWidth >= 3840 && !profile.supportsEncode(VideoMime.H264, 3840, 2160)) {
@@ -794,6 +825,11 @@ fun KinetixStudioApp(
                     mediaError = mediaError,
                     imeVisible = imeVisible,
                     onRegisterRenderView = onRegisterRenderView,
+                    onRelinkMedia = { media.launchImport() },
+                    onClearBrokenSource = {
+                        media.clearBrokenSource(activeSourcePath)
+                        renderView?.setSourcePath(null)
+                    },
                 )
 
                 StudioDialogHost(
