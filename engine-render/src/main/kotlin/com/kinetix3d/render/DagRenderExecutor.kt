@@ -1080,7 +1080,11 @@ class DagRenderExecutor(
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, ctx.currentTexture)
-        liveGlsl.draw()
+        liveGlsl.draw(
+            timeSec = ctx.ptsUs / 1_000_000f,
+            width = ctx.roiWidth,
+            height = ctx.roiHeight,
+        )
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
         adoptOutput(ctx, out)
         checkGl("glsl-sandbox")

@@ -25,6 +25,8 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.Text
@@ -80,6 +82,16 @@ fun liveGlslSheetGesturesEnabled(layoutMode: StudioLayoutMode): Boolean =
 val GLSL_ACTION_MIN_TARGET = 44.dp
 
 /**
+ * Lightweight recipe UI model. Defined inside :ui-studio so the editor sheet
+ * stays DECOUPLED from :engine-render (no GlslRecipe import leaks in).
+ */
+data class GlslRecipeUi(
+    val id: String,
+    val name: String,
+    val source: String,
+)
+
+/**
  * Obsidian live GLSL editor, hostable in [ObsidianBottomSheet] or a side panel.
  *
  * @param source current shader text (initial draft value)
@@ -104,6 +116,7 @@ fun LiveGlslEditorSheet(
     compileError: GlslCompileErrorUi? = null,
     layoutMode: StudioLayoutMode = StudioLayoutMode.COMPACT_PORTRAIT,
     title: String = "Live GLSL",
+    recipes: List<GlslRecipeUi> = emptyList(),
 ) {
     val touchTarget = Stage3DViewportMath.touchTarget(layoutMode, 0)
     val actionTarget = maxOf(GLSL_ACTION_MIN_TARGET, touchTarget)
@@ -136,6 +149,25 @@ fun LiveGlslEditorSheet(
                     text = if (gesturesEnabled) "SHEET DRAG" else "SCROLL LOCKED",
                     statusColor = if (gesturesEnabled) InkMuted else KinetixCyan,
                 )
+            }
+
+            // 1-tap horizontal recipe strip above the code editor.
+            if (recipes.isNotEmpty()) {
+                LazyRow(
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    items(recipes, key = { it.id }) { recipe ->
+                        GlslRecipeChip(
+                            label = recipe.name,
+                            onClick = {
+                                draft = recipe.source
+                                onSourceChange(recipe.source)
+                                onApply(recipe.source)
+                            },
+                        )
+                    }
+                }
             }
 
             Box(
@@ -229,6 +261,33 @@ fun LiveGlslEditorSheet(
             Text(title, color = InkPrimary, fontWeight = FontWeight.SemiBold)
             content()
         }
+    }
+}
+
+@Composable
+private fun GlslRecipeChip(
+    label: String,
+    onClick: () -> Unit,
+) {
+    Box(
+        modifier =
+            Modifier
+                .defaultMinSize(minHeight = 44.dp)
+                .clip(RoundedCornerShape(8.dp))
+                .background(ObsidianElevated)
+                .border(1.dp, KinetixCyan, RoundedCornerShape(8.dp))
+                .clickable(role = Role.Button, onClick = onClick)
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            color = InkPrimary,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }
 

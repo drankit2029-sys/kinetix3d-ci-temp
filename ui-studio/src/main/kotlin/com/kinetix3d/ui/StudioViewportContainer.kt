@@ -35,6 +35,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.PointerEventType
@@ -42,6 +43,8 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
@@ -65,6 +68,7 @@ import com.kinetix3d.ui.theme.KinetixCyan
 import com.kinetix3d.ui.theme.KinetixOnCyan
 import com.kinetix3d.ui.theme.ObsidianCanvas
 import com.kinetix3d.ui.theme.ObsidianCard
+import com.kinetix3d.ui.theme.ObsidianElevated
 import com.kinetix3d.ui.theme.ObsidianHairline
 import com.kinetix3d.ui.theme.ObsidianIconButton
 import com.kinetix3d.ui.theme.ObsidianSegmentedBar
@@ -237,6 +241,13 @@ internal fun StudioViewportContainer(
         if (previewVisibleState.value) {
             MagneticAxisGuide(
                 axisLock = previewAxisLock,
+                modifier = Modifier.matchParentSize(),
+            )
+        }
+        // Phase 7A: 9:16 creator safe-zone overlay (non-interactive; excluded from export).
+        if (previewVisibleState.value) {
+            SafeZoneOverlay(
+                preset = holder.safeZonePresetState.value,
                 modifier = Modifier.matchParentSize(),
             )
         }
@@ -551,6 +562,28 @@ internal fun StudioTelemetryBar(
             modifier = Modifier.weight(1f, fill = false),
         )
         Spacer(Modifier.weight(1f))
+        // Phase 7A: compact safe-zone preset toggle pill (>= 44.dp Obsidian).
+        Box(
+            modifier =
+                Modifier
+                    .defaultMinSize(minWidth = 44.dp, minHeight = 44.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(ObsidianElevated, RoundedCornerShape(999.dp))
+                    .border(1.dp, ObsidianHairline, RoundedCornerShape(999.dp))
+                    .clickable(role = Role.Button) {
+                        holder.safeZonePresetState.value =
+                            SafeZoneMath.nextPreset(holder.safeZonePresetState.value)
+                    }.padding(horizontal = 10.dp, vertical = 6.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = holder.safeZonePresetState.value.label,
+                color = InkPrimary,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+            )
+        }
         ObsidianIconButton(
             icon = StudioIcons.Fullscreen,
             contentDescription = "Fullscreen",
