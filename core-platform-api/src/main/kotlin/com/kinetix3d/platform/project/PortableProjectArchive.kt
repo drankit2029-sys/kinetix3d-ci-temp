@@ -86,9 +86,10 @@ object PortableProjectArchive {
         )
 
         val media = mutableListOf<MediaItem>()
-        if (includeMedia) {
-            for ((assetId, source) in mediaFilesByAssetId) {
-                validateAssetId(assetId)
+        // assetId keys are always validated; sources are only read when includeMedia == true.
+        for ((assetId, source) in mediaFilesByAssetId) {
+            validateAssetId(assetId)
+            if (includeMedia) {
                 require(source.isFile) { "Media source is not a file: ${source.path} (assetId=$assetId)" }
                 val ext = source.extension.lowercase().ifBlank { "bin" }
                 media.add(
@@ -100,6 +101,8 @@ object PortableProjectArchive {
                     ),
                 )
             }
+        }
+        if (includeMedia) {
             media.sortBy { it.assetId }
         }
 
