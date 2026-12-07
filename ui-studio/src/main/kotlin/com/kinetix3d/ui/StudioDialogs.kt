@@ -64,6 +64,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.kinetix3d.evaluator.KeyframeEvaluator
 import com.kinetix3d.media.ProxyDecisionPolicy
 import com.kinetix3d.media.ScheduledClip
 import com.kinetix3d.model.ClipNode
@@ -71,10 +72,13 @@ import com.kinetix3d.model.DeviceCapabilityProfile
 import com.kinetix3d.model.DirtyRenderLock
 import com.kinetix3d.model.GraphNode
 import com.kinetix3d.model.HardwareTier
+import com.kinetix3d.model.Keyframe
+import com.kinetix3d.model.KeyframeCurve
 import com.kinetix3d.model.MediaAssetDescriptor
 import com.kinetix3d.model.NodeGraph
 import com.kinetix3d.model.NodeInput
 import com.kinetix3d.model.NodeSchemaIds
+import com.kinetix3d.model.OverrideKey
 import com.kinetix3d.model.ProjectEditor
 import com.kinetix3d.model.ProjectState
 import com.kinetix3d.model.Stage3DAndSimSchemas
@@ -85,6 +89,7 @@ import com.kinetix3d.platform.project.ProjectSummary
 import com.kinetix3d.render.KinetixRenderView
 import com.kinetix3d.render.LoupeSpec
 import com.kinetix3d.render.RenderStats
+import com.kinetix3d.render.demoClipGraph
 import com.kinetix3d.render.glsl.BuiltinGlslRecipes
 import com.kinetix3d.ui.state.NodeGraphCoordinator
 import com.kinetix3d.ui.state.StudioStateHolder
@@ -643,8 +648,11 @@ internal fun StudioSidePanel(
                 }
 
                 CURVE_TAB -> {
-                    DualModeGraphEditor(
+                    StudioCurveEditorHost(
                         modifier = Modifier.weight(1f),
+                        holder = holder,
+                        effectiveNodeGraph = holder.nodeGraph.nodeStudioGraphState.value ?: demoClipGraph(),
+                        activeClipProvider = activeClipProvider,
                     )
                 }
 
@@ -654,12 +662,159 @@ internal fun StudioSidePanel(
     }
 }
 
+/**
+ * Shared curve-editor host for both curve call sites (tablet side panel and
+ * phone lower deck). VALUE mode drives live redraws through a transient
+ * override and commits the real ParamChannel curve once on release; VELOCITY
+ * mode holds drags in a local draft and commits the clip speed curve once.
+ */
+@Composable
+internal fun StudioCurveEditorHost(
+    modifier: Modifier,
+    holder: StudioStateHolder,
+    effectiveNodeGraph: NodeGraph,
+    activeClipProvider: () -> ScheduledClip?,
+) {
+    val mode = holder.graphEditorModeState.value
+    val selectedParam = holder.selectedCurveParamState.value
+    val paramOptions =
+        remember(effectiveNodeGraph) { CurveGraphBinding.listEditableParams(effectiveNodeGraph) }
+    val clipId = holder.selectedClipIdState.value ?: activeClipProvider()?.clipId ?: ""
+    val clip =
+        holder.timeline.demoState
+            .activeComposition()
+            .clips[clipId]
+    val clipDurationUs = clip?.durationUs ?: 1_000_000L
+
+    // Live-drag drafts: VALUE mirrors the transient override preview, VELOCITY
+    // holds edits locally so applyEdit never fires per Move frame.
+    var draftValueCurve by remember(selectedParam) { mutableStateOf<KeyframeCurve<Float>?>(null) }
+    var draftSpeedCurve by remember(clip?.clipId, clip?.timeRemap) {
+        mutableStateOf<KeyframeCurve<Float>?>(null)
+    }
+
+    val resolvedValueCurve =
+        if (selectedParam != null) {
+            CurveGraphBinding.resolveValueCurve(effectiveNodeGraph, selectedParam, clipDurationUs)
+        } else {
+            KeyframeCurve(
+                listOf(
+                    Keyframe(0L, 0f, com.kinetix3d.model.Easing.Linear),
+                    Keyframe(clipDurationUs.coerceAtLeast(1_000_000L), 0f, com.kinetix3d.model.Easing.Linear),
+                ),
+            )
+        }
+    val resolvedSpeedCurve =
+        clip?.let { CurveGraphBinding.resolveSpeedCurve(it) }
+            ?: KeyframeCurve(
+                listOf(
+                    Keyframe(0L, 1f, com.kinetix3d.model.Easing.Linear),
+                    Keyframe(1_000_000L, 1f, com.kinetix3d.model.Easing.Linear),
+                ),
+            )
+    val displayCurve =
+        if (mode == GraphEditorMode.VELOCITY) {
+            draftSpeedCurve ?: resolvedSpeedCurve
+        } else {
+            draftValueCurve ?: resolvedValueCurve
+        }
+
+    DualModeGraphEditor(
+        modifier = modifier,
+        mode = mode,
+        onModeChange = { holder.graphEditorModeState.value = it },
+        curve = displayCurve,
+        onCurveChanged = { updated ->
+            if (mode == GraphEditorMode.VELOCITY) {
+                draftSpeedCurve = updated
+            } else {
+                draftValueCurve = updated
+                val param = holder.selectedCurveParamState.value
+                if (param != null) {
+                    val evaluated = KeyframeEvaluator.evaluateFloat(updated, holder.playheadUsState.longValue)
+                    holder.nodeGraph.transientMutationManager.set(
+                        OverrideKey(param.nodeId, param.paramKey),
+                        evaluated,
+                    )
+                    holder.renderViewState.value?.setTransientOverrides(
+                        holder.nodeGraph.transientMutationManager.snapshot(),
+                    )
+                }
+            }
+        },
+        onCurveCommit = { finalCurve ->
+            if (mode == GraphEditorMode.VELOCITY) {
+                val targetClip = clip
+                if (targetClip != null) {
+                    holder.timeline.updateClipSpeedCurve(targetClip.clipId, finalCurve)
+                }
+                draftSpeedCurve = null
+            } else {
+                val param = holder.selectedCurveParamState.value
+                if (param != null) {
+                    holder.nodeGraph.mutateGraph(effectiveNodeGraph) {
+                        CurveGraphBinding.commitValueCurve(it, param, finalCurve)
+                    }
+                }
+                draftValueCurve = null
+                holder.nodeGraph.transientMutationManager.clearAll()
+                holder.renderViewState.value?.setTransientOverrides(TransientOverrideMap.EMPTY)
+            }
+        },
+        easing = CurveGraphBinding.activeEasingOf(displayCurve),
+        onEasingChanged = { easing ->
+            if (mode == GraphEditorMode.VELOCITY) {
+                val targetClip = clip
+                val finalCurve =
+                    CurveGraphBinding.applyEasingToCurve(draftSpeedCurve ?: resolvedSpeedCurve, easing)
+                if (targetClip != null) {
+                    holder.timeline.updateClipSpeedCurve(targetClip.clipId, finalCurve)
+                }
+                draftSpeedCurve = null
+            } else {
+                val param = holder.selectedCurveParamState.value
+                if (param != null) {
+                    val finalCurve =
+                        CurveGraphBinding.applyEasingToCurve(draftValueCurve ?: resolvedValueCurve, easing)
+                    holder.nodeGraph.mutateGraph(effectiveNodeGraph) {
+                        CurveGraphBinding.commitValueCurve(it, param, finalCurve)
+                    }
+                }
+                draftValueCurve = null
+                holder.nodeGraph.transientMutationManager.clearAll()
+                holder.renderViewState.value?.setTransientOverrides(TransientOverrideMap.EMPTY)
+            }
+        },
+        paramOptions = paramOptions,
+        selectedParam = selectedParam,
+        onSelectParam = { holder.selectedCurveParamState.value = it },
+        onResetSpeedToConstant =
+            if (mode == GraphEditorMode.VELOCITY && clip != null) {
+                {
+                    draftSpeedCurve = null
+                    holder.timeline.resetClipSpeedToConstant(clip.clipId, 1f)
+                }
+            } else {
+                null
+            },
+        emptyMessage =
+            if (mode == GraphEditorMode.VALUE && selectedParam == null) {
+                "Select a parameter to edit its curve."
+            } else if (mode == GraphEditorMode.VELOCITY && clip == null) {
+                "Select a clip to edit its speed curve."
+            } else {
+                null
+            },
+    )
+}
+
 @Composable
 internal fun StudioTimelineDeck(
     modifier: Modifier,
     holder: StudioStateHolder,
     minTouchTarget: Dp,
     activeClipProvider: () -> ScheduledClip?,
+    effectiveNodeGraph: NodeGraph = holder.nodeGraph.nodeStudioGraphState.value ?: demoClipGraph(),
     timelinePanel: @Composable (Modifier) -> Unit,
 ) {
     // swappable Timeline | Trackpad | Curve lower deck inside timelineSlot;
@@ -708,8 +863,11 @@ internal fun StudioTimelineDeck(
             }
 
             else -> {
-                DualModeGraphEditor(
+                StudioCurveEditorHost(
                     modifier = Modifier.weight(1f).padding(8.dp),
+                    holder = holder,
+                    effectiveNodeGraph = effectiveNodeGraph,
+                    activeClipProvider = activeClipProvider,
                 )
             }
         }

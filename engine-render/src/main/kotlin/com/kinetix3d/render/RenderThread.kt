@@ -62,6 +62,7 @@ class RenderThread(
     @Volatile
     private var sourceErrorListener: ((String?) -> Unit)? = null
 
+    @Volatile
     private var lastTicket: RenderTicket? = null
 
     private var eglCore: EglCore? = null

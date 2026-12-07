@@ -70,8 +70,81 @@ class ClipTransformMathTest {
             ClipTransformMath.buildUvMatrix(
                 ResolvedClipTransform(posX = 0.25f, posY = -0.1f),
             )
-        assertNear(0.25f, 0.6f, apply(m, 0.5f, 0.5f))
-        assertNear(-0.25f, 0.1f, apply(m, 0f, 0f))
+        // GL vUv.y = 0 is the bottom: +posY (Compose downward drag) samples
+        // higher src.y, so -0.1 (drag up) samples lower src.y.
+        assertNear(0.25f, 0.4f, apply(m, 0.5f, 0.5f))
+        assertNear(-0.25f, -0.1f, apply(m, 0f, 0f))
+    }
+
+    @Test
+    fun buildUvMatrixPositivePosYShiftsImageDownInGlSpace() {
+        val m = ClipTransformMath.buildUvMatrix(ResolvedClipTransform(posY = 0.25f))
+        // src.y = out.y + 0.25: content moves down on screen (+posY drag down).
+        assertNear(0.5f, 0.75f, apply(m, 0.5f, 0.5f))
+        assertNear(0.5f, 0.25f, apply(m, 0.5f, 0f))
+        assertNear(0.25f, 0.5f, apply(m, 0.25f, 0.25f))
+    }
+
+    @Test
+    fun buildUvMatrixAspectCorrectedRotationPreservesPhysicalDistances() {
+        val aspect = 16f / 9f
+        val m =
+            ClipTransformMath.buildUvMatrix(
+                ResolvedClipTransform(rotationZDeg = 90f),
+                aspectRatio = aspect,
+            )
+        // Physical vector (0.5*aspect, 0) rotates to (0, -0.5*aspect) in UV.
+        assertNear(0.5f, 0.5f - 0.5f * aspect, apply(m, 1f, 0.5f))
+        // Physical vector (0, 0.5) rotates to (0.5, 0) i.e. 0.5/aspect in UV x.
+        assertNear(0.5f + 0.5f / aspect, 0.5f, apply(m, 0.5f, 1f))
+        assertNear(0.5f, 0.5f, apply(m, 0.5f, 0.5f))
+
+        // Zero shear: physical distance between the two points above is preserved.
+        val p1 = apply(m, 1f, 0.5f)
+        val p2 = apply(m, 0.5f, 1f)
+
+        fun physicalDistance(
+            a: Pair<Float, Float>,
+            b: Pair<Float, Float>,
+        ): Float {
+            val dx = (b.first - a.first) * aspect
+            val dy = b.second - a.second
+            return kotlin.math.sqrt(dx * dx + dy * dy)
+        }
+        val before = physicalDistance(1f to 0.5f, 0.5f to 1f)
+        val after = physicalDistance(p1, p2)
+        assertTrue(abs(before - after) < 1e-4f, "physical distance $before vs $after")
+    }
+
+    @Test
+    fun buildUvMatrixMultiTileCentersOnCompositionPivot() {
+        // Tile covering the bottom-right quadrant of the composition:
+        // local (0,0) is the composition centre (0.5, 0.5) in full UV.
+        val m =
+            ClipTransformMath.buildUvMatrix(
+                ResolvedClipTransform(scaleX = 2f, scaleY = 2f),
+                tileOffsetX = 0.5f,
+                tileOffsetY = 0.5f,
+                tileScaleX = 0.5f,
+                tileScaleY = 0.5f,
+            )
+        // Composition centre is the pivot: it maps to itself in tile UV.
+        assertNear(0f, 0f, apply(m, 0f, 0f))
+        // Full (1,1) -> inverse-scale around (0.5,0.5) -> full (0.75,0.75)
+        // -> tile-local ((0.75-0.5)/0.5, ...) = (0.5, 0.5).
+        assertNear(0.5f, 0.5f, apply(m, 1f, 1f))
+        assertNear(0.5f, 0f, apply(m, 1f, 0f))
+        assertNear(0f, 0.5f, apply(m, 0f, 1f))
+        // Tile identity round-trips when the clip transform is identity.
+        val identityTile =
+            ClipTransformMath.buildUvMatrix(
+                ResolvedClipTransform(),
+                tileOffsetX = 0.25f,
+                tileOffsetY = 0.5f,
+                tileScaleX = 0.25f,
+                tileScaleY = 0.5f,
+            )
+        assertNear(0.3f, 0.7f, apply(identityTile, 0.3f, 0.7f))
     }
 
     @Test
@@ -180,6 +253,40 @@ class ClipTransformMathTest {
         val resolved = ClipTransformMath.resolveTransform(TransformBlock(), overrides, "clip1")
         assertFloatNear(2f, resolved.scaleX)
         assertFloatNear(2f, resolved.scaleY)
+    }
+
+    @Test
+    fun committingScaleZTwiceDoesNotRunAwayExponentially() {
+        val overrides =
+            TransientOverrideMap.of(
+                mapOf(OverrideKey("clip1", "transform.scale.z") to 2f),
+            )
+        val first = ClipTransformMath.applyCommittedOverrides(TransformBlock(), overrides, "clip1")
+        assertEquals(Vec3(1f, 1f, 2f), first.scale)
+        // Committing the same scale.z a second time must keep Vec3(1,1,2):
+        // scale.z is stored independently, never baked into scale.x/y.
+        val second = ClipTransformMath.applyCommittedOverrides(first, overrides, "clip1")
+        assertEquals(Vec3(1f, 1f, 2f), second.scale)
+
+        val resolved = ClipTransformMath.resolveTransform(second, TransientOverrideMap.EMPTY, "clip1")
+        assertFloatNear(2f, resolved.scaleX)
+        assertFloatNear(2f, resolved.scaleY)
+    }
+
+    @Test
+    fun applyCommittedOverridesStoresScaleAxesIndependently() {
+        val base = TransformBlock(scale = Vec3(1f, 1f, 3f))
+        val committed =
+            TransientOverrideMap.of(
+                mapOf(OverrideKey("clip1", "transform.scale.x") to 2f),
+            )
+        val updated = ClipTransformMath.applyCommittedOverrides(base, committed, "clip1")
+        // scale.x committed independently; stored scale.z stays 3 and is only
+        // applied to the resolved output (2 * 3), not rewritten into scale.x.
+        assertEquals(Vec3(2f, 1f, 3f), updated.scale)
+        val resolved = ClipTransformMath.resolveTransform(updated, TransientOverrideMap.EMPTY, "clip1")
+        assertFloatNear(6f, resolved.scaleX)
+        assertFloatNear(3f, resolved.scaleY)
     }
 
     @Test

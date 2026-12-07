@@ -427,7 +427,14 @@ class DagRenderExecutor(
                     out.framebufferId,
                     ctx.roiWidth,
                     ctx.roiHeight,
-                    ClipTransformMath.buildUvMatrix(resolved),
+                    ClipTransformMath.buildUvMatrix(
+                        resolved,
+                        aspectRatio = ctx.viewportWidth.toFloat() / ctx.viewportHeight.toFloat().coerceAtLeast(1f),
+                        tileOffsetX = ctx.offsetX,
+                        tileOffsetY = ctx.offsetY,
+                        tileScaleX = if (ctx.scaleX > 0f) ctx.scaleX else 1f,
+                        tileScaleY = if (ctx.scaleY > 0f) ctx.scaleY else 1f,
+                    ),
                 )
                 adoptOutput(ctx, out)
                 checkGl("clip-transform")
