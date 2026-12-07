@@ -1,0 +1,16 @@
+{
+  "entries": [
+    {
+      "rule": "write_only_volatile",
+      "file": "engine-render/src/main/kotlin/com/kinetix3d/render/RenderThread.kt",
+      "symbol": "onionSkinConfig",
+      "reason": "Read via ticket.onionSkinConfig populated by KinetixRenderView.postDemoTicket()"
+    },
+    {
+      "rule": "write_only_volatile",
+      "file": "engine-render/src/main/kotlin/com/kinetix3d/render/RenderThread.kt",
+      "symbol": "loupeSpec",
+      "reason": "Read via ticket.loupeSpec populated by KinetixRenderView.postDemoTicket()"
+    }
+  ]
+}
