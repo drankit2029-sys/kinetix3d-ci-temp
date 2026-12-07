@@ -52,6 +52,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.isCtrlPressed
@@ -66,6 +67,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
 import com.kinetix3d.evaluator.KeyframeEvaluator
 import com.kinetix3d.media.ProxyDecisionPolicy
 import com.kinetix3d.media.ScheduledClip
@@ -99,6 +101,7 @@ import com.kinetix3d.ui.theme.InkPrimary
 import com.kinetix3d.ui.theme.InkSecondary
 import com.kinetix3d.ui.theme.KinetixAmber
 import com.kinetix3d.ui.theme.KinetixCyan
+import com.kinetix3d.ui.theme.ObsidianCanvas
 import com.kinetix3d.ui.theme.ObsidianCard
 import com.kinetix3d.ui.theme.ObsidianDialog
 import com.kinetix3d.ui.theme.ObsidianHairline
@@ -408,10 +411,10 @@ internal fun StudioSidePanel(
     rangeStartUs: Long,
     rangeEndUs: Long,
     rangeDurationUs: Long,
-    originalSourcePath: String?,
-    activeSourcePath: String?,
-    overlaySourcePath: String?,
-    overlayClip: TimelineClipUi?,
+    originalSourcePathProvider: () -> String?,
+    activeSourcePathProvider: () -> String?,
+    overlaySourcePathProvider: () -> String?,
+    overlayClipProvider: () -> TimelineClipUi?,
     effectiveNodeGraph: NodeGraph = holder.nodeGraph.nodeStudioGraphState.value ?: demoClipGraph(),
 ) {
     val timeline = holder.timeline
@@ -589,8 +592,8 @@ internal fun StudioSidePanel(
                         val startQuickExport: () -> Unit = {
                             val path =
                                 ProxyDecisionPolicy.exportSource(
-                                    originalSourcePath.orEmpty(),
-                                    activeSourcePath,
+                                    originalSourcePathProvider().orEmpty(),
+                                    activeSourcePathProvider(),
                                 )
                             val isImage =
                                 path.endsWith(".png", true) ||
@@ -608,13 +611,13 @@ internal fun StudioSidePanel(
                                         effects = selectedEffects,
                                         overlayPath =
                                             if (selectedEffects == listOf("composite")) {
-                                                overlaySourcePath
+                                                overlaySourcePathProvider()
                                             } else {
                                                 null
                                             },
                                         overlayPtsOffsetUs =
                                             if (selectedEffects == listOf("composite")) {
-                                                overlayClip?.let { it.sourceInUs - it.startUs } ?: 0L
+                                                overlayClipProvider()?.let { it.sourceInUs - it.startUs } ?: 0L
                                             } else {
                                                 0L
                                             },
@@ -930,31 +933,49 @@ internal fun StudioTimelineDeck(
 ) {
     // swappable Timeline | Trackpad | Curve lower deck inside timelineSlot;
     // PlaybackClock hoisted, so swapping never halts playback; 52.dp bottomDockSlot preserved.
+    // TASK-007I-C §1.4: TimelinePanel and OmniTrackpadDeck stay warm-mounted in
+    // this persistent Box (neither reads playheadUsState in composition, so
+    // KinetixRecomp == 0 across deck switches); Curve mounts lazily when
+    // selected. Switching tabs is a zIndex/alpha composite, not a cold compose.
+    val activeTab = holder.lowerDeckTabState.intValue
     Column(modifier = modifier) {
         ObsidianSegmentedBar(
             items = listOf("Timeline", "Trackpad", "Curve"),
-            selectedIndex = holder.lowerDeckTabState.intValue,
+            selectedIndex = activeTab,
             onSelect = { holder.lowerDeckTabState.intValue = it },
             minTouchTarget = minTouchTarget,
             modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
         )
-        when (holder.lowerDeckTabState.intValue) {
-            LOWER_DECK_TIMELINE -> {
-                timelinePanel(Modifier.weight(1f).clip(RoundedCornerShape(12.dp)))
+        Box(Modifier.weight(1f)) {
+            Box(
+                Modifier
+                    .matchParentSize()
+                    .zIndex(if (activeTab == LOWER_DECK_TIMELINE) 1f else 0f)
+                    .graphicsLayer { alpha = if (activeTab == LOWER_DECK_TIMELINE) 1f else 0f }
+                    .background(ObsidianCanvas)
+                    .warmPaneTouchBlock(activeTab == LOWER_DECK_TIMELINE),
+            ) {
+                timelinePanel(Modifier.fillMaxSize().clip(RoundedCornerShape(12.dp)))
             }
-
-            LOWER_DECK_TRACKPAD -> {
-                val clipId = holder.selectedClipIdState.value ?: activeClipProvider()?.clipId ?: ""
-                val activeTransform =
-                    holder.timeline.demoState
-                        .activeComposition()
-                        .clips[clipId]
-                        ?.transform ?: TransformBlock()
+            val trackpadClipId = holder.selectedClipIdState.value ?: activeClipProvider()?.clipId ?: ""
+            val trackpadTransform =
+                holder.timeline.demoState
+                    .activeComposition()
+                    .clips[trackpadClipId]
+                    ?.transform ?: TransformBlock()
+            Box(
+                Modifier
+                    .matchParentSize()
+                    .zIndex(if (activeTab == LOWER_DECK_TRACKPAD) 1f else 0f)
+                    .graphicsLayer { alpha = if (activeTab == LOWER_DECK_TRACKPAD) 1f else 0f }
+                    .background(ObsidianCanvas)
+                    .warmPaneTouchBlock(activeTab == LOWER_DECK_TRACKPAD),
+            ) {
                 OmniTrackpadDeck(
-                    modifier = Modifier.weight(1f).padding(8.dp),
-                    targetId = clipId,
+                    modifier = Modifier.fillMaxSize().padding(8.dp),
+                    targetId = trackpadClipId,
                     transientMutationManager = holder.nodeGraph.transientMutationManager,
-                    initialTransform = activeTransform,
+                    initialTransform = trackpadTransform,
                     onCommitOverrides = { committed ->
                         val commitClipId =
                             holder.selectedClipIdState.value ?: activeClipProvider()?.clipId ?: ""
@@ -972,14 +993,21 @@ internal fun StudioTimelineDeck(
                     onTextInputOrModalActiveChange = { holder.precisionPillActiveState.value = it },
                 )
             }
-
-            else -> {
-                StudioCurveEditorHost(
-                    modifier = Modifier.weight(1f).padding(8.dp),
-                    holder = holder,
-                    effectiveNodeGraph = effectiveNodeGraph,
-                    activeClipProvider = activeClipProvider,
-                )
+            if (activeTab == LOWER_DECK_CURVE) {
+                Box(
+                    Modifier
+                        .matchParentSize()
+                        .zIndex(1f)
+                        .background(ObsidianCanvas)
+                        .warmPaneTouchBlock(true),
+                ) {
+                    StudioCurveEditorHost(
+                        modifier = Modifier.fillMaxSize().padding(8.dp),
+                        holder = holder,
+                        effectiveNodeGraph = effectiveNodeGraph,
+                        activeClipProvider = activeClipProvider,
+                    )
+                }
             }
         }
     }
@@ -1192,7 +1220,7 @@ internal fun StudioDialogHost(
     projects: List<ProjectSummary>,
     exportStateFlow: StateFlow<ExportState>,
     layoutMode: StudioLayoutMode,
-    activeSourcePath: String?,
+    activeSourcePathProvider: () -> String?,
     rangeDurationUs: Long,
     effectiveNodeGraph: NodeGraph,
     deviceProfile: DeviceCapabilityProfile?,
@@ -1836,7 +1864,7 @@ internal fun StudioDialogHost(
         holder = holder,
         exportStateFlow = exportStateFlow,
         layoutMode = layoutMode,
-        activeSourcePath = activeSourcePath,
+        activeSourcePathProvider = activeSourcePathProvider,
         rangeDurationUs = rangeDurationUs,
         effectiveNodeGraph = effectiveNodeGraph,
         deviceProfile = deviceProfile,
@@ -1852,7 +1880,7 @@ internal fun StudioOverlaySheets(
     holder: StudioStateHolder,
     exportStateFlow: StateFlow<ExportState>,
     layoutMode: StudioLayoutMode,
-    activeSourcePath: String?,
+    activeSourcePathProvider: () -> String?,
     rangeDurationUs: Long,
     effectiveNodeGraph: NodeGraph,
     deviceProfile: DeviceCapabilityProfile?,
@@ -1892,7 +1920,7 @@ internal fun StudioOverlaySheets(
         visible = export.showExportSheetState.value,
         layoutMode = layoutMode,
         projectId = timeline.demoState.projectId,
-        sourcePath = activeSourcePath.orEmpty(),
+        sourcePath = activeSourcePathProvider().orEmpty(),
         effects = nodeGraph.selectedEffectsState.value,
         durationUs = rangeDurationUs,
         width = export.exportWidthState.intValue,

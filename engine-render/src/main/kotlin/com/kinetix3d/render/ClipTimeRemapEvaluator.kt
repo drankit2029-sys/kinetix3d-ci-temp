@@ -9,8 +9,33 @@ package com.kinetix3d.render
 
 import com.kinetix3d.evaluator.SpeedRampIntegrator
 import com.kinetix3d.model.ClipNode
+import com.kinetix3d.model.CompositionGraph
 import com.kinetix3d.model.KeyframeCurve
 import com.kinetix3d.model.TimeRemapSpec
+import com.kinetix3d.model.TrackType
+import com.kinetix3d.model.VideoClipPayload
+
+/**
+ * Selects the base video clip driving the preview source: only
+ * [VideoClipPayload] clips on VIDEO tracks qualify, so a V2 text/overlay clip
+ * (e.g. "Title" 2s..6s) can never hijack the V1 base video source. Prefers the
+ * V1 clip covering [playheadUs], then any covering base clip, then falls back
+ * to the first V1 / first base clip so scrubbing never drops to an empty source.
+ */
+internal fun selectBaseVideoClip(
+    comp: CompositionGraph,
+    playheadUs: Long,
+): ClipNode? {
+    val baseVideoClips =
+        comp.clips.values.filter {
+            it.payload is VideoClipPayload && comp.trackById(it.trackId)?.type == TrackType.VIDEO
+        }
+    val v1Clips = baseVideoClips.filter { it.trackId == "V1" }
+    return v1Clips.firstOrNull { playheadUs in it.timelineInUs until it.timelineOutUs }
+        ?: baseVideoClips.firstOrNull { playheadUs in it.timelineInUs until it.timelineOutUs }
+        ?: v1Clips.firstOrNull()
+        ?: baseVideoClips.firstOrNull()
+}
 
 object ClipTimeRemapEvaluator {
     /**

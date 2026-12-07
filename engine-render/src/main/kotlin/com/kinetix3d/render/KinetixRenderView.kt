@@ -18,7 +18,6 @@ import com.kinetix3d.model.DeviceCapabilityProfile
 import com.kinetix3d.model.GpuCodecQuirks
 import com.kinetix3d.model.NodeGraph
 import com.kinetix3d.model.ProjectState
-import com.kinetix3d.model.TrackType
 import com.kinetix3d.model.TransformBlock
 import com.kinetix3d.model.TransientOverrideMap
 import com.kinetix3d.render.glsl.GlslError
@@ -229,11 +228,7 @@ class KinetixRenderView
             ticketPosted = true
             val state = projectState ?: demoState()
             val comp = state.activeComposition()
-            val videoClips =
-                comp.clips.values.filter { comp.trackById(it.trackId)?.type == TrackType.VIDEO }
-            val activeClip =
-                videoClips.firstOrNull { playheadUs in it.timelineInUs until it.timelineOutUs }
-                    ?: videoClips.firstOrNull()
+            val activeClip = selectBaseVideoClip(comp, playheadUs)
             val remappedPtsUs =
                 if (activeClip != null) {
                     ClipTimeRemapEvaluator.evaluateSourcePtsUs(activeClip, playheadUs)

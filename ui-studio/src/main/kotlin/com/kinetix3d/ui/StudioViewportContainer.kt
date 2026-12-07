@@ -75,6 +75,7 @@ import com.kinetix3d.ui.theme.ObsidianSegmentedBar
 import com.kinetix3d.ui.theme.PreviewTelemetryPill
 import com.kinetix3d.ui.theme.StudioIcons
 import com.kinetix3d.ui.theme.sanitizeTelemetryDisplayName
+import kotlinx.coroutines.flow.distinctUntilChanged
 import java.io.File
 import java.util.Locale
 import kotlin.math.roundToInt
@@ -109,7 +110,7 @@ internal fun StudioPreviewPane(
 internal fun StudioViewportContainer(
     holder: StudioStateHolder,
     decoderPool: DecoderPool?,
-    activeSourcePath: String?,
+    activeSourcePathProvider: () -> String?,
     activeCompareNodeId: String?,
     effectiveNodeGraph: NodeGraph,
     mediaError: String?,
@@ -118,6 +119,9 @@ internal fun StudioViewportContainer(
     onRelinkMedia: () -> Unit = {},
     onClearBrokenSource: () -> Unit = {},
 ) {
+    // Leaf read (TASK-007I-C §1.2): the root passes a provider so playhead-
+    // derived path changes never recompose KinetixStudioApp.
+    val activeSourcePath = activeSourcePathProvider()
     val previewVisibleState = holder.previewVisibleState
     val previewBoundsState = holder.previewBoundsState
     val previewFullscreen = holder.previewFullscreenState.value
@@ -702,10 +706,13 @@ internal fun StudioTopBar(
 internal fun StudioTelemetryBar(
     modifier: Modifier,
     holder: StudioStateHolder,
-    originalSourcePath: String?,
-    activeSourcePath: String?,
+    originalSourcePathProvider: () -> String?,
+    activeSourcePathProvider: () -> String?,
     minTouchTarget: Dp,
 ) {
+    // Leaf reads (TASK-007I-C §1.2): providers keep the root recomposition-free.
+    val originalSourcePath = originalSourcePathProvider()
+    val activeSourcePath = activeSourcePathProvider()
     val renderStatsState = holder.renderStatsState
     Row(
         modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
@@ -777,6 +784,13 @@ private data class PlaybackPushState(
     val playing: Boolean,
 )
 
+/** Overlay-source snapshot pushed to the render view (TASK-007I-C §1.2). */
+private data class OverlaySourcePushState(
+    val compositeSelected: Boolean,
+    val hasOverlayClip: Boolean,
+    val overlaySourcePath: String?,
+)
+
 /**
  * Render-view wiring effects (GLSL diagnostics, project/playback push). Extracted
  * verbatim from KinetixStudioApp so the root stays a thin composition.
@@ -788,17 +802,21 @@ internal fun StudioRenderViewEffects(
     effectiveNodeGraph: NodeGraph,
     previewScale: Float,
     activeCompareNodeId: String?,
-    activeSourcePath: String?,
-    overlayClip: TimelineClipUi?,
-    overlaySourcePath: String?,
+    activeSourcePathProvider: () -> String?,
+    overlayClipProvider: () -> TimelineClipUi?,
+    overlaySourcePathProvider: () -> String?,
 ) {
     val renderView = holder.renderViewState.value
     val playheadUsState = holder.playheadUsState
     val splitFractionState = holder.splitFractionState
-    val selectedEffects = holder.nodeGraph.selectedEffectsState.value
     val onionSkinEnabled = holder.onionSkinEnabledState.value
-    val currentOverlayClip by rememberUpdatedState(overlayClip)
-    val currentIsPlaying by rememberUpdatedState(holder.playback.isPlayingState.value)
+    // TASK-007I-C §1.2: providers are read ONLY inside snapshotFlow collectors
+    // below (setSourcePath / setOverlaySourcePath / setPlaybackState), never
+    // in this composable's body, so playhead-derived changes cannot
+    // recompose the studio root.
+    val currentActiveSourcePathProvider by rememberUpdatedState(activeSourcePathProvider)
+    val currentOverlayClipProvider by rememberUpdatedState(overlayClipProvider)
+    val currentOverlaySourcePathProvider by rememberUpdatedState(overlaySourcePathProvider)
 
     LaunchedEffect(renderView) {
         val view = renderView ?: return@LaunchedEffect
@@ -825,32 +843,42 @@ internal fun StudioRenderViewEffects(
             splitFraction = splitFractionState.floatValue,
         )
     }
-    LaunchedEffect(renderView, activeSourcePath) {
+    LaunchedEffect(renderView) {
         val view = renderView ?: return@LaunchedEffect
-        view.setSourcePath(activeSourcePath)
+        snapshotFlow { currentActiveSourcePathProvider() }.distinctUntilChanged().collect { path ->
+            view.setSourcePath(path)
+        }
     }
     LaunchedEffect(renderView, onionSkinEnabled) {
         renderView?.setOnionSkinConfig(OnionSkinConfig(enabled = onionSkinEnabled))
     }
-    LaunchedEffect(renderView, selectedEffects, overlayClip, overlaySourcePath) {
+    LaunchedEffect(renderView) {
         val view = renderView ?: return@LaunchedEffect
-        view.setOverlaySourcePath(
-            if (selectedEffects == listOf("composite") && overlayClip != null) {
-                overlaySourcePath
-            } else {
-                null
-            },
-        )
+        snapshotFlow {
+            OverlaySourcePushState(
+                compositeSelected = holder.nodeGraph.selectedEffectsState.value == listOf("composite"),
+                hasOverlayClip = currentOverlayClipProvider() != null,
+                overlaySourcePath = currentOverlaySourcePathProvider(),
+            )
+        }.distinctUntilChanged().collect { push ->
+            view.setOverlaySourcePath(
+                if (push.compositeSelected && push.hasOverlayClip) {
+                    push.overlaySourcePath
+                } else {
+                    null
+                },
+            )
+        }
     }
     LaunchedEffect(renderView) {
         val view = renderView ?: return@LaunchedEffect
         snapshotFlow {
             val pts = playheadUsState.longValue
             val overlayPts =
-                currentOverlayClip?.let { clip ->
+                currentOverlayClipProvider()?.let { clip ->
                     clip.sourceInUs + (pts - clip.startUs)
                 } ?: 0L
-            PlaybackPushState(pts, overlayPts, currentIsPlaying)
+            PlaybackPushState(pts, overlayPts, holder.playback.isPlayingState.value)
         }.collect { state ->
             view.setPlaybackState(state.playheadUs, state.overlayPtsUs, state.playing)
         }

@@ -101,6 +101,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -311,7 +312,10 @@ fun KinetixStudioApp(
                     if (track.type != "VIDEO") {
                         null
                     } else {
-                        track.clips.map { clip ->
+                        // TASK-007I-C §1.1: only base VideoClipPayload clips
+                        // (isVideo) are scheduled; V2 text/overlay clips such
+                        // as "Title" must never flip the active decoder clip.
+                        track.clips.filter { it.isVideo }.map { clip ->
                             com.kinetix3d.media.ScheduledClip(
                                 clipId = clip.id,
                                 trackId = track.name,
@@ -333,30 +337,56 @@ fun KinetixStudioApp(
     val currentPlayheadUsProvider by rememberUpdatedState(playheadUsProvider)
     val currentAudioPositionUsProvider by rememberUpdatedState(audioPositionUsProvider)
     val decoderPoolManager = remember { DecoderPoolManager(maxDecoders = 4) }
-    val activeClip by
+    // TASK-007I-C §1.2: playhead-derived values stay behind State objects and
+    // are NEVER read (no `by` delegation, no `.value`) in this root body, so a
+    // V2 overlay boundary crossing cannot recompose KinetixStudioApp
+    // (recomp_KinetixStudioApp_count == 0). Leaf consumers read them through
+    // the provider lambdas below or StudioRenderViewEffects snapshotFlows.
+    val activeClipState =
         remember(scheduledClips) {
             derivedStateOf {
                 decoderPoolManager.activeClip(playheadUsState.longValue, scheduledClips)
             }
         }
-    val originalSourcePath =
-        activeClip?.sourcePath?.takeIf { it.isNotBlank() } ?: activeMediaPath
-    var verifiedProxyBySource by media.verifiedProxyBySourceState
+    val originalSourcePathState =
+        remember(activeClipState) {
+            derivedStateOf {
+                activeClipState.value?.sourcePath?.takeIf { it.isNotBlank() }
+                    ?: media.activeMediaPathState.value
+            }
+        }
     // Each clip resolves its own proxy; a proxy for one asset must never be
     // applied to a different clip on the timeline.
-    val activeSourcePath =
-        originalSourcePath?.let { verifiedProxyBySource[it] } ?: originalSourcePath
-    val overlayTrack = timelineProject.tracks.firstOrNull { it.name == "V2" && it.type == "VIDEO" }
-    val overlayClip by
-        remember(overlayTrack) {
+    val activeSourcePathState =
+        remember(originalSourcePathState) {
             derivedStateOf {
-                overlayTrack?.clips?.firstOrNull {
-                    playheadUsState.longValue >= it.startUs && playheadUsState.longValue < it.startUs + it.durationUs
+                val originalPath = originalSourcePathState.value
+                originalPath?.let { media.verifiedProxyBySourceState.value[it] } ?: originalPath
+            }
+        }
+    val overlayClipState =
+        remember(timelineProject) {
+            derivedStateOf {
+                val v2OverlayTrack =
+                    timelineProject.tracks.firstOrNull { it.name == "V2" && it.type == "VIDEO" }
+                v2OverlayTrack?.clips?.firstOrNull {
+                    playheadUsState.longValue >= it.startUs &&
+                        playheadUsState.longValue < it.startUs + it.durationUs
                 }
             }
         }
-    val overlaySourcePath =
-        overlayClip?.assetId?.let { assetPaths[it] } ?: activeMediaPath
+    val overlaySourcePathState =
+        remember(overlayClipState, assetPaths) {
+            derivedStateOf {
+                overlayClipState.value?.assetId?.let { assetPaths[it] }
+                    ?: media.activeMediaPathState.value
+            }
+        }
+    val activeClipProvider: () -> ScheduledClip? = { activeClipState.value }
+    val originalSourcePathProvider: () -> String? = { originalSourcePathState.value }
+    val activeSourcePathProvider: () -> String? = { activeSourcePathState.value }
+    val overlayClipProvider: () -> TimelineClipUi? = { overlayClipState.value }
+    val overlaySourcePathProvider: () -> String? = { overlaySourcePathState.value }
     val focusRequester = remember { FocusRequester() }
 
     LaunchedEffect(exportStateFlow) {
@@ -468,7 +498,7 @@ fun KinetixStudioApp(
         // that were upserted by a since-undone inspector commit.
         timeline.onUndoRedo = { restored ->
             val comp = restored.activeComposition()
-            val clipId = holder.selectedClipIdState.value ?: activeClip?.clipId
+            val clipId = holder.selectedClipIdState.value ?: activeClipState.value?.clipId
             val restoredClip =
                 clipId?.let { comp.clips[it] }
                     ?: comp.clips.values.firstOrNull { comp.trackById(it.trackId)?.type == TrackType.VIDEO }
@@ -557,9 +587,8 @@ fun KinetixStudioApp(
             withFrameNanos { }
         }
     }
-    LaunchedEffect(renderView, activeSourcePath) {
-        renderView?.setSourcePath(activeSourcePath)
-    }
+    // TASK-007I-C §1.2: the setSourcePath push lives in StudioRenderViewEffects'
+    // snapshotFlow collector; the duplicate root effect was removed.
     // Live quirk/kill-switch updates propagate down to the GL render thread.
     LaunchedEffect(renderView, quirks) {
         renderView?.setQuirks(quirks)
@@ -581,9 +610,16 @@ fun KinetixStudioApp(
         }
     }
     // Audio always comes from the original clip; the proxy is video-only.
-    DisposableEffect(originalSourcePath) {
-        playback.openAudioSource(originalSourcePath)?.setEq(eqLowDb, eqMidDb, eqHighDb)
-        onDispose { playback.closeAudioSource() }
+    // TASK-007I-C §1.2: snapshotFlow collector (zero root-body state reads).
+    LaunchedEffect(Unit) {
+        try {
+            snapshotFlow { originalSourcePathState.value }.distinctUntilChanged().collect { path ->
+                playback.closeAudioSource()
+                playback.openAudioSource(path)?.setEq(eqLowDb, eqMidDb, eqHighDb)
+            }
+        } finally {
+            playback.closeAudioSource()
+        }
     }
     // Proxy workers outlive source swaps; only cancel on teardown or explicit replacement.
     DisposableEffect(Unit) {
@@ -664,17 +700,17 @@ fun KinetixStudioApp(
         effectiveNodeGraph = effectiveNodeGraph,
         previewScale = previewScale,
         activeCompareNodeId = activeCompareNodeId,
-        activeSourcePath = activeSourcePath,
-        overlayClip = overlayClip,
-        overlaySourcePath = overlaySourcePath,
+        activeSourcePathProvider = activeSourcePathProvider,
+        overlayClipProvider = overlayClipProvider,
+        overlaySourcePathProvider = overlaySourcePathProvider,
     )
 
     StudioDebugAutomationEffect(
         holder = holder,
         debugAutomation = debugAutomation,
         effectiveNodeGraph = effectiveNodeGraph,
-        overlayClipProvider = { overlayClip },
-        overlaySourcePathProvider = { overlaySourcePath },
+        overlayClipProvider = overlayClipProvider,
+        overlaySourcePathProvider = overlaySourcePathProvider,
     )
 
     KinetixTheme {
@@ -724,7 +760,7 @@ fun KinetixStudioApp(
                                     mod,
                                     holder,
                                     minTouchTarget,
-                                    { activeClip },
+                                    activeClipProvider,
                                     effectiveNodeGraph = effectiveNodeGraph,
                                 ) { panelMod ->
                                     StudioTimelinePanel(
@@ -768,19 +804,25 @@ fun KinetixStudioApp(
                                 renderGuard = renderGuard,
                                 exportStateFlow = exportStateFlow,
                                 minTouchTarget = minTouchTarget,
-                                activeClipProvider = { activeClip },
+                                activeClipProvider = activeClipProvider,
                                 rangeStartUs = rangeStartUs,
                                 rangeEndUs = rangeEndUs,
                                 rangeDurationUs = rangeDurationUs,
-                                originalSourcePath = originalSourcePath,
-                                activeSourcePath = activeSourcePath,
-                                overlaySourcePath = overlaySourcePath,
-                                overlayClip = overlayClip,
+                                originalSourcePathProvider = originalSourcePathProvider,
+                                activeSourcePathProvider = activeSourcePathProvider,
+                                overlaySourcePathProvider = overlaySourcePathProvider,
+                                overlayClipProvider = overlayClipProvider,
                                 effectiveNodeGraph = effectiveNodeGraph,
                             )
                         },
                         telemetrySlot = { mod ->
-                            StudioTelemetryBar(mod, holder, originalSourcePath, activeSourcePath, minTouchTarget)
+                            StudioTelemetryBar(
+                                mod,
+                                holder,
+                                originalSourcePathProvider,
+                                activeSourcePathProvider,
+                                minTouchTarget,
+                            )
                         },
                         bottomSheetSlot = {
                             StudioBottomSheetHost(holder) {
@@ -793,14 +835,14 @@ fun KinetixStudioApp(
                                     renderGuard = renderGuard,
                                     exportStateFlow = exportStateFlow,
                                     minTouchTarget = minTouchTarget,
-                                    activeClipProvider = { activeClip },
+                                    activeClipProvider = activeClipProvider,
                                     rangeStartUs = rangeStartUs,
                                     rangeEndUs = rangeEndUs,
                                     rangeDurationUs = rangeDurationUs,
-                                    originalSourcePath = originalSourcePath,
-                                    activeSourcePath = activeSourcePath,
-                                    overlaySourcePath = overlaySourcePath,
-                                    overlayClip = overlayClip,
+                                    originalSourcePathProvider = originalSourcePathProvider,
+                                    activeSourcePathProvider = activeSourcePathProvider,
+                                    overlaySourcePathProvider = overlaySourcePathProvider,
+                                    overlayClipProvider = overlayClipProvider,
                                     effectiveNodeGraph = effectiveNodeGraph,
                                 )
                             }
@@ -831,7 +873,7 @@ fun KinetixStudioApp(
                                 onNodeMoved = { id, pos -> nodeGraph.moveNode(effectiveNodeGraph, id, pos) },
                             )
                         },
-                        bottomDockSlot = { mod -> StudioBottomDock(mod, holder) { activeClip } },
+                        bottomDockSlot = { mod -> StudioBottomDock(mod, holder, activeClipProvider) },
                         mediaPoolSlot = { mod -> StudioMediaPoolSlot(mod, holder, minTouchTarget) },
                     )
                 }
@@ -839,7 +881,7 @@ fun KinetixStudioApp(
                 StudioViewportContainer(
                     holder = holder,
                     decoderPool = decoderPool,
-                    activeSourcePath = activeSourcePath,
+                    activeSourcePathProvider = activeSourcePathProvider,
                     activeCompareNodeId = activeCompareNodeId,
                     effectiveNodeGraph = effectiveNodeGraph,
                     mediaError = mediaError,
@@ -847,7 +889,7 @@ fun KinetixStudioApp(
                     onRegisterRenderView = onRegisterRenderView,
                     onRelinkMedia = { media.launchImport() },
                     onClearBrokenSource = {
-                        media.clearBrokenSource(activeSourcePath)
+                        media.clearBrokenSource(activeSourcePathState.value)
                         renderView?.setSourcePath(null)
                     },
                 )
@@ -857,7 +899,7 @@ fun KinetixStudioApp(
                     projects = projects,
                     exportStateFlow = exportStateFlow,
                     layoutMode = classifyStudioLayout(configuration.screenWidthDp, configuration.screenHeightDp),
-                    activeSourcePath = activeSourcePath,
+                    activeSourcePathProvider = activeSourcePathProvider,
                     rangeDurationUs = rangeDurationUs,
                     effectiveNodeGraph = effectiveNodeGraph,
                     deviceProfile = deviceProfile,
