@@ -56,12 +56,12 @@ class AsyncPtsIndexBuilder(
 
                 val syncPts = ArrayList<Long>()
                 var sampleCount = 0
-                var maxSampleTimeUs = 0L
+                var lastSampleTimeUs = 0L
                 var samplesSinceCheck = 0
                 while (extractor.sampleTime >= 0L) {
                     val ts = extractor.sampleTime
                     sampleCount++
-                    if (ts > maxSampleTimeUs) maxSampleTimeUs = ts
+                    lastSampleTimeUs = ts
                     if ((extractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) syncPts.add(ts)
                     if (samplesSinceCheck++ % 64 == 0) currentCoroutineContext().ensureActive()
                     if (!extractor.advance()) break
@@ -70,7 +70,7 @@ class AsyncPtsIndexBuilder(
 
                 val index =
                     PtsIndex(
-                        durationUs = maxOf(formatDurationUs, maxSampleTimeUs),
+                        durationUs = maxOf(formatDurationUs, lastSampleTimeUs),
                         sampleCount = sampleCount,
                         syncPtsUs = syncPts.toLongArray(),
                     )
