@@ -1500,6 +1500,23 @@ internal fun StudioDialogHost(
                             )
                         }
                     }
+                    Button(
+                        onClick = {
+                            holder.showProjectsState.value = false
+                            holder.showStarterTemplatesState.value = true
+                        },
+                        modifier =
+                            Modifier
+                                .fillMaxWidth()
+                                .defaultMinSize(minHeight = 44.dp),
+                        colors =
+                            ButtonDefaults.buttonColors(
+                                containerColor = ObsidianCard,
+                                contentColor = KinetixCyan,
+                            ),
+                    ) {
+                        Text("Starter Templates")
+                    }
                 }
             },
             confirmButton = {
@@ -1799,6 +1816,14 @@ internal fun StudioDialogHost(
         visible = holder.showPrivacySheetState.value,
         onDismiss = { holder.showPrivacySheetState.value = false },
         onShareDiagnostics = onShareDiagnostics,
+    )
+    StarterTemplateGallerySheet(
+        visible = holder.showStarterTemplatesState.value,
+        onSelectTemplate = { template ->
+            nodeGraph.applyPreset(template.buildGraph())
+            holder.showStarterTemplatesState.value = false
+        },
+        onDismiss = { holder.showStarterTemplatesState.value = false },
     )
     StudioOverlaySheets(
         holder = holder,
@@ -2105,7 +2130,9 @@ internal fun Modifier.studioKeyboardShortcuts(
                 holder.nodeGraph.showGlslEditorState.value ||
                 // Phase 7B: preset share card + privacy sheets
                 holder.showPresetShareSheetState.value ||
-                holder.showPrivacySheetState.value
+                holder.showPrivacySheetState.value ||
+                // Phase 7H: cold-start starter templates gallery
+                holder.showStarterTemplatesState.value
         if (isTextInputFocused || hasModalDialog) {
             return@onPreviewKeyEvent false
         }

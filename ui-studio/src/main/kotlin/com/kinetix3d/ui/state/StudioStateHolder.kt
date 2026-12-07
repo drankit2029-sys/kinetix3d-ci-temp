@@ -81,6 +81,7 @@ class StudioStateHolder(
     val textInputFocusedRawState = mutableStateOf(false)
     val showPresetShareSheetState = mutableStateOf(false)
     val showPrivacySheetState = mutableStateOf(false)
+    val showStarterTemplatesState = mutableStateOf(false)
 
     // ---- Timeline range ----
     val inPointUsState = mutableLongStateOf(0L)

@@ -71,6 +71,7 @@ fun ObsidianSegmentedBar(
     modifier: Modifier = Modifier,
     minTouchTarget: Dp = 44.dp,
 ) {
+    val verticalPadding = if (minTouchTarget < 40.dp) 4.dp else 8.dp
     Row(
         modifier =
             modifier
@@ -92,7 +93,7 @@ fun ObsidianSegmentedBar(
                         .clip(RoundedCornerShape(6.dp))
                         .background(bg)
                         .clickable(role = Role.Tab) { onSelect(index) }
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                        .padding(horizontal = 12.dp, vertical = verticalPadding),
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
