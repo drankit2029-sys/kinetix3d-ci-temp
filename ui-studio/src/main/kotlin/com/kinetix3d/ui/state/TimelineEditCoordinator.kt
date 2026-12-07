@@ -13,6 +13,7 @@ import androidx.compose.runtime.mutableStateOf
 import com.kinetix3d.model.ClipNode
 import com.kinetix3d.model.KeyframeCurve
 import com.kinetix3d.model.MediaAssetDescriptor
+import com.kinetix3d.model.NodeGraph
 import com.kinetix3d.model.ProjectEditor
 import com.kinetix3d.model.ProjectState
 import com.kinetix3d.model.TrackType
@@ -43,6 +44,13 @@ class TimelineEditCoordinator(
 
     /** Persistence hook for gestures whose original code only reported failures. */
     var onPersistQuiet: (ProjectState) -> Unit = {}
+
+    /**
+     * Undo/redo restore hook (FIX-004): invoked with the restored state at the
+     * end of both [undo] and [redo] so the Node Studio graph state can be
+     * re-synced (including back to null for an empty restored graph).
+     */
+    var onUndoRedo: (ProjectState) -> Unit = {}
 
     /** Clip-split persistence hook (ProjectStore.recordClipSplit). */
     var onClipSplit: (ProjectState, ClipNode, ClipNode) -> Unit = { _, _, _ -> }
@@ -80,6 +88,7 @@ class TimelineEditCoordinator(
         demoState = previous
         selectedClipIdState.value = null
         onPersist(previous, "undo saved")
+        onUndoRedo(previous)
     }
 
     fun redo() {
@@ -88,6 +97,31 @@ class TimelineEditCoordinator(
         demoState = next
         selectedClipIdState.value = null
         onPersist(next, "redo saved")
+        onUndoRedo(next)
+    }
+
+    /**
+     * Commits a finished inspector gesture's node graph for [clipId] (one Undo
+     * entry + one persist, never per drag frame) through the timeline owner.
+     */
+    fun updateClipNodeGraph(
+        clipId: String,
+        updatedGraph: NodeGraph,
+        status: String,
+    ) {
+        if (clipId.isEmpty()) return
+        val composition = demoState.activeComposition()
+        val clip = composition.clips[clipId] ?: return
+        val updatedComposition =
+            composition.copy(
+                clips = composition.clips.putting(clipId, clip.copy(nodeGraph = updatedGraph)),
+            )
+        val updated =
+            demoState.copy(
+                compositions = demoState.compositions.putting(composition.compositionId, updatedComposition),
+            )
+        applyEdit(updated)
+        onPersist(updated, status)
     }
 
     /**

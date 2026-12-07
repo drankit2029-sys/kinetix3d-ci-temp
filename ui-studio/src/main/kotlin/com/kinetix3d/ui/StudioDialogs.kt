@@ -409,6 +409,7 @@ internal fun StudioSidePanel(
     activeSourcePath: String?,
     overlaySourcePath: String?,
     overlayClip: TimelineClipUi?,
+    effectiveNodeGraph: NodeGraph = holder.nodeGraph.nodeStudioGraphState.value ?: demoClipGraph(),
 ) {
     val timeline = holder.timeline
     val nodeGraph = holder.nodeGraph
@@ -416,6 +417,11 @@ internal fun StudioSidePanel(
     val media = holder.mediaImport
     val renderView = holder.renderViewState.value
     val selectedEffects = nodeGraph.selectedEffectsState.value
+    val isTier3 = deviceProfile?.tier == HardwareTier.TIER_3
+    val stage3dInitial =
+        remember(effectiveNodeGraph) { Stage3DAndParticlesGraphBinding.readStage3DState(effectiveNodeGraph) }
+    val particles3dInitial =
+        remember(effectiveNodeGraph) { Stage3DAndParticlesGraphBinding.readParticles3DState(effectiveNodeGraph) }
     val tabTitles =
         if (showDeckTabs) {
             listOf("FX", "Media", "Export", "Device", "Trackpad", "Curve")
@@ -453,9 +459,54 @@ internal fun StudioSidePanel(
                             compositeBlendModes = COMPOSITE_BLEND_MODES,
                         )
                         // Phase 6D: 3D stage + physics inspectors (host already scrolls).
+                        // FIX-004: live preview upserts the node once (no undo entry)
+                        // and pushes transient overrides; release commits exactly one
+                        // undo + persist entry via updateClipNodeGraph.
                         Stage3DInspectorPanel(
+                            initial = stage3dInitial,
                             layoutMode = layoutMode,
-                            isTier3 = deviceProfile?.tier == HardwareTier.TIER_3,
+                            isTier3 = isTier3,
+                            onStateChange = { next ->
+                                val working =
+                                    if (effectiveNodeGraph.nodes.values.none {
+                                            it.schemaId == Stage3DAndSimSchemas.STAGE3D_ID
+                                        }
+                                    ) {
+                                        val upserted =
+                                            Stage3DAndParticlesGraphBinding.upsertStage3DNode(
+                                                effectiveNodeGraph,
+                                                next,
+                                                isTier3,
+                                            )
+                                        nodeGraph.mutateGraph(effectiveNodeGraph) { upserted }
+                                        upserted
+                                    } else {
+                                        effectiveNodeGraph
+                                    }
+                                val nodeId = Stage3DAndParticlesGraphBinding.findStage3DNodeId(working)
+                                nodeGraph.transientMutationManager.setBatch(
+                                    Stage3DAndParticlesGraphBinding.buildStage3DOverrides(nodeId, next, isTier3),
+                                )
+                                holder.renderViewState.value?.setTransientOverrides(
+                                    nodeGraph.transientMutationManager.snapshot(),
+                                )
+                            },
+                            onStateCommit = { next ->
+                                val updated =
+                                    Stage3DAndParticlesGraphBinding.upsertStage3DNode(
+                                        effectiveNodeGraph,
+                                        next,
+                                        isTier3,
+                                    )
+                                nodeGraph.mutateGraph(effectiveNodeGraph) { updated }
+                                val clipId =
+                                    holder.selectedClipIdState.value ?: activeClipProvider()?.clipId ?: ""
+                                if (clipId.isNotEmpty()) {
+                                    holder.timeline.updateClipNodeGraph(clipId, updated, "stage3d saved")
+                                }
+                                nodeGraph.transientMutationManager.clearAll()
+                                holder.renderViewState.value?.setTransientOverrides(TransientOverrideMap.EMPTY)
+                            },
                             onImportGlb = { media.launchGlbImport() },
                         )
                         media.importedGlbUriState.value?.let { glb ->
@@ -466,8 +517,50 @@ internal fun StudioSidePanel(
                             )
                         }
                         Particles3DPhysicsPanel(
+                            initial = particles3dInitial,
                             layoutMode = layoutMode,
-                            isTier3 = deviceProfile?.tier == HardwareTier.TIER_3,
+                            isTier3 = isTier3,
+                            onStateChange = { next ->
+                                val working =
+                                    if (effectiveNodeGraph.nodes.values.none {
+                                            it.schemaId == Stage3DAndSimSchemas.PARTICLES3D_ID
+                                        }
+                                    ) {
+                                        val upserted =
+                                            Stage3DAndParticlesGraphBinding.upsertParticles3DNode(
+                                                effectiveNodeGraph,
+                                                next,
+                                                isTier3,
+                                            )
+                                        nodeGraph.mutateGraph(effectiveNodeGraph) { upserted }
+                                        upserted
+                                    } else {
+                                        effectiveNodeGraph
+                                    }
+                                val nodeId = Stage3DAndParticlesGraphBinding.findParticles3DNodeId(working)
+                                nodeGraph.transientMutationManager.setBatch(
+                                    Stage3DAndParticlesGraphBinding.buildParticles3DOverrides(nodeId, next, isTier3),
+                                )
+                                holder.renderViewState.value?.setTransientOverrides(
+                                    nodeGraph.transientMutationManager.snapshot(),
+                                )
+                            },
+                            onStateCommit = { next ->
+                                val updated =
+                                    Stage3DAndParticlesGraphBinding.upsertParticles3DNode(
+                                        effectiveNodeGraph,
+                                        next,
+                                        isTier3,
+                                    )
+                                nodeGraph.mutateGraph(effectiveNodeGraph) { updated }
+                                val clipId =
+                                    holder.selectedClipIdState.value ?: activeClipProvider()?.clipId ?: ""
+                                if (clipId.isNotEmpty()) {
+                                    holder.timeline.updateClipNodeGraph(clipId, updated, "particles3d saved")
+                                }
+                                nodeGraph.transientMutationManager.clearAll()
+                                holder.renderViewState.value?.setTransientOverrides(TransientOverrideMap.EMPTY)
+                            },
                         )
                     }
 
@@ -651,7 +744,7 @@ internal fun StudioSidePanel(
                     StudioCurveEditorHost(
                         modifier = Modifier.weight(1f),
                         holder = holder,
-                        effectiveNodeGraph = holder.nodeGraph.nodeStudioGraphState.value ?: demoClipGraph(),
+                        effectiveNodeGraph = effectiveNodeGraph,
                         activeClipProvider = activeClipProvider,
                     )
                 }
@@ -692,6 +785,11 @@ internal fun StudioCurveEditorHost(
     var draftSpeedCurve by remember(clip?.clipId, clip?.timeRemap) {
         mutableStateOf<KeyframeCurve<Float>?>(null)
     }
+    // Live easing preview (spring XY drags): shapes the displayed curve only;
+    // the graph/speed commit fires once on release via onEasingCommit below.
+    var draftEasing by remember(selectedParam, clip?.clipId) {
+        mutableStateOf<com.kinetix3d.model.Easing?>(null)
+    }
 
     val resolvedValueCurve =
         if (selectedParam != null) {
@@ -718,12 +816,14 @@ internal fun StudioCurveEditorHost(
         } else {
             draftValueCurve ?: resolvedValueCurve
         }
+    val previewCurve =
+        draftEasing?.let { CurveGraphBinding.applyEasingToCurve(displayCurve, it) } ?: displayCurve
 
     DualModeGraphEditor(
         modifier = modifier,
         mode = mode,
         onModeChange = { holder.graphEditorModeState.value = it },
-        curve = displayCurve,
+        curve = previewCurve,
         onCurveChanged = { updated ->
             if (mode == GraphEditorMode.VELOCITY) {
                 draftSpeedCurve = updated
@@ -760,9 +860,15 @@ internal fun StudioCurveEditorHost(
                 holder.nodeGraph.transientMutationManager.clearAll()
                 holder.renderViewState.value?.setTransientOverrides(TransientOverrideMap.EMPTY)
             }
+            draftEasing = null
         },
         easing = CurveGraphBinding.activeEasingOf(displayCurve),
         onEasingChanged = { easing ->
+            // Live preview only (e.g. spring XY drags): shape the displayed
+            // curve via draftEasing; never touch the graph or undo stack here.
+            draftEasing = easing
+        },
+        onEasingCommit = { easing ->
             if (mode == GraphEditorMode.VELOCITY) {
                 val targetClip = clip
                 val finalCurve =
@@ -784,6 +890,7 @@ internal fun StudioCurveEditorHost(
                 holder.nodeGraph.transientMutationManager.clearAll()
                 holder.renderViewState.value?.setTransientOverrides(TransientOverrideMap.EMPTY)
             }
+            draftEasing = null
         },
         paramOptions = paramOptions,
         selectedParam = selectedParam,
@@ -792,6 +899,7 @@ internal fun StudioCurveEditorHost(
             if (mode == GraphEditorMode.VELOCITY && clip != null) {
                 {
                     draftSpeedCurve = null
+                    draftEasing = null
                     holder.timeline.resetClipSpeedToConstant(clip.clipId, 1f)
                 }
             } else {

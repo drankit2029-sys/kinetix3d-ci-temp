@@ -32,6 +32,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -82,15 +83,23 @@ fun Stage3DInspectorPanel(
     isTier3: Boolean = false,
     layoutMode: StudioLayoutMode = StudioLayoutMode.COMPACT_PORTRAIT,
     onStateChange: (Stage3DInspectorState) -> Unit = {},
+    onStateCommit: (Stage3DInspectorState) -> Unit = {},
     onImportGlb: () -> Unit = {},
 ) {
     val touchTarget = Stage3DViewportMath.touchTarget(layoutMode, 0)
-    var state by remember { mutableStateOf(initial) }
+    var state by remember(initial) { mutableStateOf(initial) }
+    // Synchronous mirror of the latest state so a pointer-release commit can
+    // never capture stale pre-tap state (fast tap-and-release included).
+    val latestState = remember { arrayOf(state) }
+    latestState[0] = state
+    val currentOnStateCommit by rememberUpdatedState(onStateCommit)
 
     fun update(next: Stage3DInspectorState) {
         state = next
+        latestState[0] = next
         onStateChange(next)
     }
+    val onSliderFinished: () -> Unit = { currentOnStateCommit(latestState[0]) }
     val effectiveWboit = state.wboitEnabled && !isTier3
 
     Column(
@@ -144,6 +153,7 @@ fun Stage3DInspectorPanel(
                 value = state.fovDeg,
                 valueRange = 10f..120f,
                 onValueChange = { update(state.copy(fovDeg = it)) },
+                onValueChangeFinished = onSliderFinished,
                 minTouchTarget = touchTarget,
             )
             InspectorSliderRow(
@@ -152,6 +162,7 @@ fun Stage3DInspectorPanel(
                 value = state.nearPlane,
                 valueRange = 0.01f..1f,
                 onValueChange = { update(state.copy(nearPlane = it)) },
+                onValueChangeFinished = onSliderFinished,
                 minTouchTarget = touchTarget,
             )
             InspectorSliderRow(
@@ -160,6 +171,7 @@ fun Stage3DInspectorPanel(
                 value = state.farPlane,
                 valueRange = 10f..500f,
                 onValueChange = { update(state.copy(farPlane = it)) },
+                onValueChangeFinished = onSliderFinished,
                 minTouchTarget = touchTarget,
             )
             InspectorSliderRow(
@@ -168,6 +180,7 @@ fun Stage3DInspectorPanel(
                 value = state.aperture,
                 valueRange = 1.4f..16f,
                 onValueChange = { update(state.copy(aperture = it)) },
+                onValueChangeFinished = onSliderFinished,
                 minTouchTarget = touchTarget,
             )
         }
@@ -187,6 +200,7 @@ fun Stage3DInspectorPanel(
                 value = state.keyLight,
                 valueRange = 0f..2f,
                 onValueChange = { update(state.copy(keyLight = it)) },
+                onValueChangeFinished = onSliderFinished,
                 minTouchTarget = touchTarget,
             )
             InspectorSliderRow(
@@ -195,6 +209,7 @@ fun Stage3DInspectorPanel(
                 value = state.fillLight,
                 valueRange = 0f..2f,
                 onValueChange = { update(state.copy(fillLight = it)) },
+                onValueChangeFinished = onSliderFinished,
                 minTouchTarget = touchTarget,
             )
             InspectorSliderRow(
@@ -203,12 +218,17 @@ fun Stage3DInspectorPanel(
                 value = state.rimLight,
                 valueRange = 0f..2f,
                 onValueChange = { update(state.copy(rimLight = it)) },
+                onValueChangeFinished = onSliderFinished,
                 minTouchTarget = touchTarget,
             )
             InspectorToggleRow(
                 label = "Auto-IBL probe",
                 checked = state.autoIbl,
-                onCheckedChange = { update(state.copy(autoIbl = it)) },
+                onCheckedChange = {
+                    val next = state.copy(autoIbl = it)
+                    update(next)
+                    currentOnStateCommit(next)
+                },
                 minTouchTarget = touchTarget,
             )
         }
@@ -225,7 +245,11 @@ fun Stage3DInspectorPanel(
             InspectorToggleRow(
                 label = "WBOIT (weighted blended OIT)",
                 checked = effectiveWboit,
-                onCheckedChange = { update(state.copy(wboitEnabled = it)) },
+                onCheckedChange = {
+                    val next = state.copy(wboitEnabled = it)
+                    update(next)
+                    currentOnStateCommit(next)
+                },
                 enabled = !isTier3,
                 supporting =
                     if (isTier3) {
@@ -295,6 +319,7 @@ private fun InspectorSliderRow(
     value: Float,
     valueRange: ClosedFloatingPointRange<Float>,
     onValueChange: (Float) -> Unit,
+    onValueChangeFinished: () -> Unit = {},
     minTouchTarget: Dp,
 ) {
     Column(modifier = Modifier.fillMaxWidth()) {
@@ -307,6 +332,7 @@ private fun InspectorSliderRow(
             value = value,
             valueRange = valueRange,
             onValueChange = onValueChange,
+            onValueChangeFinished = onValueChangeFinished,
             minTouchTarget = minTouchTarget,
         )
     }
@@ -317,10 +343,13 @@ private fun InspectorSlider(
     value: Float,
     valueRange: ClosedFloatingPointRange<Float>,
     onValueChange: (Float) -> Unit,
+    onValueChangeFinished: () -> Unit = {},
     minTouchTarget: Dp,
 ) {
     val span = (valueRange.endInclusive - valueRange.start).coerceAtLeast(0.0001f)
     val fraction = ((value - valueRange.start) / span).coerceIn(0f, 1f)
+    val currentOnValueChange by rememberUpdatedState(onValueChange)
+    val currentOnValueChangeFinished by rememberUpdatedState(onValueChangeFinished)
     BoxWithConstraints(
         modifier =
             Modifier
@@ -328,12 +357,13 @@ private fun InspectorSlider(
                 .defaultMinSize(minHeight = minTouchTarget)
                 .pointerInput(valueRange) {
                     awaitEachGesture {
-                        val widthPx = size.width.coerceAtLeast(1).toFloat()
+                        if (size.width <= 0) return@awaitEachGesture
+                        val widthPx = size.width.toFloat()
                         val down = awaitFirstDown(requireUnconsumed = false)
 
                         fun emit(x: Float) {
                             val raw = valueRange.start + (x / widthPx).coerceIn(0f, 1f) * span
-                            onValueChange(raw.coerceIn(valueRange.start, valueRange.endInclusive))
+                            currentOnValueChange(raw.coerceIn(valueRange.start, valueRange.endInclusive))
                         }
                         emit(down.position.x)
                         down.consume()
@@ -344,6 +374,8 @@ private fun InspectorSlider(
                             emit(change.position.x)
                             change.consume()
                         }
+                        // Pointer release (or gesture end): commit once with latest.
+                        currentOnValueChangeFinished()
                     }
                 },
         contentAlignment = Alignment.CenterStart,

@@ -30,6 +30,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -95,14 +96,22 @@ fun Particles3DPhysicsPanel(
     isTier3: Boolean = false,
     layoutMode: StudioLayoutMode = StudioLayoutMode.COMPACT_PORTRAIT,
     onStateChange: (Particles3DPhysicsState) -> Unit = {},
+    onStateCommit: (Particles3DPhysicsState) -> Unit = {},
 ) {
     val touchTarget = Stage3DViewportMath.touchTarget(layoutMode, 0)
-    var state by remember { mutableStateOf(initial) }
+    var state by remember(initial) { mutableStateOf(initial) }
+    // Synchronous mirror of the latest state so a pointer-release commit can
+    // never capture stale pre-tap state (fast tap-and-release included).
+    val latestState = remember { arrayOf(state) }
+    latestState[0] = state
+    val currentOnStateCommit by rememberUpdatedState(onStateCommit)
 
     fun update(next: Particles3DPhysicsState) {
         state = next
+        latestState[0] = next
         onStateChange(next)
     }
+    val onSliderFinished: () -> Unit = { currentOnStateCommit(latestState[0]) }
     val previewCap = particlePreviewCap(isTier3)
     val exportCap = particleExportCap(isTier3)
     val liveParticles = estimatedLiveParticles(state)
@@ -152,6 +161,7 @@ fun Particles3DPhysicsPanel(
                 value = state.emitterRate,
                 valueRange = 10f..1_000f,
                 onValueChange = { update(state.copy(emitterRate = it)) },
+                onValueChangeFinished = onSliderFinished,
                 minTouchTarget = touchTarget,
             )
             ParticleSliderRow(
@@ -160,6 +170,7 @@ fun Particles3DPhysicsPanel(
                 value = state.velocity,
                 valueRange = 0f..10f,
                 onValueChange = { update(state.copy(velocity = it)) },
+                onValueChangeFinished = onSliderFinished,
                 minTouchTarget = touchTarget,
             )
             ParticleSliderRow(
@@ -168,6 +179,7 @@ fun Particles3DPhysicsPanel(
                 value = state.lifetimeSec,
                 valueRange = 0.25f..10f,
                 onValueChange = { update(state.copy(lifetimeSec = it)) },
+                onValueChangeFinished = onSliderFinished,
                 minTouchTarget = touchTarget,
             )
         }
@@ -180,6 +192,7 @@ fun Particles3DPhysicsPanel(
                 value = state.gravity,
                 valueRange = -20f..10f,
                 onValueChange = { update(state.copy(gravity = it)) },
+                onValueChangeFinished = onSliderFinished,
                 minTouchTarget = touchTarget,
             )
             ParticleSliderRow(
@@ -188,6 +201,7 @@ fun Particles3DPhysicsPanel(
                 value = state.turbulence,
                 valueRange = 0f..2f,
                 onValueChange = { update(state.copy(turbulence = it)) },
+                onValueChangeFinished = onSliderFinished,
                 minTouchTarget = touchTarget,
             )
         }
@@ -197,13 +211,21 @@ fun Particles3DPhysicsPanel(
             ParticleToggleRow(
                 label = "Ground plane",
                 checked = state.groundCollider,
-                onCheckedChange = { update(state.copy(groundCollider = it)) },
+                onCheckedChange = {
+                    val next = state.copy(groundCollider = it)
+                    update(next)
+                    currentOnStateCommit(next)
+                },
                 minTouchTarget = touchTarget,
             )
             ParticleToggleRow(
                 label = "Sphere collider",
                 checked = state.sphereCollider,
-                onCheckedChange = { update(state.copy(sphereCollider = it)) },
+                onCheckedChange = {
+                    val next = state.copy(sphereCollider = it)
+                    update(next)
+                    currentOnStateCommit(next)
+                },
                 minTouchTarget = touchTarget,
             )
         }
@@ -260,6 +282,7 @@ private fun ParticleSliderRow(
     value: Float,
     valueRange: ClosedFloatingPointRange<Float>,
     onValueChange: (Float) -> Unit,
+    onValueChangeFinished: () -> Unit = {},
     minTouchTarget: Dp,
 ) {
     Column(modifier = Modifier.fillMaxWidth()) {
@@ -272,6 +295,7 @@ private fun ParticleSliderRow(
             value = value,
             valueRange = valueRange,
             onValueChange = onValueChange,
+            onValueChangeFinished = onValueChangeFinished,
             minTouchTarget = minTouchTarget,
         )
     }
@@ -282,10 +306,13 @@ private fun ParticleSlider(
     value: Float,
     valueRange: ClosedFloatingPointRange<Float>,
     onValueChange: (Float) -> Unit,
+    onValueChangeFinished: () -> Unit = {},
     minTouchTarget: Dp,
 ) {
     val span = (valueRange.endInclusive - valueRange.start).coerceAtLeast(0.0001f)
     val fraction = ((value - valueRange.start) / span).coerceIn(0f, 1f)
+    val currentOnValueChange by rememberUpdatedState(onValueChange)
+    val currentOnValueChangeFinished by rememberUpdatedState(onValueChangeFinished)
     BoxWithConstraints(
         modifier =
             Modifier
@@ -293,12 +320,13 @@ private fun ParticleSlider(
                 .defaultMinSize(minHeight = minTouchTarget)
                 .pointerInput(valueRange) {
                     awaitEachGesture {
-                        val widthPx = size.width.coerceAtLeast(1).toFloat()
+                        if (size.width <= 0) return@awaitEachGesture
+                        val widthPx = size.width.toFloat()
                         val down = awaitFirstDown(requireUnconsumed = false)
 
                         fun emit(x: Float) {
                             val raw = valueRange.start + (x / widthPx).coerceIn(0f, 1f) * span
-                            onValueChange(raw.coerceIn(valueRange.start, valueRange.endInclusive))
+                            currentOnValueChange(raw.coerceIn(valueRange.start, valueRange.endInclusive))
                         }
                         emit(down.position.x)
                         down.consume()
@@ -309,6 +337,8 @@ private fun ParticleSlider(
                             emit(change.position.x)
                             change.consume()
                         }
+                        // Pointer release (or gesture end): commit once with latest.
+                        currentOnValueChangeFinished()
                     }
                 },
         contentAlignment = Alignment.CenterStart,
