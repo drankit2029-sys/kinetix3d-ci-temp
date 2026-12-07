@@ -1,0 +1,294 @@
+/*
+ * Kinetix3D Studio — :ui-studio
+ * Pure-JVM binding between the 3D stage / particles inspectors and the real
+ * NodeGraph: exact `kinetix.stage3d` / `kinetix.particles3d` upserts, reads
+ * back into the hoisted inspector states, and live transient override maps
+ * whose keys match what DagRenderExecutor reads via ctx.param(...).
+ * Zero Compose/Android imports so this is unit-testable on the JVM.
+ */
+
+package com.kinetix3d.ui
+
+import com.kinetix3d.model.GraphNode
+import com.kinetix3d.model.NodeGraph
+import com.kinetix3d.model.NodeInput
+import com.kinetix3d.model.NodeSchemaIds
+import com.kinetix3d.model.OverrideKey
+import com.kinetix3d.model.ParamChannel
+import com.kinetix3d.model.Stage3DAndSimSchemas
+import kotlinx.collections.immutable.persistentMapOf
+
+/** Default node id for the upserted `kinetix.stage3d` node. */
+const val DEFAULT_STAGE3D_NODE_ID = "stage3d-main"
+
+/** Default node id for the upserted `kinetix.particles3d` node. */
+const val DEFAULT_PARTICLES3D_NODE_ID = "particles3d-main"
+
+object Stage3DAndParticlesGraphBinding {
+    // ---------------- kinetix.stage3d ----------------
+
+    /** Existing stage3d node id, or [DEFAULT_STAGE3D_NODE_ID] when absent. */
+    fun findStage3DNodeId(graph: NodeGraph): String =
+        graph.nodes.values
+            .firstOrNull { it.schemaId == Stage3DAndSimSchemas.STAGE3D_ID }
+            ?.nodeId ?: DEFAULT_STAGE3D_NODE_ID
+
+    /** Reads the stage3d inspector state from the node's params (defaults when absent). */
+    fun readStage3DState(graph: NodeGraph): Stage3DInspectorState {
+        val defaults = Stage3DInspectorState()
+        val node = graph.nodes.values.firstOrNull { it.schemaId == Stage3DAndSimSchemas.STAGE3D_ID } ?: return defaults
+        val params = node.params
+        return Stage3DInspectorState(
+            fovDeg = finiteParam(params, "fov", defaults.fovDeg).coerceIn(1f, 179f),
+            nearPlane = finiteParam(params, "nearPlane", defaults.nearPlane),
+            farPlane = finiteParam(params, "farPlane", defaults.farPlane),
+            aperture = finiteParam(params, "aperture", defaults.aperture),
+            keyLight = finiteParam(params, "iblIntensity", defaults.keyLight),
+            fillLight = finiteParam(params, "fillLight", defaults.fillLight),
+            rimLight = finiteParam(params, "rimLight", defaults.rimLight),
+            autoIbl = finiteParam(params, "autoIbl", if (defaults.autoIbl) 1f else 0f) != 0f,
+            wboitEnabled =
+                finiteParam(
+                    params,
+                    "transparencyMode",
+                    if (defaults.wboitEnabled) 2f else 0f,
+                ).toInt() == 2,
+        )
+    }
+
+    /**
+     * Live transient overrides for the keys DagRenderExecutor.execStage3D
+     * reads (`fov`, `iblIntensity`, `transparencyMode`), NaN-safe.
+     */
+    fun buildStage3DOverrides(
+        nodeId: String,
+        state: Stage3DInspectorState,
+        isTier3: Boolean,
+    ): Map<OverrideKey, Float> {
+        val defaults = Stage3DInspectorState()
+        val fov = sanitize(state.fovDeg, defaults.fovDeg).coerceIn(1f, 179f)
+        val keyLight = sanitize(state.keyLight, defaults.keyLight).coerceIn(0f, 100f)
+        return mapOf(
+            OverrideKey(nodeId, "fov") to fov,
+            OverrideKey(nodeId, "iblIntensity") to if (state.autoIbl) keyLight else 0f,
+            OverrideKey(nodeId, "transparencyMode") to if (state.wboitEnabled && !isTier3) 2f else 0f,
+        )
+    }
+
+    /**
+     * Updates the existing stage3d node's params (preserving orbit/dolly
+     * channels and inputs) or inserts [DEFAULT_STAGE3D_NODE_ID] before
+     * GROUP_OUTPUT on "clipSource".
+     */
+    fun upsertStage3DNode(
+        graph: NodeGraph,
+        state: Stage3DInspectorState,
+        isTier3: Boolean,
+    ): NodeGraph {
+        val defaults = Stage3DInspectorState()
+        val modeId = if (state.wboitEnabled && !isTier3) "wboit" else "opaque"
+        val managed =
+            persistentMapOf(
+                "fov" to ParamChannel.constant(sanitize(state.fovDeg, defaults.fovDeg).coerceIn(1f, 179f)),
+                "iblIntensity" to ParamChannel.constant(sanitize(state.keyLight, defaults.keyLight).coerceIn(0f, 100f)),
+                "transparencyMode" to ParamChannel.constant(if (state.wboitEnabled && !isTier3) 2f else 0f),
+                "nearPlane" to ParamChannel.constant(sanitize(state.nearPlane, defaults.nearPlane)),
+                "farPlane" to ParamChannel.constant(sanitize(state.farPlane, defaults.farPlane)),
+                "aperture" to ParamChannel.constant(sanitize(state.aperture, defaults.aperture)),
+                "fillLight" to ParamChannel.constant(sanitize(state.fillLight, defaults.fillLight)),
+                "rimLight" to ParamChannel.constant(sanitize(state.rimLight, defaults.rimLight)),
+                "autoIbl" to ParamChannel.constant(if (state.autoIbl) 1f else 0f),
+            )
+        return upsertNode(
+            graph = graph,
+            schemaId = Stage3DAndSimSchemas.STAGE3D_ID,
+            defaultNodeId = DEFAULT_STAGE3D_NODE_ID,
+            modeId = modeId,
+            managedParams = managed,
+        )
+    }
+
+    // ---------------- kinetix.particles3d ----------------
+
+    /** Existing particles3d node id, or [DEFAULT_PARTICLES3D_NODE_ID] when absent. */
+    fun findParticles3DNodeId(graph: NodeGraph): String =
+        graph.nodes.values
+            .firstOrNull { it.schemaId == Stage3DAndSimSchemas.PARTICLES3D_ID }
+            ?.nodeId ?: DEFAULT_PARTICLES3D_NODE_ID
+
+    /** Reads the particles inspector state (gravity sign-inverted per DagRenderExecutor). */
+    fun readParticles3DState(graph: NodeGraph): Particles3DPhysicsState {
+        val defaults = Particles3DPhysicsState()
+        val node =
+            graph.nodes.values.firstOrNull { it.schemaId == Stage3DAndSimSchemas.PARTICLES3D_ID } ?: return defaults
+        val params = node.params
+        val groundFromParam = params["groundCollider"]
+        val groundCollider =
+            if (groundFromParam != null && groundFromParam.value.isFinite()) {
+                groundFromParam.value != 0f
+            } else {
+                finiteParam(params, "restitution", if (defaults.groundCollider) 0.5f else 0f) > 0f
+            }
+        return Particles3DPhysicsState(
+            emitterRate = finiteParam(params, "emitterRate", defaults.emitterRate),
+            velocity = finiteParam(params, "velocity", defaults.velocity),
+            lifetimeSec = finiteParam(params, "lifetimeSec", defaults.lifetimeSec),
+            // DagRenderExecutor negates the stored gravity param (line 1033).
+            gravity = -finiteParam(params, "gravity", -defaults.gravity),
+            turbulence = finiteParam(params, "turbulence", defaults.turbulence),
+            groundCollider = groundCollider,
+            sphereCollider = finiteParam(params, "sphereCollider", if (defaults.sphereCollider) 1f else 0f) != 0f,
+        )
+    }
+
+    /**
+     * Live transient overrides for the keys DagRenderExecutor.execParticles3D
+     * reads, with the live count clamped to [particlePreviewCap]. NaN-safe.
+     */
+    fun buildParticles3DOverrides(
+        nodeId: String,
+        state: Particles3DPhysicsState,
+        isTier3: Boolean,
+    ): Map<OverrideKey, Float> {
+        val defaults = Particles3DPhysicsState()
+        val safeState =
+            state.copy(
+                emitterRate = sanitize(state.emitterRate, defaults.emitterRate),
+                velocity = sanitize(state.velocity, defaults.velocity),
+                lifetimeSec = sanitize(state.lifetimeSec, defaults.lifetimeSec),
+                gravity = sanitize(state.gravity, defaults.gravity),
+                turbulence = sanitize(state.turbulence, defaults.turbulence),
+            )
+        val liveCount = estimatedLiveParticles(safeState).coerceIn(1, particlePreviewCap(isTier3))
+        return mapOf(
+            OverrideKey(nodeId, "count") to liveCount.toFloat(),
+            OverrideKey(nodeId, "gravity") to (-safeState.gravity).coerceIn(-100f, 100f),
+            OverrideKey(nodeId, "turbulence") to safeState.turbulence.coerceIn(0f, 10f),
+            OverrideKey(nodeId, "restitution") to if (state.groundCollider) 0.5f else 0f,
+            OverrideKey(nodeId, "floorY") to if (state.groundCollider) 0.85f else 1.0f,
+        )
+    }
+
+    /**
+     * Updates the existing particles3d node's params (core engine params with
+     * count capped at [particleExportCap] plus preserved UI fields) or inserts
+     * [DEFAULT_PARTICLES3D_NODE_ID] before GROUP_OUTPUT on "clipSource".
+     */
+    fun upsertParticles3DNode(
+        graph: NodeGraph,
+        state: Particles3DPhysicsState,
+        isTier3: Boolean,
+    ): NodeGraph {
+        val defaults = Particles3DPhysicsState()
+        val safeState =
+            state.copy(
+                emitterRate = sanitize(state.emitterRate, defaults.emitterRate),
+                velocity = sanitize(state.velocity, defaults.velocity),
+                lifetimeSec = sanitize(state.lifetimeSec, defaults.lifetimeSec),
+                gravity = sanitize(state.gravity, defaults.gravity),
+                turbulence = sanitize(state.turbulence, defaults.turbulence),
+            )
+        val exportCount = estimatedLiveParticles(safeState).coerceIn(1, particleExportCap(isTier3))
+        val managed =
+            persistentMapOf(
+                "count" to ParamChannel.constant(exportCount.toFloat()),
+                "gravity" to ParamChannel.constant((-safeState.gravity).coerceIn(-100f, 100f)),
+                "turbulence" to ParamChannel.constant(safeState.turbulence.coerceIn(0f, 10f)),
+                "restitution" to ParamChannel.constant(if (state.groundCollider) 0.5f else 0f),
+                "floorY" to ParamChannel.constant(if (state.groundCollider) 0.85f else 1.0f),
+                "emitterRate" to ParamChannel.constant(safeState.emitterRate),
+                "velocity" to ParamChannel.constant(safeState.velocity),
+                "lifetimeSec" to ParamChannel.constant(safeState.lifetimeSec),
+                "groundCollider" to ParamChannel.constant(if (state.groundCollider) 1f else 0f),
+                "sphereCollider" to ParamChannel.constant(if (state.sphereCollider) 1f else 0f),
+            )
+        return upsertNode(
+            graph = graph,
+            schemaId = Stage3DAndSimSchemas.PARTICLES3D_ID,
+            defaultNodeId = DEFAULT_PARTICLES3D_NODE_ID,
+            modeId = null,
+            managedParams = managed,
+        )
+    }
+
+    // ---------------- shared upsert ----------------
+
+    private fun upsertNode(
+        graph: NodeGraph,
+        schemaId: String,
+        defaultNodeId: String,
+        modeId: String?,
+        managedParams: kotlinx.collections.immutable.PersistentMap<String, ParamChannel>,
+    ): NodeGraph {
+        val existing = graph.nodes.values.firstOrNull { it.schemaId == schemaId }
+        if (existing != null) {
+            // Merge managed keys over the authored params: orbit/dolly/seed and
+            // any curve/expression channels for unmanaged keys survive untouched.
+            var params = existing.params
+            managedParams.forEach { (key, channel) -> params = params.putting(key, channel) }
+            val updated = existing.copy(params = params, modeId = modeId ?: existing.modeId)
+            return graph.copy(nodes = graph.nodes.putting(existing.nodeId, updated))
+        }
+
+        val outputId =
+            graph.outputNodeId.takeIf { graph.nodes.containsKey(it) }
+                ?: graph.nodes.values
+                    .firstOrNull { it.schemaId == NodeSchemaIds.GROUP_OUTPUT }
+                    ?.nodeId
+        val inputId =
+            graph.nodes.values
+                .firstOrNull { it.schemaId == NodeSchemaIds.GROUP_INPUT }
+                ?.nodeId
+        val nodeId = freeNodeId(graph, defaultNodeId)
+        val previousUpstream: NodeInput? =
+            outputId?.let { graph.nodes[it]?.inputs?.get("clipSource") }
+                ?: inputId?.let { NodeInput.FromNode(it) }
+        val newNode =
+            GraphNode(
+                nodeId = nodeId,
+                schemaId = schemaId,
+                inputs =
+                    if (previousUpstream != null) {
+                        persistentMapOf("clipSource" to previousUpstream)
+                    } else {
+                        persistentMapOf()
+                    },
+                modeId = modeId,
+                params = managedParams,
+            )
+        var nodes = graph.nodes.putting(nodeId, newNode)
+        if (outputId != null) {
+            val outNode = nodes.getValue(outputId)
+            nodes =
+                nodes.putting(
+                    outputId,
+                    outNode.copy(inputs = outNode.inputs.putting("clipSource", NodeInput.FromNode(nodeId))),
+                )
+        }
+        return graph.copy(nodes = nodes)
+    }
+
+    private fun freeNodeId(
+        graph: NodeGraph,
+        defaultNodeId: String,
+    ): String {
+        if (!graph.nodes.containsKey(defaultNodeId)) return defaultNodeId
+        var suffix = 2
+        while (graph.nodes.containsKey("$defaultNodeId-$suffix")) suffix++
+        return "$defaultNodeId-$suffix"
+    }
+
+    private fun sanitize(
+        value: Float,
+        fallback: Float,
+    ): Float = if (value.isFinite()) value else fallback
+
+    private fun finiteParam(
+        params: kotlinx.collections.immutable.PersistentMap<String, ParamChannel>,
+        key: String,
+        fallback: Float,
+    ): Float {
+        val channel = params[key] ?: return fallback
+        return if (channel.value.isFinite()) channel.value else fallback
+    }
+}

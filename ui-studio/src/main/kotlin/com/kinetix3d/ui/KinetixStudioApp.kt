@@ -463,6 +463,18 @@ fun KinetixStudioApp(
                 }
             }
         }
+        // FIX-004: undo/redo (any surface) re-syncs the Node Studio graph;
+        // assigning null for an empty restored graph cleanly removes nodes
+        // that were upserted by a since-undone inspector commit.
+        timeline.onUndoRedo = { restored ->
+            val comp = restored.activeComposition()
+            val clipId = holder.selectedClipIdState.value ?: activeClip?.clipId
+            val restoredClip =
+                clipId?.let { comp.clips[it] }
+                    ?: comp.clips.values.firstOrNull { comp.trackById(it.trackId)?.type == TrackType.VIDEO }
+            nodeGraph.nodeStudioGraphState.value =
+                restoredClip?.nodeGraph?.takeIf { it.nodes.isNotEmpty() }
+        }
         timeline.onClipSplit = { state, left, right ->
             projectStore?.let { store ->
                 scope.launch {
@@ -764,6 +776,7 @@ fun KinetixStudioApp(
                                 activeSourcePath = activeSourcePath,
                                 overlaySourcePath = overlaySourcePath,
                                 overlayClip = overlayClip,
+                                effectiveNodeGraph = effectiveNodeGraph,
                             )
                         },
                         telemetrySlot = { mod ->
@@ -788,6 +801,7 @@ fun KinetixStudioApp(
                                     activeSourcePath = activeSourcePath,
                                     overlaySourcePath = overlaySourcePath,
                                     overlayClip = overlayClip,
+                                    effectiveNodeGraph = effectiveNodeGraph,
                                 )
                             }
                         },

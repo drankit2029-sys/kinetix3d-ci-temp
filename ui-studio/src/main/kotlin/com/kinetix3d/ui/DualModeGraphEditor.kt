@@ -102,6 +102,7 @@ fun DualModeGraphEditor(
     onCurveCommit: (KeyframeCurve<Float>) -> Unit = {},
     easing: Easing = Easing.Linear,
     onEasingChanged: (Easing) -> Unit = {},
+    onEasingCommit: (Easing) -> Unit = onEasingChanged,
     hapticsAndInput: HapticsAndInputApiManager? = null,
     paramOptions: List<CurveParamTarget> = emptyList(),
     selectedParam: CurveParamTarget? = null,
@@ -204,7 +205,12 @@ fun DualModeGraphEditor(
                     label = preset.label,
                     // exact Easing value equality (only active preset highlights)
                     selected = easing == preset.easing,
-                    onClick = { onEasingChanged(preset.easing) },
+                    onClick = {
+                        // Discrete tap: live-preview signal, then one commit
+                        // (skipped when commit defaults to the changed callback).
+                        onEasingChanged(preset.easing)
+                        if (onEasingCommit !== onEasingChanged) onEasingCommit(preset.easing)
+                    },
                 )
             }
             if (currentMode == GraphEditorMode.VELOCITY && onResetSpeedToConstant != null) {
@@ -222,6 +228,7 @@ fun DualModeGraphEditor(
             SpringXyPad(
                 easing = easing,
                 onSpringChanged = { onEasingChanged(it) },
+                onSpringCommit = { onEasingCommit(it) },
                 haptics = haptics,
             )
         }
@@ -306,9 +313,12 @@ private fun GraphCanvas(
                                             if (snappedSpeed != rawSpeed) haptics.clickKeyframeSnap()
                                             snappedSpeed
                                         } else {
-                                            // snap value to 0/0.5/1 with haptic
-                                            val snappedValue = GraphEditorMath.snapToPreset(ny)
-                                            if (snappedValue != ny) haptics.clickKeyframeSnap()
+                                            // VALUE plots [-1f, 1f] across [h, 0] (valueToY):
+                                            // map the normalized canvas Y 1:1 so diamonds and
+                                            // touch coordinates align and negatives are reachable.
+                                            val rawValue = -1f + 2f * ny
+                                            val snappedValue = GraphEditorMath.snapToPreset(rawValue)
+                                            if (snappedValue != rawValue) haptics.clickKeyframeSnap()
                                             snappedValue
                                         }
                                     // find nearest keyframe to retime/set value
@@ -395,14 +405,21 @@ private fun GraphCanvas(
 private fun SpringXyPad(
     easing: Easing.Spring,
     onSpringChanged: (Easing.Spring) -> Unit,
+    onSpringCommit: (Easing.Spring) -> Unit = onSpringChanged,
     haptics: HapticsAndInputApiManager,
 ) {
     val density = LocalDensity.current.density
-    // current normalized positions
-    val stiffness = easing.stiffness
+    // Local preview state: drags update only this (plus the live-preview
+    // callback); the single graph commit fires once on release so a 60 Hz
+    // drag never floods the undo stack / onPersist.
+    var previewSpring by remember(easing) { mutableStateOf(easing) }
+    val latestSpring = remember { arrayOf(easing) }
+    latestSpring[0] = previewSpring
+    // current normalized positions (from the live preview spring)
+    val stiffness = previewSpring.stiffness
     val omega = kotlin.math.sqrt(stiffness.coerceAtLeast(1e-4f))
     val zeta =
-        (easing.damping / (2f * omega)).coerceIn(
+        (previewSpring.damping / (2f * omega)).coerceIn(
             GraphEditorMath.SPRING_DAMPING_RATIO_MIN,
             GraphEditorMath.SPRING_DAMPING_RATIO_MAX,
         )
@@ -417,9 +434,10 @@ private fun SpringXyPad(
                 (GraphEditorMath.SPRING_DAMPING_RATIO_MAX - GraphEditorMath.SPRING_DAMPING_RATIO_MIN)
         ).coerceIn(0f, 1f)
 
-    val config = SpringConfig(stiffness, easing.damping)
+    val config = SpringConfig(stiffness, previewSpring.damping)
     val settleSeconds = GraphEditorMath.settleSeconds(config)
     val currentOnSpringChanged by rememberUpdatedState(onSpringChanged)
+    val currentOnSpringCommit by rememberUpdatedState(onSpringCommit)
 
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Text("SPRING XY", color = InkPrimary, style = KinetixTimecodeStyle)
@@ -444,9 +462,15 @@ private fun SpringXyPad(
                                     val ny = (change.position.y / h).coerceIn(0f, 1f)
                                     // screen Y down; invert so top = high damping
                                     val spring = GraphEditorMath.easingSpringFromXY(nx, 1f - ny)
+                                    // Live preview only: local state + preview callback,
+                                    // synchronously mirrored so release never sees stale.
+                                    previewSpring = spring
+                                    latestSpring[0] = spring
                                     currentOnSpringChanged(spring)
                                 } else if (event.type == PointerEventType.Release) {
                                     change.consume()
+                                    // Single commit per gesture with the latest preview spring.
+                                    currentOnSpringCommit(latestSpring[0])
                                 }
                             }
                         }

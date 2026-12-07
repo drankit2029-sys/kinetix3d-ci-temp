@@ -9,9 +9,17 @@ package com.kinetix3d.render
 
 import com.kinetix3d.evaluator.SpeedRampIntegrator
 import com.kinetix3d.model.ClipNode
+import com.kinetix3d.model.KeyframeCurve
 import com.kinetix3d.model.TimeRemapSpec
 
 object ClipTimeRemapEvaluator {
+    /**
+     * Lock-free single-entry cache of the last (curve, integrator) pair so the
+     * 60 fps UI path does not rebuild a [SpeedRampIntegrator] per frame.
+     * A stale-pair race only ever rebuilds the integrator; evaluation stays pure.
+     */
+    @Volatile private var cachedRamp: Pair<KeyframeCurve<Float>, SpeedRampIntegrator>? = null
+
     fun evaluateSourcePtsUs(
         clip: ClipNode,
         playheadUs: Long,
@@ -35,7 +43,14 @@ object ClipTimeRemapEvaluator {
                     if (curve.keyframes.size < 2) {
                         (progress.toDouble() * sourceSpanUs.toDouble()).toLong().coerceIn(0L, sourceSpanUs)
                     } else {
-                        SpeedRampIntegrator.fromCurve(curve).sourceTimeUs(progress, sourceSpanUs)
+                        val cached = cachedRamp
+                        val integrator =
+                            if (cached != null && cached.first == curve) {
+                                cached.second
+                            } else {
+                                SpeedRampIntegrator.fromCurve(curve).also { cachedRamp = curve to it }
+                            }
+                        integrator.sourceTimeUs(progress, sourceSpanUs)
                     }
                 }
             }

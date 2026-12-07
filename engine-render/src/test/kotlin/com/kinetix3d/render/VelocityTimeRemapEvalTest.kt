@@ -79,6 +79,32 @@ class VelocityTimeRemapEvalTest {
     }
 
     @Test
+    fun repeatedVelocityCallsWithSameCurveReturnIdenticalCachedResults() {
+        // FIX-004 §0.2.4: the lock-free cached SpeedRampIntegrator must make
+        // repeated 60 fps evaluations with the same curve identical and clean.
+        val curve =
+            KeyframeCurve(
+                listOf(
+                    Keyframe(0L, 0.5f, Easing.Linear),
+                    Keyframe(1_000_000L, 2f, Easing.CubicBezier(0.42f, 0f, 0.58f, 1f)),
+                    Keyframe(2_000_000L, 1f, Easing.Linear),
+                ),
+            )
+        val c = clip(timeRemap = TimeRemapSpec.VelocityBezierCurve(curve))
+        val playheads = listOf(1_000_000L, 1_250_000L, 1_500_000L, 2_000_000L, 2_500_000L, 3_000_000L)
+        val firstPass = playheads.map { ClipTimeRemapEvaluator.evaluateSourcePtsUs(c, it) }
+        // Second pass hits the cached integrator: results must be identical.
+        val secondPass = playheads.map { ClipTimeRemapEvaluator.evaluateSourcePtsUs(c, it) }
+        assertEquals(firstPass, secondPass)
+        // A fresh clip carrying an equal curve also resolves through the cache.
+        val equalCurveClip = clip(timeRemap = TimeRemapSpec.VelocityBezierCurve(curve.copy()))
+        assertEquals(
+            firstPass,
+            playheads.map { ClipTimeRemapEvaluator.evaluateSourcePtsUs(equalCurveClip, it) },
+        )
+    }
+
+    @Test
     fun velocityCurveWithFewerThanTwoKeyframesFallsBackToLinear() {
         val curve = KeyframeCurve(listOf(Keyframe(0L, 4f, Easing.Linear)))
         val c = clip(timeRemap = TimeRemapSpec.VelocityBezierCurve(curve))
