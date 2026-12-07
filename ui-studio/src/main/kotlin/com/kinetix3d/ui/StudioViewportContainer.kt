@@ -115,6 +115,8 @@ internal fun StudioViewportContainer(
     mediaError: String?,
     imeVisible: Boolean,
     onRegisterRenderView: (KinetixRenderView) -> Unit,
+    onRelinkMedia: () -> Unit = {},
+    onClearBrokenSource: () -> Unit = {},
 ) {
     val previewVisibleState = holder.previewVisibleState
     val previewBoundsState = holder.previewBoundsState
@@ -204,25 +206,68 @@ internal fun StudioViewportContainer(
         // Empty-canvas prompt / decode-error pill: non-blocking overlay
         // (no clickable modifier) above the dark preview surface.
         if (mediaError != null) {
-            Row(
+            Column(
                 modifier =
                     Modifier
                         .align(Alignment.BottomCenter)
                         .padding(12.dp)
                         .background(ObsidianCard, RoundedCornerShape(10.dp))
                         .border(1.dp, ObsidianHairline, RoundedCornerShape(10.dp))
-                        .padding(horizontal = 10.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                Box(Modifier.size(6.dp).background(KinetixAmberAlias, CircleShape))
-                Text(
-                    text = mediaError,
-                    color = InkPrimary,
-                    fontSize = 11.sp,
-                    maxLines = 2,
-                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Box(Modifier.size(6.dp).background(KinetixAmberAlias, CircleShape))
+                    Text(
+                        text = mediaError,
+                        color = InkPrimary,
+                        fontSize = 11.sp,
+                        maxLines = 2,
+                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Box(
+                        modifier =
+                            Modifier
+                                .defaultMinSize(minWidth = 44.dp, minHeight = 44.dp)
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(KinetixCyan, RoundedCornerShape(999.dp))
+                                .clickable(role = Role.Button) { onRelinkMedia() }
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = "Relink Media",
+                            color = KinetixOnCyan,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                        )
+                    }
+                    Box(
+                        modifier =
+                            Modifier
+                                .defaultMinSize(minWidth = 44.dp, minHeight = 44.dp)
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(ObsidianElevated, RoundedCornerShape(999.dp))
+                                .border(1.dp, ObsidianHairline, RoundedCornerShape(999.dp))
+                                .clickable(role = Role.Button) { onClearBrokenSource() }
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = "Reset",
+                            color = InkPrimary,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                        )
+                    }
+                }
             }
         } else if (activeSourcePath == null && previewVisibleState.value) {
             Text(

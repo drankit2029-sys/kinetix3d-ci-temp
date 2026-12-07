@@ -13,6 +13,8 @@ import android.os.HandlerThread
 import android.util.Log
 import android.view.Surface
 import com.kinetix3d.media.DecoderPool
+import com.kinetix3d.media.MediaSourcePathValidator
+import com.kinetix3d.media.MediaSourceValidation
 import com.kinetix3d.model.DeviceCapabilityProfile
 import com.kinetix3d.model.DirtyRenderLock
 import com.kinetix3d.model.GpuCodecQuirks
@@ -349,12 +351,24 @@ class RenderThread(
             sourceErrorListener?.invoke(null)
             return
         }
+        val validation = MediaSourcePathValidator.validateLocalPath(path)
+        if (validation !is MediaSourceValidation.Valid) {
+            executor?.close()
+            executor = null
+            activeSource = null
+            Log.w(TAG, "Source validation failed for $path: $validation")
+            sourceErrorListener?.invoke(
+                MediaSourcePathValidator.userMessageFor(validation, File(path).name),
+            )
+            return
+        }
+        val resolvedPath = validation.path
         val decoderLeases = ensureDecoderPool()
         val source =
-            if (isVideoPath(path)) {
-                MediaCodecSource(path, decoderLeases) { requestFrame() }
+            if (isVideoPath(resolvedPath)) {
+                MediaCodecSource(resolvedPath, decoderLeases) { requestFrame() }
             } else {
-                MediaSource(path)
+                MediaSource(resolvedPath)
             }
         val overlayPath = overlaySourcePath
         val overlay =
@@ -381,13 +395,26 @@ class RenderThread(
                 quirks = quirks,
                 onGlslErrors = { errors -> glslErrorsListener?.invoke(errors) },
             )
-        if (runCatching { dag.initialize() }.getOrDefault(false)) {
+        val initResult =
+            runCatching { dag.initialize() }
+                .onFailure { t ->
+                    Log.e(
+                        TAG,
+                        "DAG executor init failed for $resolvedPath: ${t.javaClass.simpleName}: ${t.message}",
+                        t,
+                    )
+                }
+        if (initResult.getOrDefault(false)) {
             executor = dag
             activeSource = source
             sourceErrorListener?.invoke(null)
         } else {
-            Log.e(TAG, "DAG executor initialization failed; using test pattern")
-            sourceErrorListener?.invoke("Could not initialize media pipeline for ${File(path).name}")
+            val cause = initResult.exceptionOrNull()
+            val detail =
+                cause?.let { "${it.javaClass.simpleName}: ${it.message.orEmpty()}" }
+                    ?: "decoder/GL init returned false"
+            Log.e(TAG, "DAG executor initialization failed for $resolvedPath ($detail)")
+            sourceErrorListener?.invoke("Could not open ${File(resolvedPath).name}: $detail")
             activeSource = null
             dag.close()
         }
