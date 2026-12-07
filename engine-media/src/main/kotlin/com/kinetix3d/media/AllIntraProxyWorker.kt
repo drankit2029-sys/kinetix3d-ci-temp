@@ -34,6 +34,7 @@ class AllIntraProxyWorker(
     private val onFailure: (Throwable) -> Unit = {},
     private val onProgress: (Float) -> Unit = {},
     private val canRun: () -> Boolean = { true },
+    private val cacheManager: ProxyCacheManager? = null,
 ) {
     private val cancelled = AtomicBoolean(false)
 
@@ -108,6 +109,11 @@ class AllIntraProxyWorker(
                 withContext(Dispatchers.Main.immediate) { onProgress(0f) }
                 transcoderStarted = true
                 transcoder.transcode()
+                cacheManager?.let { mgr ->
+                    val key = File(outputPath).nameWithoutExtension
+                    mgr.touch(key)
+                    mgr.evictIfNeeded()
+                }
                 withContext(Dispatchers.Main.immediate) { onProgress(1f) }
                 withContext(Dispatchers.Main.immediate) { onComplete(outputPath) }
             } catch (t: CancellationException) {
