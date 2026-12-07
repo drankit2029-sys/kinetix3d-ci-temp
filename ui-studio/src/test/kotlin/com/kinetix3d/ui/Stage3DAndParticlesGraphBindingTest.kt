@@ -144,6 +144,53 @@ class Stage3DAndParticlesGraphBindingTest {
         assertEquals(1f, nan.getValue(OverrideKey("stage3d-main", "iblIntensity")))
     }
 
+    @Test
+    fun stage3DAutoIblOffPersistsZeroIblAndPreservesKeyLight() {
+        // FIX-005 §0.2.1: autoIbl = false persists iblIntensity = 0f to the
+        // executor while "keyLight" preserves the slider position (2.5f).
+        val manual = stageState().copy(autoIbl = false, keyLight = 2.5f)
+        val updated =
+            Stage3DAndParticlesGraphBinding.upsertStage3DNode(NodeGraph.passthrough(), manual, isTier3 = false)
+        val node = updated.nodes.getValue(DEFAULT_STAGE3D_NODE_ID)
+        assertEquals(0f, node.params.getValue("iblIntensity").value)
+        assertEquals(2.5f, node.params.getValue("keyLight").value)
+
+        val restored = Stage3DAndParticlesGraphBinding.readStage3DState(updated)
+        assertEquals(false, restored.autoIbl)
+        assertEquals(2.5f, restored.keyLight)
+
+        // Legacy graphs without "keyLight" fall back to "iblIntensity".
+        val base = graphWithStageNode()
+        val legacyNode =
+            base.nodes
+                .getValue("my-stage")
+                .copy(
+                    params =
+                        base.nodes
+                            .getValue(
+                                "my-stage",
+                            ).params
+                            .putting("iblIntensity", ParamChannel.constant(1.75f)),
+                )
+        val legacy = base.copy(nodes = base.nodes.putting("my-stage", legacyNode))
+        assertEquals(1.75f, Stage3DAndParticlesGraphBinding.readStage3DState(legacy).keyLight)
+    }
+
+    @Test
+    fun particlesPersistPreviewAndExportCapsOnTier3() {
+        // FIX-005 §0.2.2: "count" <= particlePreviewCap(true), "exportCount" <= cap.
+        val big = particlesState().copy(emitterRate = 1_000f, lifetimeSec = 10f)
+        val updated =
+            Stage3DAndParticlesGraphBinding.upsertParticles3DNode(NodeGraph.passthrough(), big, isTier3 = true)
+        val node = updated.nodes.getValue(DEFAULT_PARTICLES3D_NODE_ID)
+        val preview = node.params.getValue("count").value
+        val export = node.params.getValue("exportCount").value
+        assertTrue(preview <= particlePreviewCap(true).toFloat(), "preview $preview over cap")
+        assertTrue(export <= particleExportCap(true).toFloat(), "export $export over cap")
+        assertEquals(2_000f, preview)
+        assertEquals(8_000f, export)
+    }
+
     private fun particlesState(): Particles3DPhysicsState =
         Particles3DPhysicsState(
             emitterRate = 200f,
@@ -181,8 +228,9 @@ class Stage3DAndParticlesGraphBindingTest {
         assertEquals(9.8f, node.params.getValue("gravity").value)
         assertEquals(0.5f, node.params.getValue("restitution").value)
         assertEquals(0.85f, node.params.getValue("floorY").value)
-        // 200/s * 3.5 s = 700 live particles, under the Tier-1 export cap.
+        // 200/s * 3.5 s = 700 live particles, under the Tier-1 caps.
         assertEquals(700f, node.params.getValue("count").value)
+        assertEquals(700f, node.params.getValue("exportCount").value)
         assertEquals(particlesState(), Stage3DAndParticlesGraphBinding.readParticles3DState(updated))
     }
 
@@ -199,15 +247,24 @@ class Stage3DAndParticlesGraphBindingTest {
             Stage3DAndParticlesGraphBinding.buildParticles3DOverrides("p", big, isTier3 = false)
         assertEquals(10_000f, tier1.getValue(OverrideKey("p", "count")))
 
-        // Persisted count is capped at the Tier-3 export cap (8_000).
+        // FIX-005: persisted "count" is capped at the Tier-3 preview cap (2_000)
+        // and "exportCount" at the Tier-3 export cap (8_000).
         val persisted =
             Stage3DAndParticlesGraphBinding.upsertParticles3DNode(NodeGraph.passthrough(), big, isTier3 = true)
+        assertEquals(
+            2_000f,
+            persisted.nodes
+                .getValue(DEFAULT_PARTICLES3D_NODE_ID)
+                .params
+                .getValue("count")
+                .value,
+        )
         assertEquals(
             8_000f,
             persisted.nodes
                 .getValue(DEFAULT_PARTICLES3D_NODE_ID)
                 .params
-                .getValue("count")
+                .getValue("exportCount")
                 .value,
         )
 

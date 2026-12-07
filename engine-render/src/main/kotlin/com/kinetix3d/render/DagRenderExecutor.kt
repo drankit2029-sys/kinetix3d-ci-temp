@@ -1027,9 +1027,18 @@ class DagRenderExecutor(
     private fun execParticles3D(ctx: NodePassContext): Boolean {
         if (kernelInit.isFailed("particles3D")) return skip(ctx)
         val out = pool.acquire(ctx.roiWidth, ctx.roiHeight) ?: return false
+        // FIX-005: preview renders use the preview-capped "count"; exports read
+        // the separately persisted "exportCount" (falls back to "count").
+        val previewCount = ctx.param(ctx.pass.nodeId, "count", 1_000f)
+        val particleCount =
+            if (ctx.export) {
+                ctx.param(ctx.pass.nodeId, "exportCount", previewCount).toInt()
+            } else {
+                previewCount.toInt()
+            }
         val config =
             Particles3DConfig(
-                count = ctx.param(ctx.pass.nodeId, "count", 1_000f).toInt(),
+                count = particleCount,
                 gravityY = -ctx.param(ctx.pass.nodeId, "gravity", 9.8f),
                 turbulence = ctx.param(ctx.pass.nodeId, "turbulence", 0f),
                 restitution = ctx.param(ctx.pass.nodeId, "restitution", 0.5f),

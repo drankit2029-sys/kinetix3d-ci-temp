@@ -38,12 +38,21 @@ object Stage3DAndParticlesGraphBinding {
         val defaults = Stage3DInspectorState()
         val node = graph.nodes.values.firstOrNull { it.schemaId == Stage3DAndSimSchemas.STAGE3D_ID } ?: return defaults
         val params = node.params
+        // FIX-005: "keyLight" preserves the slider position when Auto-IBL is off;
+        // fall back to the legacy "iblIntensity" param for graphs persisted pre-FIX-005.
+        val storedKeyLight = params["keyLight"]
+        val keyLight =
+            if (storedKeyLight != null && storedKeyLight.value.isFinite()) {
+                storedKeyLight.value
+            } else {
+                finiteParam(params, "iblIntensity", defaults.keyLight)
+            }
         return Stage3DInspectorState(
             fovDeg = finiteParam(params, "fov", defaults.fovDeg).coerceIn(1f, 179f),
             nearPlane = finiteParam(params, "nearPlane", defaults.nearPlane),
             farPlane = finiteParam(params, "farPlane", defaults.farPlane),
             aperture = finiteParam(params, "aperture", defaults.aperture),
-            keyLight = finiteParam(params, "iblIntensity", defaults.keyLight),
+            keyLight = keyLight,
             fillLight = finiteParam(params, "fillLight", defaults.fillLight),
             rimLight = finiteParam(params, "rimLight", defaults.rimLight),
             autoIbl = finiteParam(params, "autoIbl", if (defaults.autoIbl) 1f else 0f) != 0f,
@@ -86,11 +95,13 @@ object Stage3DAndParticlesGraphBinding {
         isTier3: Boolean,
     ): NodeGraph {
         val defaults = Stage3DInspectorState()
+        val keyLight = sanitize(state.keyLight, defaults.keyLight).coerceIn(0f, 100f)
         val modeId = if (state.wboitEnabled && !isTier3) "wboit" else "opaque"
         val managed =
             persistentMapOf(
                 "fov" to ParamChannel.constant(sanitize(state.fovDeg, defaults.fovDeg).coerceIn(1f, 179f)),
-                "iblIntensity" to ParamChannel.constant(sanitize(state.keyLight, defaults.keyLight).coerceIn(0f, 100f)),
+                "iblIntensity" to ParamChannel.constant(if (state.autoIbl) keyLight else 0f),
+                "keyLight" to ParamChannel.constant(keyLight),
                 "transparencyMode" to ParamChannel.constant(if (state.wboitEnabled && !isTier3) 2f else 0f),
                 "nearPlane" to ParamChannel.constant(sanitize(state.nearPlane, defaults.nearPlane)),
                 "farPlane" to ParamChannel.constant(sanitize(state.farPlane, defaults.farPlane)),
@@ -171,7 +182,8 @@ object Stage3DAndParticlesGraphBinding {
 
     /**
      * Updates the existing particles3d node's params (core engine params with
-     * count capped at [particleExportCap] plus preserved UI fields) or inserts
+     * "count" capped at [particlePreviewCap] and "exportCount" capped at
+     * [particleExportCap] plus preserved UI fields) or inserts
      * [DEFAULT_PARTICLES3D_NODE_ID] before GROUP_OUTPUT on "clipSource".
      */
     fun upsertParticles3DNode(
@@ -188,10 +200,13 @@ object Stage3DAndParticlesGraphBinding {
                 gravity = sanitize(state.gravity, defaults.gravity),
                 turbulence = sanitize(state.turbulence, defaults.turbulence),
             )
-        val exportCount = estimatedLiveParticles(safeState).coerceIn(1, particleExportCap(isTier3))
+        val estimated = estimatedLiveParticles(safeState)
+        val previewCount = estimated.coerceIn(1, particlePreviewCap(isTier3))
+        val exportCount = estimated.coerceIn(1, particleExportCap(isTier3))
         val managed =
             persistentMapOf(
-                "count" to ParamChannel.constant(exportCount.toFloat()),
+                "count" to ParamChannel.constant(previewCount.toFloat()),
+                "exportCount" to ParamChannel.constant(exportCount.toFloat()),
                 "gravity" to ParamChannel.constant((-safeState.gravity).coerceIn(-100f, 100f)),
                 "turbulence" to ParamChannel.constant(safeState.turbulence.coerceIn(0f, 10f)),
                 "restitution" to ParamChannel.constant(if (state.groundCollider) 0.5f else 0f),
