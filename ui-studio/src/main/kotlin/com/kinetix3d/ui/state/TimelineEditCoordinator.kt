@@ -18,6 +18,7 @@ import com.kinetix3d.model.NodeGraph
 import com.kinetix3d.model.ProjectEditor
 import com.kinetix3d.model.ProjectState
 import com.kinetix3d.model.TrackType
+import com.kinetix3d.model.TransformBlock
 import com.kinetix3d.model.TransientOverrideMap
 import com.kinetix3d.render.ClipTransformMath
 import com.kinetix3d.ui.CurveGraphBinding
@@ -267,12 +268,34 @@ class TimelineEditCoordinator(
         onPersist(updated, "audio detached")
     }
 
-    fun deleteClip(id: String) {
-        val updated = ProjectEditor.removeClip(demoState, id)
+    fun deleteClip(
+        id: String,
+        ripple: Boolean = false,
+        syncAllTracks: Boolean = false,
+    ) {
+        val updated =
+            if (ripple) {
+                ProjectEditor.rippleDelete(demoState, id, syncAllTracks = syncAllTracks)
+            } else {
+                ProjectEditor.removeClip(demoState, id)
+            }
         if (updated == demoState) return
         applyEdit(updated)
         selectedClipIdState.value = null
-        onClipDelete(updated, id)
+        if (ripple) {
+            onPersist(updated, "ripple deleted")
+        } else {
+            onClipDelete(updated, id)
+        }
+    }
+
+    /** Resets a clip's transform to identity [TransformBlock] in one undoable edit. */
+    fun resetClipTransform(clipId: String) {
+        if (clipId.isEmpty()) return
+        val updated = ProjectEditor.updateClipTransform(demoState, clipId) { TransformBlock() }
+        if (updated == demoState) return
+        applyEdit(updated)
+        onPersist(updated, "clip transform reset")
     }
 
     /** Cycles the selected clip through the composition's clip order. */

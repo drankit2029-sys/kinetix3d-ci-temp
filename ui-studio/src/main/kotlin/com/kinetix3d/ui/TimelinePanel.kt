@@ -14,6 +14,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.awaitHorizontalTouchSlopOrCancellation
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.horizontalDrag
@@ -67,9 +68,13 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.font.FontWeight
@@ -99,6 +104,7 @@ import com.kinetix3d.ui.theme.ObsidianHairline
 import com.kinetix3d.ui.theme.ObsidianIconButton
 import com.kinetix3d.ui.theme.StudioIcons
 import java.util.Locale
+import kotlin.math.abs
 
 private val TimelineBackground = Color(0xFF090B0E)
 private val TimelineTrack = Color(0xFF11151D)
@@ -265,6 +271,10 @@ fun TimelinePanel(
     onOpenCurve: (() -> Unit)? = null,
     /** TASK-008A §4: appends a V<n>/A<n> track (null = +V/+A buttons hidden). */
     onAddTrack: ((TrackType) -> Unit)? = null,
+    rippleMode: Boolean = false,
+    onToggleRippleMode: (() -> Unit)? = null,
+    syncLock: Boolean = false,
+    onToggleSyncLock: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     var pxPerSecond by remember { mutableFloatStateOf(72f) }
@@ -272,6 +282,7 @@ fun TimelinePanel(
     val textMeasurer = rememberTextMeasurer()
     val horizontalScrollState = rememberScrollState()
     val trackVerticalScrollState = rememberScrollState()
+    val transportScrollState = rememberScrollState()
     // PlaybackClock + playback tick are hoisted to KinetixStudioApp; this panel keeps
     // only a lightweight auto-scroll-only effect (no PlaybackClock ownership, KinetixRecomp == 0).
     val currentOnPlayheadChange by rememberUpdatedState(onPlayheadChange)
@@ -362,9 +373,10 @@ fun TimelinePanel(
                 modifier =
                     Modifier
                         .fillMaxWidth()
+                        .then(if (compactChrome) Modifier.horizontalScroll(transportScrollState) else Modifier)
                         .padding(vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = if (compactChrome) Arrangement.spacedBy(6.dp) else Arrangement.spacedBy(8.dp),
             ) {
                 ObsidianIconButton(
                     icon = if (muted) StudioIcons.VolumeOff else StudioIcons.VolumeUp,
@@ -373,11 +385,82 @@ fun TimelinePanel(
                     minTouchTarget = minTouchTarget,
                     tint = if (muted) KinetixAmber else InkPrimary,
                 )
-                Spacer(Modifier.weight(1f))
+                if (onToggleRippleMode != null) {
+                    Box(
+                        modifier =
+                            Modifier
+                                .defaultMinSize(minWidth = 44.dp, minHeight = 44.dp)
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(
+                                    if (rippleMode) KinetixCyan else ObsidianElevated,
+                                    RoundedCornerShape(999.dp),
+                                ).border(1.dp, ObsidianHairline, RoundedCornerShape(999.dp))
+                                .semantics {
+                                    contentDescription =
+                                        if (rippleMode) "Ripple mode on" else "Ripple mode off"
+                                }.clickable(role = Role.Button) { onToggleRippleMode() }
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = "Ripple",
+                            color = if (rippleMode) KinetixOnCyan else TimelineMuted,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                        )
+                    }
+                }
+                if (rippleMode && onToggleSyncLock != null) {
+                    Box(
+                        modifier =
+                            Modifier
+                                .defaultMinSize(minWidth = 44.dp, minHeight = 44.dp)
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(if (syncLock) KinetixCyan else ObsidianElevated, RoundedCornerShape(999.dp))
+                                .border(1.dp, ObsidianHairline, RoundedCornerShape(999.dp))
+                                .semantics { contentDescription = if (syncLock) "Sync lock on" else "Sync lock off" }
+                                .clickable(role = Role.Button) { onToggleSyncLock() }
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = "Sync",
+                            color = if (syncLock) KinetixOnCyan else TimelineMuted,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                        )
+                    }
+                }
+                if (!compactChrome) Spacer(Modifier.weight(1f))
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
+                    Box(
+                        modifier =
+                            Modifier
+                                .defaultMinSize(minWidth = 44.dp, minHeight = 44.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(ObsidianElevated, RoundedCornerShape(10.dp))
+                                .border(1.dp, ObsidianHairline, RoundedCornerShape(10.dp))
+                                .semantics { contentDescription = "Step back 1 frame" }
+                                .clickable(role = Role.Button) {
+                                    if (isPlaying) onPlayingChange(false)
+                                    val step = frameDurationUs(project.fps)
+                                    onPlayheadChange((playheadUsProvider() - step).coerceAtLeast(0L))
+                                }.padding(horizontal = 8.dp, vertical = 6.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = "◀1f",
+                            color = TimelineMuted,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                        )
+                    }
                     Box(
                         modifier =
                             Modifier
@@ -394,9 +477,32 @@ fun TimelinePanel(
                             modifier = Modifier.size(22.dp),
                         )
                     }
+                    Box(
+                        modifier =
+                            Modifier
+                                .defaultMinSize(minWidth = 44.dp, minHeight = 44.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(ObsidianElevated, RoundedCornerShape(10.dp))
+                                .border(1.dp, ObsidianHairline, RoundedCornerShape(10.dp))
+                                .semantics { contentDescription = "Step forward 1 frame" }
+                                .clickable(role = Role.Button) {
+                                    if (isPlaying) onPlayingChange(false)
+                                    val step = frameDurationUs(project.fps)
+                                    onPlayheadChange((playheadUsProvider() + step).coerceAtMost(durationUs))
+                                }.padding(horizontal = 8.dp, vertical = 6.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = "1f▶",
+                            color = TimelineMuted,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                        )
+                    }
                     TimecodeBadge(playheadUsProvider = playheadUsProvider)
                 }
-                Spacer(Modifier.weight(1f))
+                if (!compactChrome) Spacer(Modifier.weight(1f))
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(2.dp),
@@ -404,7 +510,7 @@ fun TimelinePanel(
                     ObsidianIconButton(
                         icon = StudioIcons.ZoomOut,
                         contentDescription = "Zoom out",
-                        onClick = { pxPerSecond = (pxPerSecond - 16f).coerceAtLeast(32f) },
+                        onClick = { pxPerSecond = (pxPerSecond - 16f).coerceAtLeast(24f) },
                         minTouchTarget = minTouchTarget,
                     )
                     ObsidianIconButton(
@@ -415,14 +521,14 @@ fun TimelinePanel(
                                 ((viewportWidthPx / density.density).coerceAtLeast(120f) - 16f)
                                     .toInt()
                                     .coerceAtLeast(120)
-                            pxPerSecond = (availableDp / (durationUs / 1_000_000f)).coerceIn(32f, 160f)
+                            pxPerSecond = (availableDp / (durationUs / 1_000_000f)).coerceIn(24f, 240f)
                         },
                         minTouchTarget = minTouchTarget,
                     )
                     ObsidianIconButton(
                         icon = StudioIcons.ZoomIn,
                         contentDescription = "Zoom in",
-                        onClick = { pxPerSecond = (pxPerSecond + 16f).coerceAtMost(160f) },
+                        onClick = { pxPerSecond = (pxPerSecond + 16f).coerceAtMost(240f) },
                         minTouchTarget = minTouchTarget,
                     )
                 }
@@ -750,7 +856,21 @@ fun TimelinePanel(
                         .weight(1f)
                         .fillMaxHeight()
                         .onSizeChanged { viewportWidthPx = it.width.toFloat() }
-                        .horizontalScroll(horizontalScrollState)
+                        .pointerInput(Unit) {
+                            awaitEachGesture {
+                                while (true) {
+                                    val event = awaitPointerEvent(PointerEventPass.Initial)
+                                    if (event.changes.count { it.pressed } >= 2) {
+                                        val zoom = event.calculateZoom()
+                                        if (zoom.isFinite() && abs(zoom - 1f) > 0.002f) {
+                                            pxPerSecond = (pxPerSecond * zoom).coerceIn(24f, 240f)
+                                            event.changes.forEach { it.consume() }
+                                        }
+                                    }
+                                    if (event.changes.none { it.pressed }) break
+                                }
+                            }
+                        }.horizontalScroll(horizontalScrollState)
                         .verticalScroll(trackVerticalScrollState),
             ) {
                 BeatMarkersOverlay(
@@ -877,6 +997,7 @@ private fun TimelineStaticTracksLayer(
     val trackPx = with(density) { trackHeight.toPx() }
     val edgeHitPx = with(density) { TRIM_EDGE_HIT_DP.dp.toPx() }
     val markerHitPx = with(density) { MARKER_HIT_DP.dp.toPx() }
+    val activeSnapUsState = remember { mutableStateOf<Long?>(null) }
     val totalHeight = rulerPx + trackPx * project.tracks.size
     val currentProject by rememberUpdatedState(project)
     val currentPlayheadUsProvider by rememberUpdatedState(playheadUsProvider)
@@ -1058,6 +1179,12 @@ private fun TimelineStaticTracksLayer(
                                     }
                                 val newEnd =
                                     if (hit.edge == ClipEdge.END) snapClipCandidate(rawEnd, targets) else rawEnd
+                                activeSnapUsState.value =
+                                    when {
+                                        hit.edge == ClipEdge.START && newStart != rawStart -> newStart
+                                        hit.edge == ClipEdge.END && newEnd != rawEnd -> newEnd
+                                        else -> null
+                                    }
                                 currentOnTrimClip(hit.clip.id, newStart, newEnd)
                             } else if (moving != null) {
                                 moveDeltaUsLocal += (dragX / widthPx * durationUs.toFloat()).toLong()
@@ -1079,17 +1206,27 @@ private fun TimelineStaticTracksLayer(
                                         else -> rawStart
                                     }.coerceAtLeast(0L)
                                 moveSnappedUsLocal = finalStart
+                                activeSnapUsState.value =
+                                    when {
+                                        snappedStart != rawStart -> snappedStart
+                                        snappedEnd != rawEnd -> snappedEnd
+                                        else -> null
+                                    }
                                 currentOnMoveClip(moving.id, finalStart)
                             } else {
                                 currentOnPlayheadChange(xToUs(positionX, widthPx, durationUs))
                             }
                         }
 
-                        applyDrag(slop.position.x, slop.position.x - offset.x)
-                        horizontalDrag(slop.id) { change ->
-                            change.consume()
-                            val dragX = change.position.x - change.previousPosition.x
-                            applyDrag(change.position.x, dragX)
+                        try {
+                            applyDrag(slop.position.x, slop.position.x - offset.x)
+                            horizontalDrag(slop.id) { change ->
+                                change.consume()
+                                val dragX = change.position.x - change.previousPosition.x
+                                applyDrag(change.position.x, dragX)
+                            }
+                        } finally {
+                            activeSnapUsState.value = null
                         }
 
                         val moving = moveClipLocal
@@ -1243,6 +1380,16 @@ private fun TimelineStaticTracksLayer(
             )
             drawLine(TimelineAccent, Offset(inX, 0f), Offset(inX, size.height), strokeWidth = 2f)
             drawLine(TimelineAccent, Offset(outX, 0f), Offset(outX, size.height), strokeWidth = 2f)
+        }
+        val snapUsVal = activeSnapUsState.value
+        if (snapUsVal != null) {
+            val snapX = usToX(snapUsVal, size.width, durationUs)
+            drawLine(
+                color = KinetixCyan,
+                start = Offset(snapX, 0f),
+                end = Offset(snapX, size.height),
+                strokeWidth = 2.dp.toPx(),
+            )
         }
     }
 }

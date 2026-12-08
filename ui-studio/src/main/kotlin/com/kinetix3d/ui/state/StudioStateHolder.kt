@@ -88,6 +88,8 @@ class StudioStateHolder(
     val outPointUsState = mutableLongStateOf(0L)
     val beatMarkersUsState = mutableStateOf<List<Long>>(emptyList())
     val beatSnapEnabledState = mutableStateOf(true)
+    val rippleModeState = mutableStateOf(false)
+    val syncLockState = mutableStateOf(false)
 
     // ---- Persistence status ----
     val persistenceStatusState = mutableStateOf("in-memory demo")

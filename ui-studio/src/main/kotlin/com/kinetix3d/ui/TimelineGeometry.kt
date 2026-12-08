@@ -10,7 +10,7 @@ import com.kinetix3d.model.TimelineMarker
 import kotlin.math.abs
 
 internal const val MIN_CLIP_DURATION_US = 100_000L
-internal const val TRIM_EDGE_HIT_DP = 24f
+internal const val TRIM_EDGE_HIT_DP = 48f
 internal const val MARKER_HIT_DP = 16f
 
 internal enum class ClipEdge { START, END }
@@ -52,8 +52,10 @@ internal fun hitTestClipEdge(
     val clip = hitTestClip(x, y, project, widthPx, rulerPx, trackPx, durationUs) ?: return null
     val left = (clip.startUs.toFloat() / durationUs.toFloat()) * widthPx
     val right = ((clip.startUs + clip.durationUs).toFloat() / durationUs.toFloat()) * widthPx
-    val startHit = abs(x - left) <= edgeHitPx
-    val endHit = abs(x - right) <= edgeHitPx
+    val clipWidthPx = (right - left).coerceAtLeast(0f)
+    val effectiveEdgeHitPx = minOf(edgeHitPx, clipWidthPx * 0.35f)
+    val startHit = abs(x - left) <= effectiveEdgeHitPx
+    val endHit = abs(x - right) <= effectiveEdgeHitPx
     return when {
         startHit && endHit -> {
             ClipEdgeHit(
@@ -74,6 +76,12 @@ internal fun hitTestClipEdge(
             null
         }
     }
+}
+
+/** Exact single-frame duration in microseconds for [fps] (clamped >= 1.0 fps, >= 1 us). */
+internal fun frameDurationUs(fps: Double): Long {
+    val safeFps = if (fps.isFinite() && fps >= 1.0) fps else 1.0
+    return (1_000_000.0 / safeFps).toLong().coerceAtLeast(1L)
 }
 
 internal fun hitTestMarker(

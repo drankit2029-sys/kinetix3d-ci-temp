@@ -8,8 +8,10 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
@@ -237,7 +239,17 @@ fun OmniTrackpadDeck(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             ObsidianSegmentedBar(
-                items = OmniTrackpadMode.entries.map { it.name },
+                items =
+                    OmniTrackpadMode.entries.map { m ->
+                        when (m) {
+                            OmniTrackpadMode.MOVE -> "MOVE"
+                            OmniTrackpadMode.PIVOT -> "PIVOT"
+                            OmniTrackpadMode.ROTATE -> "ROT"
+                            OmniTrackpadMode.SCALE -> "SCALE"
+                            OmniTrackpadMode.CAMERA -> "CAM"
+                            OmniTrackpadMode.PEN -> "PEN"
+                        }
+                    },
                 selectedIndex = mode.ordinal,
                 onSelect = { idx -> mode = OmniTrackpadMode.entries[idx] },
                 modifier = Modifier.weight(1f),
@@ -248,13 +260,18 @@ fun OmniTrackpadDeck(
 
         // Planar pad
         Box(
-            modifier = Modifier.fillMaxWidth().height(180.dp).defaultMinSize(minHeight = 44.dp),
+            modifier =
+                Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .heightIn(min = 110.dp)
+                    .defaultMinSize(minHeight = 44.dp),
             contentAlignment = Alignment.Center,
         ) {
             OmniPlanarPad(
                 x = seedX,
                 y = seedY,
-                modifier = Modifier.fillMaxWidth().height(180.dp),
+                modifier = Modifier.fillMaxSize(),
                 targetId = targetId,
                 xPropertyPath = xPropertyPath,
                 yPropertyPath = yPropertyPath,

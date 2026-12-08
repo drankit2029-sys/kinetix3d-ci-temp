@@ -327,6 +327,20 @@ GATE_D=PASS
 run_tail_clip t1_open_starter_sheet t1 || GATE_D=FAIL
 run_tail_clip t2_switch_trackpad t2 || GATE_D=FAIL
 run_tail_clip t3_switch_node_studio t3 || GATE_D=FAIL
+# TASK-008B §0.5.3: idle-device pre-check before t4 (up to 30s). Poll for any
+# foreign scrcpy holding a virtual display so parallel-worker CPU contention
+# never contaminates t4 framestats. Our own sessions are stopped between
+# clips, so any scrcpy PID / SurfaceFlinger scrcpy display here is foreign.
+for idle_try in $(seq 1 15); do
+  FOREIGN_SCRCPY=$(pgrep -x scrcpy 2>/dev/null | grep -v "^${SCRCPY_PID:-}$" | tr '\n' ',' || true)
+  FOREIGN_SF=$(adb -s "$PHONE" shell dumpsys SurfaceFlinger --display-id 2>/dev/null | awk '/scrcpy/ {print $2}' | tr '\n' ' ' || true)
+  if [ -z "$FOREIGN_SCRCPY" ] && [ -z "$(echo "$FOREIGN_SF" | tr -d ' ')" ]; then
+    log_assert "gate_d_t4_idle_precheck=IDLE try=$idle_try foreign_scrcpy=none foreign_sf=none"
+    break
+  fi
+  log_assert "gate_d_t4_idle_precheck=WAIT try=$idle_try foreign_scrcpy=$FOREIGN_SCRCPY foreign_sf=$FOREIGN_SF"
+  sleep 2
+done
 run_tail_clip t4_continuous_60fps t4 || GATE_D=FAIL
 log_assert "gate_d=$GATE_D"
 

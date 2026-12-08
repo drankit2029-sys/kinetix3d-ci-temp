@@ -455,6 +455,43 @@ object ProjectEditor {
         )
     }
 
+    /**
+     * Removes [clipId] and shifts every downstream clip (`timelineInUs >= clip.timelineOutUs`)
+     * on the same track — or across all tracks when [syncAllTracks] is true — left by
+     * `clip.durationUs`, clamping `timelineInUs >= 0L` while preserving each clip's duration.
+     */
+    fun rippleDelete(
+        state: ProjectState,
+        clipId: String,
+        syncAllTracks: Boolean = false,
+    ): ProjectState {
+        val composition = state.activeComposition()
+        val clip = composition.clips[clipId] ?: return state
+        val shiftUs = clip.durationUs
+        var updatedClips = composition.clips.remove(clipId)
+        composition.clips.forEach { (id, other) ->
+            if (id != clipId &&
+                other.timelineInUs >= clip.timelineOutUs &&
+                (syncAllTracks || other.trackId == clip.trackId)
+            ) {
+                val dur = other.durationUs.coerceAtLeast(MIN_CLIP_DURATION_US)
+                val newIn = (other.timelineInUs - shiftUs).coerceAtLeast(0L)
+                updatedClips =
+                    updatedClips.putting(
+                        id,
+                        other.copy(
+                            timelineInUs = newIn,
+                            timelineOutUs = newIn + dur,
+                        ),
+                    )
+            }
+        }
+        val updatedComposition = composition.copy(clips = updatedClips)
+        return state.copy(
+            compositions = state.compositions.putting(composition.compositionId, updatedComposition),
+        )
+    }
+
     private fun nextAudioTrackId(composition: CompositionGraph): String {
         val highest =
             composition.tracks

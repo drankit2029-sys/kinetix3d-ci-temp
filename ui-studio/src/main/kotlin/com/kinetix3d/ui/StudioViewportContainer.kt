@@ -12,6 +12,11 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateRotation
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -47,6 +52,8 @@ import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
@@ -59,6 +66,8 @@ import com.kinetix3d.media.DecoderPool
 import com.kinetix3d.model.DeviceCapabilityProfile
 import com.kinetix3d.model.NodeGraph
 import com.kinetix3d.model.Stage3DAndSimSchemas
+import com.kinetix3d.model.TransformBlock
+import com.kinetix3d.model.TransientOverrideMap
 import com.kinetix3d.model.displayName
 import com.kinetix3d.render.KinetixRenderView
 import com.kinetix3d.render.LoupeSpec
@@ -132,6 +141,12 @@ internal fun StudioViewportContainer(
     onRegisterRenderView: (KinetixRenderView) -> Unit,
     onRelinkMedia: () -> Unit = {},
     onClearBrokenSource: () -> Unit = {},
+    activeClipIdProvider: () -> String? = {
+        holder.timeline.demoState
+            .activeComposition()
+            .clips.keys
+            .firstOrNull()
+    },
 ) {
     // Leaf read (TASK-007I-C §1.2): the root passes a provider so playhead-
     // derived path changes never recompose KinetixStudioApp.
@@ -153,6 +168,7 @@ internal fun StudioViewportContainer(
     // below (plain taps outside POLYGON_PEN must never raise the loupe).
     val currentPolygonPenEnabled by rememberUpdatedState(polygonPenEnabled)
     val currentViewportOverlayMode by rememberUpdatedState(viewportOverlayMode)
+    val currentActiveClipIdProvider by rememberUpdatedState(activeClipIdProvider)
     LaunchedEffect(polygonPenEnabled) {
         if (!polygonPenEnabled) holder.loupeActiveState.value = false
     }
@@ -447,6 +463,95 @@ internal fun StudioViewportContainer(
                     // imperative forward; KinetixRecomp==0
                     holder.renderViewState.value?.setViewerSplit(activeCompareNodeId, fraction)
                 },
+            )
+        }
+        if (viewportOverlayMode == ViewportOverlayMode.NONE &&
+            !previewFullscreen &&
+            previewVisibleState.value &&
+            !imeVisible &&
+            activeSourcePath != null &&
+            mediaError == null
+        ) {
+            Box(
+                modifier =
+                    Modifier
+                        .matchParentSize()
+                        .pointerInput(Unit) {
+                            awaitEachGesture {
+                                val down = awaitFirstDown(requireUnconsumed = false)
+                                val downPos = down.position
+                                val downTimeMs = down.uptimeMillis
+                                var lastEventTimeMs = downTimeMs
+                                var transformed = false
+                                var maxPointers = 1
+                                var releasedCleanly = false
+                                var transforming = false
+                                val clipId = holder.selectedClipIdState.value ?: currentActiveClipIdProvider() ?: ""
+                                val initialBlock =
+                                    holder.timeline.demoState
+                                        .activeComposition()
+                                        .clips[clipId]
+                                        ?.transform ?: TransformBlock()
+                                var state = PreviewCanvasTransformMath.fromTransformBlock(initialBlock)
+                                try {
+                                    while (true) {
+                                        val event = awaitPointerEvent()
+                                        lastEventTimeMs =
+                                            event.changes.maxOfOrNull { it.uptimeMillis } ?: lastEventTimeMs
+                                        maxPointers = maxOf(maxPointers, event.changes.count { it.pressed })
+                                        val firstPos = event.changes.firstOrNull()?.position
+                                        if (maxPointers >= 2 ||
+                                            (
+                                                firstPos != null &&
+                                                    (firstPos - downPos).getDistance() > viewConfiguration.touchSlop
+                                            )
+                                        ) {
+                                            transforming = true
+                                        }
+                                        if (transforming && clipId.isNotEmpty()) {
+                                            transformed = true
+                                            val pan = event.calculatePan()
+                                            val zoom = event.calculateZoom()
+                                            val rot = event.calculateRotation()
+                                            event.changes.forEach { it.consume() }
+                                            val result =
+                                                PreviewCanvasTransformMath.applyGestureDelta(
+                                                    state,
+                                                    pan.x,
+                                                    pan.y,
+                                                    zoom,
+                                                    rot,
+                                                    size.width.toFloat(),
+                                                    size.height.toFloat(),
+                                                )
+                                            state = result.state
+                                            if (holder.previewAxisLockState.value != result.axisLock) {
+                                                holder.previewAxisLockState.value = result.axisLock
+                                            }
+                                            transientMutationManager.setBatch(
+                                                PreviewCanvasTransformMath.toOverrideMap(clipId, state),
+                                            )
+                                            holder.renderViewState.value?.setTransientOverrides(
+                                                transientMutationManager.snapshot(),
+                                            )
+                                        }
+                                        if (event.changes.none { it.pressed }) break
+                                    }
+                                    releasedCleanly = true
+                                } finally {
+                                    holder.previewAxisLockState.value = AxisLock.NONE
+                                    if (transformed && clipId.isNotEmpty()) {
+                                        val committed = TransientOverrideMap.of(transientMutationManager.commit())
+                                        holder.timeline.updateClipTransform(clipId, committed)
+                                        holder.renderViewState.value?.setTransientOverrides(TransientOverrideMap.EMPTY)
+                                    } else if (releasedCleanly && !transformed && maxPointers == 1 &&
+                                        (lastEventTimeMs - downTimeMs) < 300L
+                                    ) {
+                                        holder.playback.isPlayingState.value = !holder.playback.isPlayingState.value
+                                    }
+                                }
+                            }
+                        },
             )
         }
         if (!previewFullscreen && previewVisibleState.value) {
@@ -787,6 +892,33 @@ internal fun StudioTelemetryBar(
             modifier = Modifier.weight(1f, fill = false),
         )
         Spacer(Modifier.weight(1f))
+        val currentPreset = CanvasAspectPreset.fromDimensions(demoState.settings.width, demoState.settings.height)
+        Box(
+            modifier =
+                Modifier
+                    .defaultMinSize(minWidth = 44.dp, minHeight = 44.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(ObsidianElevated, RoundedCornerShape(999.dp))
+                    .border(1.dp, ObsidianHairline, RoundedCornerShape(999.dp))
+                    .semantics { contentDescription = "Canvas aspect ratio ${currentPreset.label}" }
+                    .clickable(role = Role.Button) {
+                        val settings = holder.timeline.demoState.settings
+                        val next =
+                            CanvasAspectPreset.nextPreset(
+                                CanvasAspectPreset.fromDimensions(settings.width, settings.height),
+                            )
+                        holder.timeline.applySettings(next.width, next.height, settings.fps)
+                    }.padding(horizontal = 10.dp, vertical = 6.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = currentPreset.label,
+                color = InkPrimary,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+            )
+        }
         // Phase 7A: compact safe-zone preset toggle pill (>= 44.dp Obsidian).
         Box(
             modifier =

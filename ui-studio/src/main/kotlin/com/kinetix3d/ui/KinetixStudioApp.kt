@@ -892,6 +892,7 @@ fun KinetixStudioApp(
                         media.clearBrokenSource(activeSourcePathState.value)
                         renderView?.setSourcePath(null)
                     },
+                    activeClipIdProvider = { activeClipProvider()?.clipId },
                 )
 
                 StudioDialogHost(

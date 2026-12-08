@@ -56,12 +56,15 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.isMetaPressed
 import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -979,6 +982,15 @@ internal fun StudioTimelineDeck(
                 LowerDeckContextualHeader(
                     title = "Transform · $contextualClipName",
                     onDone = { holder.lowerDeckTabState.intValue = LOWER_DECK_TIMELINE },
+                    onReset = {
+                        val resetClipId = holder.selectedClipIdState.value ?: activeClipProvider()?.clipId ?: ""
+                        holder.nodeGraph.transientMutationManager.clearAll()
+                        holder.renderViewState.value?.setTransientOverrides(TransientOverrideMap.EMPTY)
+                        holder.previewAxisLockState.value = AxisLock.NONE
+                        if (resetClipId.isNotEmpty()) {
+                            holder.timeline.resetClipTransform(resetClipId)
+                        }
+                    },
                 )
                 OmniTrackpadDeck(
                     modifier = Modifier.fillMaxWidth().weight(1f).padding(8.dp),
@@ -1038,6 +1050,7 @@ internal fun StudioTimelineDeck(
 private fun LowerDeckContextualHeader(
     title: String,
     onDone: () -> Unit,
+    onReset: (() -> Unit)? = null,
 ) {
     Row(
         modifier =
@@ -1056,6 +1069,29 @@ private fun LowerDeckContextualHeader(
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f),
         )
+        if (onReset != null) {
+            Box(
+                modifier =
+                    Modifier
+                        .defaultMinSize(minWidth = 44.dp, minHeight = 44.dp)
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(com.kinetix3d.ui.theme.ObsidianElevated, RoundedCornerShape(999.dp))
+                        .border(1.dp, ObsidianHairline, RoundedCornerShape(999.dp))
+                        .semantics { contentDescription = "Reset clip transform" }
+                        .clickable(role = Role.Button) { onReset() }
+                        .padding(horizontal = 14.dp, vertical = 6.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = "Reset",
+                    color = InkPrimary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                )
+            }
+            Spacer(modifier = Modifier.width(8.dp))
+        }
         Box(
             modifier =
                 Modifier
@@ -1106,7 +1142,14 @@ internal fun StudioTimelinePanel(
         selectedClipId = holder.selectedClipIdState.value,
         onSelectClip = { holder.selectedClipIdState.value = it },
         onTrimClip = { id, start, end ->
-            timeline.demoState = timeline.demoState.trimClip(id, start, end)
+            val existing = timeline.demoState.activeComposition().clips[id]
+            if (holder.rippleModeState.value && existing != null && start == existing.timelineInUs &&
+                end != existing.timelineOutUs
+            ) {
+                timeline.demoState = ProjectEditor.rippleTrimOut(timeline.demoState, id, end)
+            } else {
+                timeline.demoState = timeline.demoState.trimClip(id, start, end)
+            }
         },
         onTrimStart = { timeline.trimBefore = timeline.demoState },
         onTrimEnd = {
@@ -1117,7 +1160,13 @@ internal fun StudioTimelinePanel(
         onSlipClip = { id, delta -> timeline.slipClip(id, delta) },
         onSlideClip = { id, delta -> timeline.slideClip(id, delta) },
         onSplitClip = { id -> timeline.splitClip(id, holder.playheadUsState.longValue) },
-        onDeleteClip = { id -> timeline.deleteClip(id) },
+        onDeleteClip = { id ->
+            timeline.deleteClip(
+                id,
+                ripple = holder.rippleModeState.value,
+                syncAllTracks = holder.syncLockState.value,
+            )
+        },
         onDetachAudio = { id -> timeline.detachAudio(id) },
         onMoveClipStart = { timeline.moveBefore = timeline.demoState },
         onMoveClip = { id, startUs ->
@@ -1142,6 +1191,10 @@ internal fun StudioTimelinePanel(
         onOpenTransform = { holder.lowerDeckTabState.intValue = LOWER_DECK_TRACKPAD },
         onOpenCurve = { holder.lowerDeckTabState.intValue = LOWER_DECK_CURVE },
         onAddTrack = { timeline.addTrack(it) },
+        rippleMode = holder.rippleModeState.value,
+        onToggleRippleMode = { holder.rippleModeState.value = !holder.rippleModeState.value },
+        syncLock = holder.syncLockState.value,
+        onToggleSyncLock = { holder.syncLockState.value = !holder.syncLockState.value },
         modifier = modifier.clip(RoundedCornerShape(12.dp)),
     )
 }
@@ -1307,21 +1360,31 @@ internal fun StudioDialogHost(
                 onDismissRequest = { holder.showShortcutsState.value = false },
                 title = { Text("Keyboard shortcuts") },
                 text = {
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Column(
+                        modifier = Modifier.verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
                         listOf(
                             "Space — play / pause",
-                            "Home / ← / → — seek 0.5s",
+                            "J — step back 1 frame (paused)",
+                            "K — pause",
+                            "L — play; press again to step forward 1 frame",
+                            "← / → — step 1 frame when paused, seek 0.5s when playing",
+                            "Ctrl+← / → (Cmd+← / →) — seek 0.5s",
+                            "Home — seek to start",
+                            "M — add marker at playhead",
+                            "B / Ctrl+B — razor split at playhead (Shift+B splits all)",
                             "C — cycle selected clip",
                             "S — split selected clip",
                             "Shift+S — split all tracks",
-                            "Del / Backspace — delete clip",
+                            "Del / Backspace — delete clip (ripple if Ripple is on)",
                             "R — ripple trim out 0.5s",
                             "D — detach audio",
                             ", / . — slip source −/+0.5s",
                             "; / ' — slide clip −/+0.5s",
                             "Shift+← / → — move clip 0.5s",
                             "I / O — set in / out point",
-                            "Ctrl+Z / Ctrl+Shift+Z — undo / redo",
+                            "Ctrl+Z / Cmd+Z — undo; Ctrl+Shift+Z / Cmd+Shift+Z / Ctrl+Y — redo",
                         ).forEach { line ->
                             Text(line, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
@@ -2236,11 +2299,56 @@ internal fun Modifier.studioKeyboardShortcuts(
         if (isTextInputFocused || hasModalDialog) {
             return@onPreviewKeyEvent false
         }
-        if (event.isCtrlPressed && event.key == Key.Z) {
+        val stepFrameUs = frameDurationUs(timeline.demoState.settings.fps)
+        if ((event.isCtrlPressed || event.isMetaPressed) && event.key == Key.Z) {
             if (event.isShiftPressed) timeline.redo() else timeline.undo()
             return@onPreviewKeyEvent true
         }
+        if ((event.isCtrlPressed || event.isMetaPressed) && event.key == Key.Y) {
+            timeline.redo()
+            return@onPreviewKeyEvent true
+        }
         when (event.key) {
+            Key.B -> {
+                if (event.isShiftPressed) {
+                    timeline.splitAll(holder.playheadUsState.longValue)
+                } else {
+                    holder.selectedClipIdState.value?.let {
+                        timeline.splitClip(it, holder.playheadUsState.longValue)
+                    } ?: timeline.splitAll(holder.playheadUsState.longValue)
+                }
+                true
+            }
+
+            Key.J -> {
+                holder.playback.isPlayingState.value = false
+                holder.playback.onPlayheadChange(
+                    (holder.playheadUsState.longValue - stepFrameUs).coerceAtLeast(0L),
+                )
+                true
+            }
+
+            Key.K -> {
+                holder.playback.isPlayingState.value = false
+                true
+            }
+
+            Key.L -> {
+                if (!holder.playback.isPlayingState.value) {
+                    holder.playback.isPlayingState.value = true
+                } else {
+                    holder.playback.onPlayheadChange(
+                        (holder.playheadUsState.longValue + stepFrameUs).coerceAtMost(durationUsProvider()),
+                    )
+                }
+                true
+            }
+
+            Key.M -> {
+                timeline.addMarker(holder.playheadUsState.longValue)
+                true
+            }
+
             Key.C -> {
                 timeline.cycleClip()
                 true
@@ -2323,7 +2431,13 @@ internal fun Modifier.studioKeyboardShortcuts(
             }
 
             Key.Delete, Key.Backspace -> {
-                holder.selectedClipIdState.value?.let { timeline.deleteClip(it) }
+                holder.selectedClipIdState.value?.let {
+                    timeline.deleteClip(
+                        it,
+                        ripple = holder.rippleModeState.value,
+                        syncAllTracks = holder.syncLockState.value,
+                    )
+                }
                 true
             }
 
@@ -2338,24 +2452,58 @@ internal fun Modifier.studioKeyboardShortcuts(
             }
 
             Key.DirectionLeft -> {
-                if (event.isShiftPressed) {
-                    timeline.moveSelected(-KEY_SEEK_STEP_US)
-                } else {
-                    holder.playback.onPlayheadChange(
-                        (holder.playheadUsState.longValue - KEY_SEEK_STEP_US).coerceAtLeast(0L),
-                    )
+                when {
+                    event.isShiftPressed -> {
+                        timeline.moveSelected(-KEY_SEEK_STEP_US)
+                    }
+
+                    event.isCtrlPressed || event.isMetaPressed -> {
+                        holder.playback.onPlayheadChange(
+                            (holder.playheadUsState.longValue - KEY_SEEK_STEP_US).coerceAtLeast(0L),
+                        )
+                    }
+
+                    !holder.playback.isPlayingState.value -> {
+                        holder.playback.onPlayheadChange(
+                            (holder.playheadUsState.longValue - stepFrameUs).coerceAtLeast(0L),
+                        )
+                    }
+
+                    else -> {
+                        holder.playback.onPlayheadChange(
+                            (holder.playheadUsState.longValue - KEY_SEEK_STEP_US).coerceAtLeast(0L),
+                        )
+                    }
                 }
                 true
             }
 
             Key.DirectionRight -> {
-                if (event.isShiftPressed) {
-                    timeline.moveSelected(KEY_SEEK_STEP_US)
-                } else {
-                    holder.playback.onPlayheadChange(
-                        (holder.playheadUsState.longValue + KEY_SEEK_STEP_US)
-                            .coerceAtMost(durationUsProvider()),
-                    )
+                when {
+                    event.isShiftPressed -> {
+                        timeline.moveSelected(KEY_SEEK_STEP_US)
+                    }
+
+                    event.isCtrlPressed || event.isMetaPressed -> {
+                        holder.playback.onPlayheadChange(
+                            (holder.playheadUsState.longValue + KEY_SEEK_STEP_US)
+                                .coerceAtMost(durationUsProvider()),
+                        )
+                    }
+
+                    !holder.playback.isPlayingState.value -> {
+                        holder.playback.onPlayheadChange(
+                            (holder.playheadUsState.longValue + stepFrameUs)
+                                .coerceAtMost(durationUsProvider()),
+                        )
+                    }
+
+                    else -> {
+                        holder.playback.onPlayheadChange(
+                            (holder.playheadUsState.longValue + KEY_SEEK_STEP_US)
+                                .coerceAtMost(durationUsProvider()),
+                        )
+                    }
                 }
                 true
             }

@@ -98,7 +98,7 @@ fun StarterTemplateGallerySheet(
     val progressState =
         animateFloatAsState(
             targetValue = if (visibleState.value) 1f else 0f,
-            animationSpec = tween(durationMillis = 240),
+            animationSpec = tween(durationMillis = 350),
             label = "starterSheet",
         )
     // TASK-008A §0.5: 2-frame idle startup pre-warm (never read in the
