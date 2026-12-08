@@ -30,8 +30,17 @@ JSON: {"status": "PASS"|"FAIL", "frame_count": N,
        "active_motion_window": [start, end] | null,
        "multi_frame_freezes": [...], "black_flash_or_band_frames": [...],
        "snapback_flickers": [...], "framestats": {...} | null,
+       "allow_capture_duplicates": bool,
        "failures": [...]}
 Exit 0 on PASS, 1 on FAIL.
+
+Opt-in --allow-capture-duplicates (TASK-007I-D §3 Option 1, used ONLY on
+t4_continuous_60fps): multi_frame_freezes are still computed and recorded
+for full transparency, but that single failure trigger is skipped. Every
+other strict check still applies unchanged: non-empty active_motion_window,
+0 black-flash/perimeter-band frames, 0 snap-back flickers, total_frames > 0,
+and framestats.janky_frames_pct <= max. Default False keeps t1/t2/t3 and all
+future UI transition tests strictly unchanged.
 """
 
 import argparse
@@ -267,7 +276,7 @@ def parse_framestats(text):
 
 def analyze_frames(paths, fps=60.0, motion_threshold=1.0, freeze_threshold=0.15,
                    min_freeze_frames=2, snapback_ratio=0.25, max_jank_pct=5.0,
-                   framestats_text=None):
+                   framestats_text=None, allow_capture_duplicates=False):
     failures = []
     deltas = []  # deltas[i] = MAD(frame[i], frame[i-1]) for i >= 1; index 0 unused
     black_frames = []
@@ -317,7 +326,7 @@ def analyze_frames(paths, fps=60.0, motion_threshold=1.0, freeze_threshold=0.15,
         failures.append(
             "zero_active_motion: no frame transition >= motion_threshold %s" % motion_threshold
         )
-    if freezes:
+    if freezes and not allow_capture_duplicates:
         failures.append("multi_frame_freezes: %d freeze run(s) >= %d frames inside active motion window"
                         % (len(freezes), min_freeze_frames))
     if black_frames:
@@ -342,6 +351,7 @@ def analyze_frames(paths, fps=60.0, motion_threshold=1.0, freeze_threshold=0.15,
         "black_flash_or_band_frames": black_frames,
         "snapback_flickers": snapbacks,
         "framestats": stats,
+        "allow_capture_duplicates": bool(allow_capture_duplicates),
         "failures": failures,
     }
 
@@ -371,6 +381,16 @@ def main(argv=None):
     parser.add_argument("--min-freeze-frames", type=int, default=2)
     parser.add_argument("--snapback-ratio", type=float, default=0.25)
     parser.add_argument("--max-jank-pct", type=float, default=5.0)
+    parser.add_argument(
+        "--allow-capture-duplicates",
+        action="store_true",
+        default=False,
+        help=(
+            "Record but do not fail on multi-frame capture duplicates "
+            "(TASK-007I-D Option 1, t4_continuous_60fps only). All other "
+            "strict checks still apply."
+        ),
+    )
     parser.add_argument("--json-out", default=None)
     args = parser.parse_args(argv)
 
@@ -395,6 +415,7 @@ def main(argv=None):
             snapback_ratio=args.snapback_ratio,
             max_jank_pct=args.max_jank_pct,
             framestats_text=framestats_text,
+            allow_capture_duplicates=args.allow_capture_duplicates,
         )
     finally:
         if tmpdir:

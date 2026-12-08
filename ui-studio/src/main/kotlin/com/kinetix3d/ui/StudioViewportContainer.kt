@@ -12,6 +12,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -24,6 +25,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
@@ -583,13 +586,24 @@ internal fun StudioTopBar(
     minTouchTarget: Dp,
 ) {
     val timeline = holder.timeline
+    val isCompactPortrait = layoutMode == StudioLayoutMode.COMPACT_PORTRAIT
     Row(
-        modifier = modifier.fillMaxWidth().padding(horizontal = 10.dp),
+        modifier =
+            modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp)
+                .then(
+                    if (isCompactPortrait) {
+                        Modifier.horizontalScroll(rememberScrollState())
+                    } else {
+                        Modifier
+                    },
+                ),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         Row(
-            modifier = Modifier.weight(1f),
+            modifier = if (isCompactPortrait) Modifier else Modifier.weight(1f),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
@@ -650,7 +664,12 @@ internal fun StudioTopBar(
             )
         }
         // Phase 5D: TIMELINE <-> NODE_STUDIO workspace toggle (clock stays hoisted)
+        // TASK-007I-D portrait crash guard: the segmented bar contains its own
+        // horizontalScroll; inside the scrollable portrait top bar it would
+        // otherwise be measured with infinite width (IllegalStateException on
+        // device). A bounded width keeps its natural ~188.dp size finite.
         ObsidianSegmentedBar(
+            modifier = if (isCompactPortrait) Modifier.widthIn(max = 200.dp) else Modifier,
             items = listOf("Timeline", "Node Studio"),
             selectedIndex =
                 if (holder.workspaceModeState.value == StudioWorkspaceMode.NODE_STUDIO) {

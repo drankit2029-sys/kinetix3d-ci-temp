@@ -30,6 +30,8 @@ def _load_module(name, path):
 
 
 CHECK_MOD = _load_module("check_ui_screenshots", CHECK_SCRIPT)
+ANIM_SCRIPT = SCRIPTS_DIR / "analyze_animation_clip.py"
+ANALYZER_MOD = _load_module("analyze_animation_clip", ANIM_SCRIPT)
 
 
 def _paeth(a, b, c):
@@ -309,6 +311,175 @@ class CheckUiScreenshotsTest(unittest.TestCase):
             result = CHECK_MOD.check_png_file(path)
             self.assertEqual(result["status"], "PASS", result)
             self.assertGreater(result["center_std"], 2.0, result)
+
+
+class AllowCaptureDuplicatesTest(unittest.TestCase):
+    """TASK-007I-D §3 Option 1: --allow-capture-duplicates skips ONLY the
+    multi_frame_freezes failure trigger (recording it transparently) and
+    still strictly enforces black-flash, snap-back, active-motion-window,
+    and framestats jank checks. Default mode is unchanged strict."""
+
+    WIDTH = 64
+    HEIGHT = 48
+    BACKGROUND = (11, 13, 18)
+    BAR = (240, 240, 240)
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = self.tmp.name
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _frame_rgb(self, bar_x, pure_black=False):
+        rgb = bytearray()
+        for y in range(self.HEIGHT):
+            for x in range(self.WIDTH):
+                if pure_black:
+                    rgb.extend((0, 0, 0))
+                elif bar_x <= x < bar_x + 10:
+                    rgb.extend(self.BAR)
+                else:
+                    rgb.extend(self.BACKGROUND)
+        return bytes(rgb)
+
+    def _write_clip(self, positions, black_index=None):
+        paths = []
+        for index, bar_x in enumerate(positions):
+            path = os.path.join(self.dir, "frame_%05d.png" % index)
+            write_png_stdlib(
+                path,
+                self.WIDTH,
+                self.HEIGHT,
+                self._frame_rgb(bar_x, pure_black=(index == black_index)),
+            )
+            paths.append(path)
+        return paths
+
+    def _framestats(self, total=100, janky=3):
+        pct = 100.0 * janky / total if total else 0.0
+        return (
+            "Total frames rendered: %d\n"
+            "Janky frames: %d (%.2f%%)\n"
+            "90th percentile: 12.00ms\n"
+            "95th percentile: 14.00ms\n"
+            "99th percentile: 16.00ms\n"
+            "Number Missed Vsync: 1\n" % (total, janky, pct)
+        )
+
+    def _clean_positions(self, count=20):
+        return [4 + 2 * i for i in range(count)]
+
+    def _freeze_positions(self):
+        positions = self._clean_positions(10)
+        # Duplicate the middle frame twice: two consecutive zero transitions
+        # (>= 33 ms at 60 fps) strictly inside the active motion window.
+        return positions[:5] + [positions[4], positions[4]] + positions[5:]
+
+    def test_default_strict_mode_fails_on_two_frame_freeze(self):
+        paths = self._write_clip(self._freeze_positions())
+        result = ANALYZER_MOD.analyze_frames(
+            paths,
+            framestats_text=self._framestats(),
+            allow_capture_duplicates=False,
+        )
+        self.assertEqual(result["status"], "FAIL", result)
+        self.assertGreaterEqual(len(result["multi_frame_freezes"]), 1)
+        self.assertTrue(
+            any("multi_frame_freezes" in f for f in result["failures"]),
+            result["failures"],
+        )
+        self.assertFalse(result["allow_capture_duplicates"])
+
+    def test_allow_capture_duplicates_passes_on_periodic_duplicates(self):
+        paths = self._write_clip(self._freeze_positions())
+        result = ANALYZER_MOD.analyze_frames(
+            paths,
+            framestats_text=self._framestats(total=100, janky=3),
+            allow_capture_duplicates=True,
+        )
+        self.assertEqual(result["status"], "PASS", result["failures"])
+        # Freezes are still computed and recorded for full transparency.
+        self.assertGreaterEqual(len(result["multi_frame_freezes"]), 1)
+        self.assertEqual(result["black_flash_or_band_frames"], [])
+        self.assertEqual(result["snapback_flickers"], [])
+        self.assertIsNotNone(result["active_motion_window"])
+        self.assertEqual(result["framestats"]["total_frames"], 100)
+        self.assertLessEqual(result["framestats"]["janky_frames_pct"], 5.0)
+        self.assertTrue(result["allow_capture_duplicates"])
+
+    def test_allow_capture_duplicates_still_fails_on_black_flash(self):
+        paths = self._write_clip(self._clean_positions(), black_index=10)
+        result = ANALYZER_MOD.analyze_frames(
+            paths,
+            framestats_text=self._framestats(),
+            allow_capture_duplicates=True,
+        )
+        self.assertEqual(result["status"], "FAIL", result)
+        self.assertGreaterEqual(len(result["black_flash_or_band_frames"]), 1)
+
+    def test_allow_capture_duplicates_still_fails_on_snapback(self):
+        snap = [4, 6, 8, 10, 12, 16, 12, 24, 26, 28, 30, 32]
+        paths = self._write_clip(snap)
+        result = ANALYZER_MOD.analyze_frames(
+            paths,
+            framestats_text=self._framestats(),
+            allow_capture_duplicates=True,
+        )
+        self.assertEqual(result["status"], "FAIL", result)
+        self.assertGreaterEqual(len(result["snapback_flickers"]), 1)
+
+    def test_allow_capture_duplicates_still_fails_on_empty_motion_window(self):
+        paths = self._write_clip([20] * 12)
+        result = ANALYZER_MOD.analyze_frames(
+            paths,
+            framestats_text=self._framestats(),
+            allow_capture_duplicates=True,
+        )
+        self.assertEqual(result["status"], "FAIL", result)
+        self.assertIsNone(result["active_motion_window"])
+
+    def test_allow_capture_duplicates_still_fails_on_jank_over_5pct(self):
+        paths = self._write_clip(self._freeze_positions())
+        result = ANALYZER_MOD.analyze_frames(
+            paths,
+            framestats_text=self._framestats(total=100, janky=12),
+            allow_capture_duplicates=True,
+        )
+        self.assertEqual(result["status"], "FAIL", result)
+        self.assertAlmostEqual(result["framestats"]["janky_frames_pct"], 12.0)
+        self.assertTrue(
+            any("framestats_janky" in f for f in result["failures"]),
+            result["failures"],
+        )
+
+    def test_allow_capture_duplicates_cli_flag(self):
+        self._write_clip(self._freeze_positions())
+        stats_path = os.path.join(self.dir, "framestats.txt")
+        with open(stats_path, "w", encoding="utf-8") as fh:
+            fh.write(self._framestats())
+        strict_code = ANALYZER_MOD.main(
+            ["--frames-dir", self.dir, "--framestats", stats_path]
+        )
+        self.assertEqual(strict_code, 1)
+        json_path = os.path.join(self.dir, "result_allow.json")
+        allow_code = ANALYZER_MOD.main(
+            [
+                "--frames-dir",
+                self.dir,
+                "--framestats",
+                stats_path,
+                "--allow-capture-duplicates",
+                "--json-out",
+                json_path,
+            ]
+        )
+        self.assertEqual(allow_code, 0)
+        with open(json_path, "r", encoding="utf-8") as fh:
+            payload = json.load(fh)
+        self.assertEqual(payload["status"], "PASS")
+        self.assertTrue(payload["allow_capture_duplicates"])
+        self.assertGreaterEqual(len(payload["multi_frame_freezes"]), 1)
 
 
 if __name__ == "__main__":
