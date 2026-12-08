@@ -1852,14 +1852,11 @@ internal fun StudioDialogHost(
         onDismiss = { holder.showPrivacySheetState.value = false },
         onShareDiagnostics = onShareDiagnostics,
     )
-    StarterTemplateGallerySheet(
-        visible = holder.showStarterTemplatesState.value,
-        onSelectTemplate = { template ->
-            nodeGraph.applyPreset(template.buildGraph())
-            holder.showStarterTemplatesState.value = false
-        },
-        onDismiss = { holder.showStarterTemplatesState.value = false },
-    )
+    // TASK-007I-E §1: StarterTemplateGallerySheet is mounted as a
+    // zero-recomposition leaf directly in KinetixStudioApp's root Box
+    // (visibleState passed by reference), NOT here — reading
+    // holder.showStarterTemplatesState.value in this host would recompose
+    // the whole dialog host on every open/close.
     StudioOverlaySheets(
         holder = holder,
         exportStateFlow = exportStateFlow,

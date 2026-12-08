@@ -14,6 +14,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
@@ -25,9 +26,6 @@ import com.kinetix3d.model.TransientOverrideMap
 import com.kinetix3d.platform.api.AndroidHapticsAndInputApiManager
 import com.kinetix3d.platform.api.HapticsAndInputApiManager
 import com.kinetix3d.ui.theme.KinetixCyan
-import com.kinetix3d.ui.theme.ObsidianCanvas
-import com.kinetix3d.ui.theme.ObsidianCard
-import com.kinetix3d.ui.theme.ObsidianHairline
 
 /** Remember a platform [HapticsAndInputApiManager] (falls back to a no-op off-device). */
 @Composable
@@ -134,8 +132,8 @@ fun OmniPlanarPad(
         modifier =
             modifier
                 .fillMaxSize()
-                .background(ObsidianCanvas, RoundedCornerShape(10.dp))
-                .border(1.dp, ObsidianHairline, RoundedCornerShape(10.dp))
+                .background(Color(0xFF141923), RoundedCornerShape(10.dp))
+                .border(1.5.dp, KinetixCyan.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
                 .pointerInput(Unit) {
                     val engagePx = OmniTrackpadMath.AXIS_LOCK_ENGAGE_DP * density
                     val breakoutPx = OmniTrackpadMath.AXIS_LOCK_BREAKOUT_DP * density
@@ -281,9 +279,14 @@ fun OmniPlanarPad(
             val h = size.height
             val cx = w / 2f
             val cy = h / 2f
-            val grid = KinetixCyan.copy(alpha = 0.12f)
-            drawLine(grid, Offset(0f, cy), Offset(w, cy), strokeWidth = 1f)
-            drawLine(grid, Offset(cx, 0f), Offset(cx, h), strokeWidth = 1f)
+            val grid = KinetixCyan.copy(alpha = 0.28f)
+            drawLine(grid, Offset(0f, cy), Offset(w, cy), strokeWidth = 1.5f)
+            drawLine(grid, Offset(cx, 0f), Offset(cx, h), strokeWidth = 1.5f)
+
+            // TASK-007I-E §2: concentric reticle rings (high-contrast surface).
+            val ring = KinetixCyan.copy(alpha = 0.22f)
+            drawCircle(ring, radius = 28.dp.toPx(), center = Offset(cx, cy), style = Stroke(1.dp.toPx()))
+            drawCircle(ring, radius = 56.dp.toPx(), center = Offset(cx, cy), style = Stroke(1.dp.toPx()))
 
             val guide = KinetixCyan.copy(alpha = 0.85f)
             when (s.axisLock) {
@@ -298,8 +301,14 @@ fun OmniPlanarPad(
                 AxisLock.NONE -> {}
             }
 
-            drawCircle(ObsidianCard, radius = 10.dp.toPx(), center = Offset(cx, cy))
-            drawCircle(KinetixCyan, radius = 10.dp.toPx(), center = Offset(cx, cy), style = Stroke(1.5.dp.toPx()))
+            // TASK-007I-E §2: high-contrast 14.dp center puck + solid dot.
+            drawCircle(
+                KinetixCyan.copy(alpha = 0.25f),
+                radius = 14.dp.toPx(),
+                center = Offset(cx, cy),
+            )
+            drawCircle(KinetixCyan, radius = 14.dp.toPx(), center = Offset(cx, cy), style = Stroke(2.dp.toPx()))
+            drawCircle(KinetixCyan, radius = 4.dp.toPx(), center = Offset(cx, cy))
         }
     }
 }

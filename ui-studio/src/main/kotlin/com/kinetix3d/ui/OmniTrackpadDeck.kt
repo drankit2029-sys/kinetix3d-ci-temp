@@ -21,6 +21,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.kinetix3d.model.OverrideKey
@@ -36,7 +37,6 @@ import com.kinetix3d.ui.theme.KinetixCyan
 import com.kinetix3d.ui.theme.KinetixTimecodeStyle
 import com.kinetix3d.ui.theme.ObsidianCard
 import com.kinetix3d.ui.theme.ObsidianHairline
-import com.kinetix3d.ui.theme.ObsidianPanel
 import com.kinetix3d.ui.theme.ObsidianPillBadge
 import com.kinetix3d.ui.theme.ObsidianSegmentedBar
 
@@ -208,8 +208,8 @@ fun OmniTrackpadDeck(
         modifier =
             modifier
                 .fillMaxWidth()
-                .background(ObsidianPanel, RoundedCornerShape(12.dp))
-                .border(1.dp, ObsidianHairline, RoundedCornerShape(12.dp))
+                .background(Color(0xFF1A202C), RoundedCornerShape(12.dp))
+                .border(1.dp, Color(0xFF2E3A4E), RoundedCornerShape(12.dp))
                 .padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {

@@ -905,6 +905,19 @@ fun KinetixStudioApp(
                     deviceProfile = deviceProfile,
                     onShareDiagnostics = onShareDiagnostics,
                 )
+
+                // TASK-007I-E §1: zero-recomposition leaf starter sheet.
+                // visibleState is passed by reference (State<Boolean>,
+                // NEVER .value), so toggling showStarterTemplatesState
+                // never recomposes StudioDialogHost or this root scope.
+                StarterTemplateGallerySheet(
+                    visibleState = holder.showStarterTemplatesState,
+                    onSelectTemplate = { template ->
+                        nodeGraph.applyPreset(template.buildGraph())
+                        holder.showStarterTemplatesState.value = false
+                    },
+                    onDismiss = { holder.showStarterTemplatesState.value = false },
+                )
             }
         }
     }
