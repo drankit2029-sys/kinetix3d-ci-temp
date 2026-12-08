@@ -58,7 +58,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
-import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -331,14 +330,25 @@ fun TimelinePanel(
                 val tlWidthPx = currentTimelineWidthPx
                 val vpWidthPx = currentViewportWidthPx.coerceAtLeast(1f)
                 val playheadPx = (nextPts.toFloat() / durUs * tlWidthPx)
-                val margin = vpWidthPx * 0.2f
-                if (!horizontalScrollState.isScrollInProgress &&
-                    (
-                        playheadPx < horizontalScrollState.value + margin ||
-                            playheadPx > horizontalScrollState.value + vpWidthPx - margin
-                    )
-                ) {
-                    scrollTarget = (playheadPx - vpWidthPx / 2).toInt().coerceAtLeast(0)
+                // TASK-008C §0A.4: page-based auto-scroll. Jump only on page
+                // boundaries so horizontalScrollState.value stays constant across
+                // ~99% of playback frames (zero per-frame scroll mutations).
+                if (!horizontalScrollState.isScrollInProgress) {
+                    val scrollPx = horizontalScrollState.value
+                    scrollTarget =
+                        when {
+                            playheadPx > scrollPx + vpWidthPx * 0.85f -> {
+                                (scrollPx + vpWidthPx * 0.5f).toInt()
+                            }
+
+                            playheadPx < scrollPx -> {
+                                (playheadPx - vpWidthPx * 0.15f).toInt().coerceAtLeast(0)
+                            }
+
+                            else -> {
+                                -1
+                            }
+                        }
                 }
             }
             if (scrollTarget >= 0 && scrollTarget != horizontalScrollState.value) {
@@ -500,7 +510,7 @@ fun TimelinePanel(
                             maxLines = 1,
                         )
                     }
-                    TimecodeBadge(playheadUsProvider = playheadUsProvider)
+                    TimecodeBadge(playheadUsProvider = playheadUsProvider, isPlaying = isPlaying)
                 }
                 if (!compactChrome) Spacer(Modifier.weight(1f))
                 Row(
@@ -784,7 +794,9 @@ fun TimelinePanel(
                         timelineWidthPx = timelineWidthPx,
                         scrollPxProvider = { 0f },
                         drawCap = true,
-                        modifier = Modifier.matchParentSize(),
+                        // TASK-008C §0A.2: bounded sticky ruler -> explicit fillMaxHeight
+                        // so the 12.dp overlay can never collapse to 0 px.
+                        modifier = Modifier.fillMaxHeight().align(Alignment.TopStart),
                     )
                 }
             }
@@ -913,7 +925,9 @@ fun TimelinePanel(
                     scrollPxProvider = { 0f },
                     drawCap = false,
                     maxHeightPx = with(density) { (trackHeight * project.tracks.size).toPx() },
-                    modifier = Modifier.matchParentSize(),
+                    // TASK-008C §0A.2: inside .verticalScroll -> explicit track-stack
+                    // height so the needle spans all tracks and never collapses to 0 px.
+                    modifier = Modifier.height(trackHeight * project.tracks.size).align(Alignment.TopStart),
                 )
             }
         }
@@ -1047,6 +1061,9 @@ private fun TimelineStaticTracksLayer(
             Modifier
                 .width(width)
                 .height(with(density) { totalHeight.toDp() })
+                // TASK-008C §0A.3: isolate this Canvas in its own RenderNode so
+                // playhead ticks never re-record the static tracks layer.
+                .graphicsLayer {}
                 .pointerInput(durationUs, widthPx) {
                     detectTapGestures { offset ->
                         val marker =
@@ -1397,10 +1414,22 @@ private fun TimelineStaticTracksLayer(
 private const val TRIM_STEP_US = 500_000L
 private const val SNAP_DP = 10f
 
+/** Quantizes playhead to 10 Hz (100 ms) during playback, preserving 1 ms precision when paused/scrubbing. */
+internal fun quantizeTimecodeUs(
+    ptsUs: Long,
+    isPlaying: Boolean,
+): Long {
+    val clamped = ptsUs.coerceAtLeast(0L)
+    return if (isPlaying) (clamped / 100_000L) * 100_000L else (clamped / 1_000L) * 1_000L
+}
+
 @Composable
-private fun TimecodeBadge(playheadUsProvider: () -> Long) {
-    val quantizedUs by remember(playheadUsProvider) {
-        derivedStateOf { (playheadUsProvider() / 100_000L) * 100_000L }
+private fun TimecodeBadge(
+    playheadUsProvider: () -> Long,
+    isPlaying: Boolean = false,
+) {
+    val quantizedUs by remember(isPlaying) {
+        derivedStateOf { quantizeTimecodeUs(playheadUsProvider(), isPlaying) }
     }
     Box(
         modifier =
@@ -1427,35 +1456,46 @@ private fun TimelinePlayheadOverlay(
     maxHeightPx: Float? = null,
     modifier: Modifier = Modifier,
 ) {
-    val capPath = remember { Path() }
-    androidx.compose.foundation.layout.Spacer(
+    // TASK-008C §0A.2: RenderThread-only playhead. The needle + optional scrubber
+    // cap are recorded ONCE inside drawWithCache (Path allocation strictly at cache
+    // time, never per frame); movement happens purely in graphicsLayer, whose
+    // lambda reads snapshot state on the RenderThread without recomposition.
+    Spacer(
         modifier =
-            modifier.drawBehind {
-                val px =
-                    (playheadUsProvider().toFloat() / durationUs.coerceAtLeast(1L)) * timelineWidthPx -
-                        scrollPxProvider()
-                val needleEndY = (maxHeightPx ?: size.height).coerceAtMost(size.height)
-                // Cyan hairline needle
-                drawLine(
-                    color = KinetixCyan,
-                    start = Offset(px, 0f),
-                    end = Offset(px, needleEndY),
-                    strokeWidth = 1.5.dp.toPx(),
-                )
-                if (drawCap) {
-                    // Scrubber cap
-                    val capW = 10.dp.toPx()
-                    val capH = 12.dp.toPx()
-                    capPath.reset()
-                    capPath.moveTo(px - capW / 2f, 0f)
-                    capPath.lineTo(px + capW / 2f, 0f)
-                    capPath.lineTo(px + capW / 2f, capH * 0.65f)
-                    capPath.lineTo(px, capH)
-                    capPath.lineTo(px - capW / 2f, capH * 0.65f)
-                    capPath.close()
-                    drawPath(capPath, color = KinetixCyan)
-                }
-            },
+            modifier
+                .width(12.dp)
+                .graphicsLayer {
+                    // GraphicsLayerScope implements Density: resolve 6.dp here,
+                    // never against an unresolved outer density.
+                    val halfOverlayPx = 6.dp.toPx()
+                    val px =
+                        (playheadUsProvider().toFloat() / durationUs.coerceAtLeast(1L)) * timelineWidthPx -
+                            scrollPxProvider()
+                    translationX = px - halfOverlayPx
+                }.drawWithCache {
+                    val centerX = size.width / 2f
+                    val needleEndY = (maxHeightPx ?: size.height).coerceAtMost(size.height)
+                    val strokePx = 1.5.dp.toPx()
+                    val capPath =
+                        if (drawCap) {
+                            val capW = 10.dp.toPx()
+                            val capH = 12.dp.toPx()
+                            Path().apply {
+                                moveTo(centerX - capW / 2f, 0f)
+                                lineTo(centerX + capW / 2f, 0f)
+                                lineTo(centerX + capW / 2f, capH * 0.65f)
+                                lineTo(centerX, capH)
+                                lineTo(centerX - capW / 2f, capH * 0.65f)
+                                close()
+                            }
+                        } else {
+                            null
+                        }
+                    onDrawBehind {
+                        drawLine(KinetixCyan, Offset(centerX, 0f), Offset(centerX, needleEndY), strokeWidth = strokePx)
+                        capPath?.let { drawPath(it, color = KinetixCyan) }
+                    }
+                },
     )
 }
 

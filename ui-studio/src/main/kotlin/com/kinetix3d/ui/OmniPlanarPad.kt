@@ -13,6 +13,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -132,6 +133,7 @@ fun OmniPlanarPad(
         modifier =
             modifier
                 .fillMaxSize()
+                .clip(RoundedCornerShape(10.dp))
                 .background(Color(0xFF141923), RoundedCornerShape(10.dp))
                 .border(1.5.dp, KinetixCyan.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
                 .pointerInput(Unit) {
@@ -284,9 +286,22 @@ fun OmniPlanarPad(
             drawLine(grid, Offset(cx, 0f), Offset(cx, h), strokeWidth = 1.5f)
 
             // TASK-007I-E §2: concentric reticle rings (high-contrast surface).
+            // TASK-008C §0B.2: every radius clamps to maxRadius so the reticle can
+            // never bleed past the pad border into the mode strip or Z-Position.
+            val maxRadius = (size.minDimension / 2f - 4.dp.toPx()).coerceAtLeast(0f)
             val ring = KinetixCyan.copy(alpha = 0.22f)
-            drawCircle(ring, radius = 28.dp.toPx(), center = Offset(cx, cy), style = Stroke(1.dp.toPx()))
-            drawCircle(ring, radius = 56.dp.toPx(), center = Offset(cx, cy), style = Stroke(1.dp.toPx()))
+            drawCircle(
+                ring,
+                radius = 28.dp.toPx().coerceAtMost(maxRadius),
+                center = Offset(cx, cy),
+                style = Stroke(1.dp.toPx()),
+            )
+            drawCircle(
+                ring,
+                radius = 56.dp.toPx().coerceAtMost(maxRadius),
+                center = Offset(cx, cy),
+                style = Stroke(1.dp.toPx()),
+            )
 
             val guide = KinetixCyan.copy(alpha = 0.85f)
             when (s.axisLock) {
@@ -304,11 +319,16 @@ fun OmniPlanarPad(
             // TASK-007I-E §2: high-contrast 14.dp center puck + solid dot.
             drawCircle(
                 KinetixCyan.copy(alpha = 0.25f),
-                radius = 14.dp.toPx(),
+                radius = 14.dp.toPx().coerceAtMost(maxRadius),
                 center = Offset(cx, cy),
             )
-            drawCircle(KinetixCyan, radius = 14.dp.toPx(), center = Offset(cx, cy), style = Stroke(2.dp.toPx()))
-            drawCircle(KinetixCyan, radius = 4.dp.toPx(), center = Offset(cx, cy))
+            drawCircle(
+                KinetixCyan,
+                radius = 14.dp.toPx().coerceAtMost(maxRadius),
+                center = Offset(cx, cy),
+                style = Stroke(2.dp.toPx()),
+            )
+            drawCircle(KinetixCyan, radius = 4.dp.toPx().coerceAtMost(maxRadius), center = Offset(cx, cy))
         }
     }
 }

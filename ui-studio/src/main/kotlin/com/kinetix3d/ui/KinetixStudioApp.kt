@@ -35,6 +35,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -188,6 +189,14 @@ fun KinetixStudioApp(
     debugAutomation: DebugAutomationConfig? = null,
     quirks: GpuCodecQuirks = GpuCodecQuirks(),
     onShareDiagnostics: () -> Unit = {},
+    // TASK-008C §4.1: defaulted permission plumbing (100% source-compatible).
+    // Both states are passed BY REFERENCE; this root body never reads .value.
+    permissionGuideState: State<PermissionGuideState>? = null,
+    permissionSnapshotState: State<PermissionSnapshot>? = null,
+    onAllowPermission: (PermissionKind) -> Unit = {},
+    onOpenAppSettings: () -> Unit = {},
+    onDismissPermissionGuide: (PermissionKind, Boolean) -> Unit = { _, _ -> },
+    onRequestPermission: (PermissionKind) -> Unit = {},
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -206,6 +215,9 @@ fun KinetixStudioApp(
     val nodeGraph = holder.nodeGraph
     val export = holder.export
     val playheadUsState = holder.playheadUsState
+    // TASK-008C §4.1: resolved by-reference permission states (never read here).
+    val permissionGuide = permissionGuideState ?: remember { mutableStateOf(PermissionGuideState.Hidden) }
+    val permissionSnapshot = permissionSnapshotState ?: remember { mutableStateOf(PermissionSnapshot.allGranted()) }
 
     // ---- State aliases (the state itself lives in the holder/coordinators) ----
     var demoState by timeline.demoStateState
@@ -733,7 +745,12 @@ fun KinetixStudioApp(
                             .padding(innerPadding)
                             .focusRequester(focusRequester)
                             .focusable()
-                            .studioKeyboardShortcuts(holder, isTextInputFocused) { timelineProject.durationUs },
+                            .studioKeyboardShortcuts(
+                                holder,
+                                isTextInputFocused,
+                                { timelineProject.durationUs },
+                                permissionGuideVisible = { permissionGuide.value.isVisible },
+                            ),
                 ) {
                     val studioLayoutMode = classifyStudioLayout(maxWidth.value.toInt(), maxHeight.value.toInt())
                     val studioMetrics = studioLayoutMetrics(studioLayoutMode, maxHeight.value.toInt())
@@ -813,6 +830,12 @@ fun KinetixStudioApp(
                                 overlaySourcePathProvider = overlaySourcePathProvider,
                                 overlayClipProvider = overlayClipProvider,
                                 effectiveNodeGraph = effectiveNodeGraph,
+                                permissionGuideState = permissionGuide,
+                                permissionSnapshotState = permissionSnapshot,
+                                onAllowPermission = onAllowPermission,
+                                onOpenAppSettings = onOpenAppSettings,
+                                onDismissPermissionGuide = onDismissPermissionGuide,
+                                onRequestPermission = onRequestPermission,
                             )
                         },
                         telemetrySlot = { mod ->
@@ -844,6 +867,12 @@ fun KinetixStudioApp(
                                     overlaySourcePathProvider = overlaySourcePathProvider,
                                     overlayClipProvider = overlayClipProvider,
                                     effectiveNodeGraph = effectiveNodeGraph,
+                                    permissionGuideState = permissionGuide,
+                                    permissionSnapshotState = permissionSnapshot,
+                                    onAllowPermission = onAllowPermission,
+                                    onOpenAppSettings = onOpenAppSettings,
+                                    onDismissPermissionGuide = onDismissPermissionGuide,
+                                    onRequestPermission = onRequestPermission,
                                 )
                             }
                         },
@@ -905,6 +934,12 @@ fun KinetixStudioApp(
                     effectiveNodeGraph = effectiveNodeGraph,
                     deviceProfile = deviceProfile,
                     onShareDiagnostics = onShareDiagnostics,
+                    permissionGuideState = permissionGuide,
+                    permissionSnapshotState = permissionSnapshot,
+                    onAllowPermission = onAllowPermission,
+                    onOpenAppSettings = onOpenAppSettings,
+                    onDismissPermissionGuide = onDismissPermissionGuide,
+                    onRequestPermission = onRequestPermission,
                 )
 
                 // TASK-007I-E §1: zero-recomposition leaf starter sheet.
@@ -918,6 +953,16 @@ fun KinetixStudioApp(
                         holder.showStarterTemplatesState.value = false
                     },
                     onDismiss = { holder.showStarterTemplatesState.value = false },
+                )
+
+                // TASK-008C §2: zero-recomposition permission guide root leaf.
+                // guideState is passed by reference (State<PermissionGuideState>,
+                // NEVER .value), so showing/dismissing it never recomposes this root.
+                PermissionGuideOverlay(
+                    guideState = permissionGuide,
+                    onAllowPermission = onAllowPermission,
+                    onOpenAppSettings = onOpenAppSettings,
+                    onDismiss = onDismissPermissionGuide,
                 )
             }
         }

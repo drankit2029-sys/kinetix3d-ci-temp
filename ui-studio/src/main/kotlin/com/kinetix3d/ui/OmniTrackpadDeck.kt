@@ -264,7 +264,7 @@ fun OmniTrackpadDeck(
                 Modifier
                     .fillMaxWidth()
                     .weight(1f)
-                    .heightIn(min = 110.dp)
+                    .heightIn(min = 88.dp)
                     .defaultMinSize(minHeight = 44.dp),
             contentAlignment = Alignment.Center,
         ) {
@@ -305,7 +305,9 @@ fun OmniTrackpadDeck(
                 onValueChange = { emitThirdAxisUpdate(it, commit = false) },
                 onCommit = { emitThirdAxisUpdate(it, commit = true) },
                 label = thirdAxis.label,
-                modifier = Modifier.weight(1f),
+                // TASK-008C §0B.1: fixed 52.dp (>= 48.dp touch target) so the drum
+                // can never expand vertically and crush OmniPlanarPad into a slit.
+                modifier = Modifier.weight(1f).height(52.dp),
                 hapticsAndInput = haptics,
             )
             PrecisionValuePill(

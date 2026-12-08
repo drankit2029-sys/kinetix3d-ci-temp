@@ -7,6 +7,7 @@
 
 package com.kinetix3d.ui
 
+import android.os.Build
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -39,6 +40,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -420,6 +422,13 @@ internal fun StudioSidePanel(
     overlaySourcePathProvider: () -> String?,
     overlayClipProvider: () -> TimelineClipUi?,
     effectiveNodeGraph: NodeGraph = holder.nodeGraph.nodeStudioGraphState.value ?: demoClipGraph(),
+    // TASK-008C §4.1: defaulted permission plumbing (100% source-compatible).
+    permissionGuideState: State<PermissionGuideState>? = null,
+    permissionSnapshotState: State<PermissionSnapshot>? = null,
+    onAllowPermission: (PermissionKind) -> Unit = {},
+    onOpenAppSettings: () -> Unit = {},
+    onDismissPermissionGuide: (PermissionKind, Boolean) -> Unit = { _, _ -> },
+    onRequestPermission: (PermissionKind) -> Unit = {},
 ) {
     val timeline = holder.timeline
     val nodeGraph = holder.nodeGraph
@@ -671,6 +680,24 @@ internal fun StudioSidePanel(
                             color = StudioMuted,
                             fontSize = 11.sp,
                         )
+                        // TASK-008C §4.3: compact live status row + hub entry.
+                        PermissionCompactStatusRow(
+                            snapshot = permissionSnapshotState?.value ?: PermissionSnapshot.allGranted(),
+                        )
+                        Button(
+                            onClick = { holder.showPermissionsHubState.value = true },
+                            modifier =
+                                Modifier
+                                    .fillMaxWidth()
+                                    .defaultMinSize(minHeight = 48.dp),
+                            colors =
+                                ButtonDefaults.buttonColors(
+                                    containerColor = ObsidianCard,
+                                    contentColor = KinetixCyan,
+                                ),
+                        ) {
+                            Text("Manage Permissions & Restrictions", fontSize = 12.sp)
+                        }
                     }
                 }
                 StudioSectionTitle("Tools")
@@ -1346,6 +1373,13 @@ internal fun StudioDialogHost(
     effectiveNodeGraph: NodeGraph,
     deviceProfile: DeviceCapabilityProfile?,
     onShareDiagnostics: () -> Unit = {},
+    // TASK-008C §4.1: defaulted permission plumbing (100% source-compatible).
+    permissionGuideState: State<PermissionGuideState>? = null,
+    permissionSnapshotState: State<PermissionSnapshot>? = null,
+    onAllowPermission: (PermissionKind) -> Unit = {},
+    onOpenAppSettings: () -> Unit = {},
+    onDismissPermissionGuide: (PermissionKind, Boolean) -> Unit = { _, _ -> },
+    onRequestPermission: (PermissionKind) -> Unit = {},
 ) {
     val timeline = holder.timeline
     val export = holder.export
@@ -1884,12 +1918,123 @@ internal fun StudioDialogHost(
                     ) {
                         Text("Privacy & Data Safety")
                     }
+                    // TASK-008C §4.3: dedicated Permissions & Restrictions hub entry.
+                    Button(
+                        onClick = {
+                            holder.showSettingsState.value = false
+                            holder.showPermissionsHubState.value = true
+                        },
+                        modifier =
+                            Modifier
+                                .fillMaxWidth()
+                                .defaultMinSize(minHeight = 48.dp),
+                        colors =
+                            ButtonDefaults.buttonColors(
+                                containerColor = ObsidianCard,
+                                contentColor = KinetixCyan,
+                            ),
+                    ) {
+                        Text("Permissions & Restrictions")
+                    }
                 }
             },
             confirmButton = {
                 TextButton(onClick = { holder.showSettingsState.value = false }) {
                     Text("Done")
                 }
+            },
+        )
+    }
+    // TASK-008C §4.4: in-settings Permissions & Restrictions hub (scrollable,
+    // multi-theme semantic tokens + emerald status accent, live device data).
+    if (holder.showPermissionsHubState.value) {
+        val snapshot = permissionSnapshotState?.value ?: PermissionSnapshot.allGranted()
+        val sdkInt = Build.VERSION.SDK_INT
+        ObsidianDialog(
+            onDismissRequest = { holder.showPermissionsHubState.value = false },
+            title = { Text("Permissions & Restrictions") },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(
+                        "Export permissions",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontSize = 11.sp,
+                    )
+                    PermissionHubStatusCard(
+                        title = "Export Notifications",
+                        subtitle =
+                            if (PermissionFlowController.isNotificationsApplicable(sdkInt)) {
+                                "API 33+ · export progress + completion alerts"
+                            } else {
+                                "Not required on this Android version"
+                            },
+                        granted = snapshot.isGranted(PermissionKind.EXPORT_NOTIFICATIONS),
+                        applicable = snapshot.notificationsApplicable,
+                        onGrant = { onRequestPermission(PermissionKind.EXPORT_NOTIFICATIONS) },
+                    )
+                    PermissionHubStatusCard(
+                        title = "Legacy Gallery Storage",
+                        subtitle =
+                            if (PermissionFlowController.isLegacyStorageApplicable(sdkInt)) {
+                                "API 26–28 · save exported MP4 to Gallery"
+                            } else {
+                                "Not required on this Android version"
+                            },
+                        granted = snapshot.isGranted(PermissionKind.LEGACY_STORAGE),
+                        applicable = snapshot.legacyStorageApplicable,
+                        onGrant = { onRequestPermission(PermissionKind.LEGACY_STORAGE) },
+                    )
+                    PermissionHubInfoCard(
+                        title = "Photo Picker & SAF",
+                        body = "Active · Zero Broad Storage Access",
+                        statusText = "Active",
+                        statusColor = PermissionEmerald,
+                    )
+                    Text(
+                        "Device & export restrictions",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontSize = 11.sp,
+                    )
+                    PermissionHubInfoCard(
+                        title = "Media processing (API 35+)",
+                        body =
+                            if (sdkInt >= 35) {
+                                "Foreground exports use the mediaProcessing service type."
+                            } else {
+                                "Not applicable below Android 15."
+                            },
+                        statusText = if (sdkInt >= 35) "Required" else "N/A",
+                        statusColor = if (sdkInt >= 35) MaterialTheme.colorScheme.primary else StudioMuted,
+                    )
+                    PermissionHubInfoCard(
+                        title = "Device capability profile",
+                        body =
+                            if (deviceProfile != null) {
+                                "Tier ${deviceProfile.tier} · safe VRAM ${deviceProfile.safeVramBudgetMb} MB " +
+                                    "· max HW decoders ${deviceProfile.maxHwDecoders}"
+                            } else {
+                                "Profile not yet probed on this device."
+                            },
+                        statusText = deviceProfile?.tier?.name ?: "Pending",
+                        statusColor = if (deviceProfile != null) PermissionEmerald else StudioMuted,
+                    )
+                    PermissionHubInfoCard(
+                        title = "OEM background restrictions",
+                        body =
+                            "Some vendors kill background exports. If an export stops while " +
+                                "Kinetix3D is backgrounded, allow unrestricted battery use.",
+                        statusText = "Check",
+                        statusColor = StudioMuted,
+                        actionLabel = "Open App Settings",
+                        onAction = onOpenAppSettings,
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { holder.showPermissionsHubState.value = false }) { Text("Done") }
             },
         )
     }
@@ -2270,6 +2415,9 @@ internal fun Modifier.studioKeyboardShortcuts(
     holder: StudioStateHolder,
     isTextInputFocused: Boolean,
     durationUsProvider: () -> Long,
+    // TASK-008C §4.2: permission guide visibility without a root recomposition
+    // (the .value read happens only inside the key-event lambda below).
+    permissionGuideVisible: () -> Boolean = { false },
 ): Modifier {
     val timeline = holder.timeline
     return onPreviewKeyEvent { event ->
@@ -2295,7 +2443,10 @@ internal fun Modifier.studioKeyboardShortcuts(
                 holder.showPresetShareSheetState.value ||
                 holder.showPrivacySheetState.value ||
                 // Phase 7H: cold-start starter templates gallery
-                holder.showStarterTemplatesState.value
+                holder.showStarterTemplatesState.value ||
+                // TASK-008C: permissions hub + permission guide overlay
+                holder.showPermissionsHubState.value ||
+                permissionGuideVisible()
         if (isTextInputFocused || hasModalDialog) {
             return@onPreviewKeyEvent false
         }
@@ -2510,6 +2661,175 @@ internal fun Modifier.studioKeyboardShortcuts(
 
             else -> {
                 false
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TASK-008C §4: Permissions & Restrictions hub components
+// ---------------------------------------------------------------------------
+
+@Composable
+private fun PermissionStatusPill(
+    text: String,
+    color: Color,
+) {
+    Box(
+        modifier =
+            Modifier
+                .clip(RoundedCornerShape(999.dp))
+                .background(color.copy(alpha = 0.16f), RoundedCornerShape(999.dp))
+                .border(1.dp, color.copy(alpha = 0.5f), RoundedCornerShape(999.dp))
+                .padding(horizontal = 8.dp, vertical = 3.dp),
+    ) {
+        Text(
+            text = text,
+            color = color,
+            fontSize = 10.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+        )
+    }
+}
+
+@Composable
+private fun PermissionCompactStatusRow(snapshot: PermissionSnapshot) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Text(
+            "Permissions",
+            color = StudioMuted,
+            fontSize = 11.sp,
+            modifier = Modifier.weight(1f),
+        )
+        PermissionStatusPill(
+            text =
+                if (snapshot.isGranted(PermissionKind.EXPORT_NOTIFICATIONS)) {
+                    "Notifications OK"
+                } else {
+                    "Notifications off"
+                },
+            color =
+                if (snapshot.isGranted(PermissionKind.EXPORT_NOTIFICATIONS)) {
+                    PermissionEmerald
+                } else {
+                    KinetixAmber
+                },
+        )
+        PermissionStatusPill(
+            text =
+                if (snapshot.isGranted(PermissionKind.LEGACY_STORAGE)) {
+                    "Storage OK"
+                } else {
+                    "Storage off"
+                },
+            color =
+                if (snapshot.isGranted(PermissionKind.LEGACY_STORAGE)) {
+                    PermissionEmerald
+                } else {
+                    KinetixAmber
+                },
+        )
+    }
+}
+
+@Composable
+private fun PermissionHubStatusCard(
+    title: String,
+    subtitle: String,
+    granted: Boolean,
+    applicable: Boolean,
+    onGrant: () -> Unit,
+) {
+    Column(
+        modifier =
+            Modifier
+                .fillMaxWidth()
+                .background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(10.dp))
+                .padding(10.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = title,
+                color = MaterialTheme.colorScheme.onSurface,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.weight(1f),
+            )
+            PermissionStatusPill(
+                text =
+                    when {
+                        !applicable -> "N/A"
+                        granted -> "Granted"
+                        else -> "Not granted"
+                    },
+                color =
+                    when {
+                        !applicable -> StudioMuted
+                        granted -> PermissionEmerald
+                        else -> KinetixAmber
+                    },
+            )
+        }
+        Text(
+            text = subtitle,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            fontSize = 11.sp,
+        )
+        if (applicable && !granted) {
+            TextButton(
+                onClick = onGrant,
+                modifier = Modifier.defaultMinSize(minHeight = 48.dp),
+            ) {
+                Text("Grant", color = MaterialTheme.colorScheme.primary)
+            }
+        }
+    }
+}
+
+@Composable
+private fun PermissionHubInfoCard(
+    title: String,
+    body: String,
+    statusText: String,
+    statusColor: Color,
+    actionLabel: String? = null,
+    onAction: (() -> Unit)? = null,
+) {
+    Column(
+        modifier =
+            Modifier
+                .fillMaxWidth()
+                .background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(10.dp))
+                .padding(10.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = title,
+                color = MaterialTheme.colorScheme.onSurface,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.weight(1f),
+            )
+            PermissionStatusPill(text = statusText, color = statusColor)
+        }
+        Text(
+            text = body,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            fontSize = 11.sp,
+        )
+        if (actionLabel != null && onAction != null) {
+            TextButton(
+                onClick = onAction,
+                modifier = Modifier.defaultMinSize(minHeight = 48.dp),
+            ) {
+                Text(actionLabel, color = MaterialTheme.colorScheme.primary)
             }
         }
     }

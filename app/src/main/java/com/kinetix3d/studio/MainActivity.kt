@@ -8,14 +8,15 @@
 package com.kinetix3d.studio
 
 import android.Manifest
+import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.view.WindowManager
-import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -32,13 +33,20 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
+import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import com.kinetix3d.platform.ops.DiagnosticReportBuilder
 import com.kinetix3d.platform.project.ProjectCatalog
 import com.kinetix3d.platform.project.ProjectStore
 import com.kinetix3d.ui.DebugAutomationConfig
 import com.kinetix3d.ui.ExportRequest
 import com.kinetix3d.ui.KinetixStudioApp
+import com.kinetix3d.ui.PermissionFlowController
+import com.kinetix3d.ui.PermissionGuideState
+import com.kinetix3d.ui.PermissionKind
+import com.kinetix3d.ui.PermissionSnapshot
 import com.kinetix3d.ui.demoMediaPath
 import com.kinetix3d.ui.demoProjectState
 import kotlinx.coroutines.Dispatchers
@@ -108,35 +116,70 @@ class MainActivity : ComponentActivity() {
             LaunchedEffect(catalog) {
                 projects = withContext(Dispatchers.IO) { catalog.list() }
             }
-            // Just-in-time permission requests: the export request is held only while
-            // the system dialog is up, then started from the launcher callback.
+            // TASK-008C §3: permission state machine + guide overlay. The export
+            // request is held ONLY while a permission guide is displayed; every
+            // start path consumes and nulls it first (no double start).
+            val activity = this@MainActivity
+            val lifecycle = this@MainActivity.lifecycle
+            val permissionPrefs = remember { context.getSharedPreferences("kinetix_perms", Context.MODE_PRIVATE) }
+            val permissionSnapshotState = remember { mutableStateOf(readPermissionSnapshot(context)) }
+            val permissionGuideState = remember { mutableStateOf(PermissionGuideState.Hidden) }
+            var pendingPermissionKind by remember { mutableStateOf<PermissionKind?>(null) }
             var pendingExportRequest by remember { mutableStateOf<ExportRequest?>(null) }
-            val notificationPermission =
-                rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
-                    pendingExportRequest?.let { pending ->
-                        pendingExportRequest = null
-                        // A denied notification permission must never block the export.
-                        ExportForegroundService.start(context, pending)
-                    }
-                }
-            val storagePermission =
+            val permissionLauncher =
                 rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-                    val pending = pendingExportRequest
-                    pendingExportRequest = null
-                    if (pending != null) {
+                    val kind = pendingPermissionKind
+                    pendingPermissionKind = null
+                    if (kind != null) {
+                        permissionPrefs.edit().putBoolean(requestedKey(kind), true).apply()
+                        permissionSnapshotState.value = readPermissionSnapshot(context)
                         if (granted) {
-                            ExportForegroundService.start(context, pending)
+                            permissionGuideState.value = PermissionGuideState.Hidden
+                            val pending = pendingExportRequest
+                            pendingExportRequest = null
+                            if (pending != null) ExportForegroundService.start(context, pending)
                         } else {
-                            val deniedToast =
-                                Toast.makeText(
-                                    context,
-                                    "Storage permission denied; export not started",
-                                    Toast.LENGTH_LONG,
+                            val stage =
+                                PermissionFlowController.decide(
+                                    granted = false,
+                                    hasRequestedBefore = true,
+                                    shouldShowRationale =
+                                        ActivityCompat.shouldShowRequestPermissionRationale(
+                                            activity,
+                                            manifestPermission(kind),
+                                        ),
                                 )
-                            deniedToast.show()
+                            permissionGuideState.value =
+                                PermissionGuideState(
+                                    kind = kind,
+                                    stage = stage,
+                                    hasPendingExport = pendingExportRequest != null,
+                                )
                         }
                     }
                 }
+            // TASK-008C §3: ON_RESUME refreshes the snapshot, dismisses a now-granted
+            // guide and auto-resumes the held export. Uses this Activity's Lifecycle
+            // (never LocalLifecycleOwner.current).
+            DisposableEffect(lifecycle) {
+                val observer =
+                    LifecycleEventObserver { _, event ->
+                        if (event == Lifecycle.Event.ON_RESUME) {
+                            val snapshot = readPermissionSnapshot(context)
+                            permissionSnapshotState.value = snapshot
+                            val guide = permissionGuideState.value
+                            val kind = guide.kind
+                            if (kind != null && snapshot.isGranted(kind)) {
+                                permissionGuideState.value = PermissionGuideState.Hidden
+                                val pending = pendingExportRequest
+                                pendingExportRequest = null
+                                if (pending != null) ExportForegroundService.start(context, pending)
+                            }
+                        }
+                    }
+                lifecycle.addObserver(observer)
+                onDispose { lifecycle.removeObserver(observer) }
+            }
             DisposableEffect(projectStore) {
                 onDispose { projectStore.close() }
             }
@@ -148,28 +191,58 @@ class MainActivity : ComponentActivity() {
                 mediaPath = demoMediaPath(context),
                 exportStateFlow = ExportForegroundService.state,
                 onExport = { request ->
-                    when {
-                        Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                            ContextCompat.checkSelfPermission(
-                                context,
-                                Manifest.permission.POST_NOTIFICATIONS,
-                            ) != PackageManager.PERMISSION_GRANTED -> {
-                            pendingExportRequest = request
-                            notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
-                        }
-
-                        Build.VERSION.SDK_INT <= Build.VERSION_CODES.P &&
-                            ContextCompat.checkSelfPermission(
-                                context,
-                                Manifest.permission.WRITE_EXTERNAL_STORAGE,
-                            ) != PackageManager.PERMISSION_GRANTED -> {
-                            pendingExportRequest = request
-                            storagePermission.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
-                        }
-
-                        else -> {
-                            ExportForegroundService.start(context, request)
-                        }
+                    val missing =
+                        PermissionFlowController.missingExportPermission(
+                            Build.VERSION.SDK_INT,
+                            permissionSnapshotState.value,
+                        )
+                    if (missing == null) {
+                        ExportForegroundService.start(context, request)
+                    } else {
+                        pendingExportRequest = request
+                        val stage =
+                            PermissionFlowController.decide(
+                                granted = false,
+                                hasRequestedBefore = permissionPrefs.getBoolean(requestedKey(missing), false),
+                                shouldShowRationale =
+                                    ActivityCompat.shouldShowRequestPermissionRationale(
+                                        activity,
+                                        manifestPermission(missing),
+                                    ),
+                            )
+                        permissionGuideState.value =
+                            PermissionGuideState(
+                                kind = missing,
+                                stage = stage,
+                                hasPendingExport = true,
+                            )
+                    }
+                },
+                permissionGuideState = permissionGuideState,
+                permissionSnapshotState = permissionSnapshotState,
+                onAllowPermission = { kind ->
+                    pendingPermissionKind = kind
+                    permissionLauncher.launch(manifestPermission(kind))
+                },
+                onOpenAppSettings = { openAppSettings(context) },
+                onDismissPermissionGuide = { kind, continueWithout ->
+                    permissionGuideState.value = PermissionGuideState.Hidden
+                    val pending = pendingExportRequest
+                    pendingExportRequest = null
+                    // First denial / Continue Without is non-blocking for notifications.
+                    if (pending != null && continueWithout && kind == PermissionKind.EXPORT_NOTIFICATIONS) {
+                        ExportForegroundService.start(context, pending)
+                    }
+                },
+                onRequestPermission = { kind ->
+                    if (permissionPrefs.getBoolean(requestedKey(kind), false) &&
+                        !ActivityCompat.shouldShowRequestPermissionRationale(activity, manifestPermission(kind))
+                    ) {
+                        // Permanently denied: recover through App Settings.
+                        openAppSettings(context)
+                    } else {
+                        pendingPermissionKind = kind
+                        permissionLauncher.launch(manifestPermission(kind))
                     }
                 },
                 onCancelExport = { ExportForegroundService.cancel(context) },
@@ -321,4 +394,47 @@ class MainActivity : ComponentActivity() {
             nonce = System.nanoTime(),
         )
     }
+}
+
+// ---------------------------------------------------------------------------
+// TASK-008C §3: pure permission helpers (no new manifest permissions)
+// ---------------------------------------------------------------------------
+
+private fun requestedKey(kind: PermissionKind): String = "requested_${kind.name}"
+
+private fun manifestPermission(kind: PermissionKind): String =
+    when (kind) {
+        PermissionKind.EXPORT_NOTIFICATIONS -> Manifest.permission.POST_NOTIFICATIONS
+        PermissionKind.LEGACY_STORAGE -> Manifest.permission.WRITE_EXTERNAL_STORAGE
+    }
+
+private fun readPermissionSnapshot(context: Context): PermissionSnapshot {
+    val sdkInt = Build.VERSION.SDK_INT
+    val notificationsApplicable = PermissionFlowController.isNotificationsApplicable(sdkInt)
+    val legacyStorageApplicable = PermissionFlowController.isLegacyStorageApplicable(sdkInt)
+    return PermissionSnapshot(
+        notificationsGranted =
+            notificationsApplicable &&
+                ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.POST_NOTIFICATIONS,
+                ) == PackageManager.PERMISSION_GRANTED,
+        notificationsApplicable = notificationsApplicable,
+        legacyStorageGranted =
+            legacyStorageApplicable &&
+                ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.WRITE_EXTERNAL_STORAGE,
+                ) == PackageManager.PERMISSION_GRANTED,
+        legacyStorageApplicable = legacyStorageApplicable,
+    )
+}
+
+private fun openAppSettings(context: Context) {
+    val intent =
+        Intent(
+            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            Uri.fromParts("package", context.packageName, null),
+        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    context.startActivity(intent)
 }

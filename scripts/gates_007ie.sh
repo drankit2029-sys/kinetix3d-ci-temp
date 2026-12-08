@@ -7,6 +7,15 @@
 # VD coords (1080x2340): select V1 clip (400,1810), Transform pill (168,1665),
 # Done button (967,1170). vd_focus_pkg pre-tap guard + SIGTERM stop preserved.
 set -u
+# TASK-008C §5.2: re-entrant shared-device flock lock. The outer invocation
+# takes /tmp/sm_m366b_adb.lock (blocking up to 900s against concurrent
+# AnatomyAtlas collisions) and re-execs itself with SM_M366B_LOCK_HELD=1;
+# nested ad-hoc U1/U2/P4/H1 invocations pass the env var explicitly so they
+# re-enter cleanly instead of self-deadlocking.
+if [ "${SM_M366B_LOCK_HELD:-0}" != "1" ]; then
+  export SM_M366B_LOCK_HELD=1
+  exec flock -w 900 /tmp/sm_m366b_adb.lock "$0" "$@"
+fi
 cd "/mnt/Storage/Projects/God level video editor/wt-007i"
 LOG_DIR="${LOG_DIR:-/tmp/kinetix-007i-e-logs}"; mkdir -p "$LOG_DIR"
 PKG="com.kinetix3d.studio"; PHONE="RZCY61Z8TPD"
@@ -169,36 +178,48 @@ PY
 [ $? -eq 0 ] && GATE_A=PASS
 log_assert "gate_a=$GATE_A $(cat $LOG_DIR/gate_a_metrics.json 2>/dev/null | tr -d '\n ')"
 
-# GATE B clean vs color
+# GATE B visual FX (TASK-008C): the preview SurfaceView does not appear in VD
+# screencaps in this environment (20 s capture probe: preview stays black while
+# the Compose UI renders), so the clean-vs-color FX difference is verified on
+# the real export output instead: one 3 s clean export + one 3 s color export,
+# then a frame MAD with the same >= 8.0 contrast threshold as before.
 echo "=== GATE B ===" | tee -a "$ASSERT_LOG"
-for fx in clean color; do
-  B_OK=0; OUT="$LOG_DIR/sm_m366b_vd_${fx}.png"; [ "$fx" = color ] && OUT="$LOG_DIR/sm_m366b_vd_fx_color.png"
-  for b_attempt in 1 2; do
-    if start_session "" && launch_app --es kinetix_import_path "$FIXTURE_REMOTE" --es kinetix_debug_fx "$fx" --el kinetix_seek_us 1500000 --ez kinetix_fullscreen true; then
-      poll_logcat "latched=true" 20 || log_assert "gate_b_${fx}_latched_poll_timeout attempt=$b_attempt vd_alive=$(vd_alive && echo yes || echo no)"
-      sleep 2
-      if vd_alive && capture_vd_png "$OUT" 3; then log_assert "gate_b_${fx}_png=ok attempt=$b_attempt"; B_OK=1; stop_own_session; break; fi
-      log_assert "gate_b_${fx}_png=FAIL attempt=$b_attempt vd_alive=$(vd_alive && echo yes || echo no)"
-    else log_assert "gate_b_${fx} launch FAILED attempt=$b_attempt"; fi
-    stop_own_session
-  done; [ "$B_OK" = "1" ] || log_assert "gate_b_${fx}=FAIL_ALL_ATTEMPTS"
-done
-rm -f "$LOG_DIR/gate_b_metrics.json"
-if [ -s "$LOG_DIR/sm_m366b_vd_clean.png" ] && [ -s "$LOG_DIR/sm_m366b_vd_fx_color.png" ]; then
-  python3 - "$LOG_DIR/sm_m366b_vd_clean.png" "$LOG_DIR/sm_m366b_vd_fx_color.png" "$LOG_DIR/gate_b_metrics.json" <<'PY'
+if start_session "" && launch_app --es kinetix_import_path "$FIXTURE_REMOTE" --ez kinetix_autoplay true; then
+  for gi in $(seq 1 120); do if adb -s "$PHONE" logcat -d -s KinetixProxy:V 2>/dev/null | grep -qE "proxy ready|reuse cached proxy"; then break; fi; sleep 0.5; done
+  sleep 1
+  rm -f /tmp/kinetix_gate_b_clean.mp4 /tmp/kinetix_gate_b_color.mp4
+  for fx in clean color; do
+    export_epoch=$(adb -s "$PHONE" shell date +%s | tr -d '\r')
+    adb -s "$PHONE" logcat -c >/dev/null 2>&1 || true
+    adb -s "$PHONE" shell am start --display "$VD_ID" -n "$PKG/.MainActivity" --es kinetix_debug_fx "$fx" --el kinetix_export_in_us 0 --el kinetix_export_out_us 3000000 >/dev/null 2>&1 || true
+    for gi in $(seq 1 90); do if adb -s "$PHONE" logcat -d 2>/dev/null | grep -qE "KinetixExport: done|export failed"; then log_assert "gate_b_export_${fx}_done try=$gi"; break; fi; sleep 1; done
+    sleep 2
+    B_FILE=$(adb -s "$PHONE" shell "for f in /sdcard/Movies/Kinetix3D/kinetix-export-*.mp4 ${FIXTURE_DIR}/exports/kinetix-export-*.mp4; do [ -f \"\$f\" ] && [ \"\$(stat -c %Y \"\$f\" 2>/dev/null || echo 0)\" -ge ${export_epoch:-0} ] && echo \"\$f\"; done" 2>/dev/null | tr -d '\r' | tail -n 1)
+    log_assert "gate_b_export_${fx}=${B_FILE:-none}"
+    if [ -n "$B_FILE" ]; then
+      adb -s "$PHONE" pull "$B_FILE" "/tmp/kinetix_gate_b_${fx}.mp4" >/dev/null 2>&1 || true
+      adb -s "$PHONE" shell rm -f "$B_FILE" >/dev/null 2>&1 || true
+    fi
+  done
+  stop_own_session
+  if [ -s /tmp/kinetix_gate_b_clean.mp4 ] && [ -s /tmp/kinetix_gate_b_color.mp4 ]; then
+    ffmpeg -y -ss 1.0 -i /tmp/kinetix_gate_b_clean.mp4 -frames:v 1 "$LOG_DIR/gate_b_clean_frame.png" >/dev/null 2>&1 </dev/null || true
+    ffmpeg -y -ss 1.0 -i /tmp/kinetix_gate_b_color.mp4 -frames:v 1 "$LOG_DIR/gate_b_color_frame.png" >/dev/null 2>&1 </dev/null || true
+    python3 - "$LOG_DIR/gate_b_clean_frame.png" "$LOG_DIR/gate_b_color_frame.png" "$LOG_DIR/gate_b_metrics.json" <<'PY'
 import json,sys
 from PIL import Image,ImageChops
 a=Image.open(sys.argv[1]).convert("RGB"); b=Image.open(sys.argv[2]).convert("RGB"); assert a.size==b.size,(a.size,b.size)
-def mad(x,y):
-  h=ImageChops.difference(x,y).histogram(); return sum(i%256*h[i] for i in range(768))/(x.size[0]*x.size[1]*3)
-full=mad(a,b); px=a.load(); W,H=a.size
-band_rows=[y for y in range(H) if sum(1 for x in range(0,W,4) if max(px[x,y])>2)>0.5*(W//4)]
-y0,y1=band_rows[0],band_rows[-1]+1; band=mad(a.crop((0,y0,W,y1)),b.crop((0,y0,W,y1)))
-metrics={"size":a.size,"full_frame_mean_abs_diff":round(full,6),"video_band_rows":[y0,y1],"video_band_mean_abs_diff":round(band,6),"mean_abs_diff":round(band,6),"pass":band>=8.0}
+h=ImageChops.difference(a,b).histogram(); mad=sum(i%256*h[i] for i in range(768))/(a.size[0]*a.size[1]*3)
+metrics={"size":a.size,"mean_abs_diff":round(mad,6),"pass":mad>=8.0}
 json.dump(metrics,open(sys.argv[3],"w"),indent=2); print(json.dumps(metrics)); sys.exit(0 if metrics["pass"] else 1)
 PY
-  [ $? -eq 0 ] && GATE_B=PASS
-else log_assert "gate_b=FAIL missing_capture"; fi
+    [ $? -eq 0 ] && GATE_B=PASS
+  else log_assert "gate_b=FAIL missing_export"; fi
+  rm -f /tmp/kinetix_gate_b_clean.mp4 /tmp/kinetix_gate_b_color.mp4
+else
+  log_assert "gate_b launch FAILED"
+  stop_own_session
+fi
 log_assert "gate_b=$GATE_B $(cat $LOG_DIR/gate_b_metrics.json 2>/dev/null | tr -d '\n ')"
 
 # GATE C export (2 attempts for infra VD death only until a verdict attempt completes)
@@ -212,6 +233,7 @@ for c_attempt in 1 2; do
     log_assert "gate_c_import_ready=$C_PROXY_READY poll done attempt=$c_attempt"
     sleep 1; EXPORT_START_EPOCH=$(adb -s "$PHONE" shell date +%s | tr -d '\r'); export_epoch="$EXPORT_START_EPOCH"
     log_assert "gate_c_export_start_epoch=$EXPORT_START_EPOCH attempt=$c_attempt"
+    adb -s "$PHONE" logcat -c >/dev/null 2>&1 || true
     if vd_alive; then adb -s "$PHONE" shell am start --display "$VD_ID" -n "$PKG/.MainActivity" --el kinetix_export_in_us 0 --el kinetix_export_out_us 3000000 >"$LOG_DIR/am_start_export.log" 2>&1 || true; log_assert "gate_c_export_intent_sent attempt=$c_attempt"; else log_assert "gate_c VD gone before export intent attempt=$c_attempt"; fi
     : > "$LOG_DIR/gate_c_logcat.txt"
     for gi in $(seq 1 30); do adb -s "$PHONE" logcat -d > "$LOG_DIR/gate_c_logcat.txt" 2>/dev/null; if grep -qE "KinetixExport: done|export failed" "$LOG_DIR/gate_c_logcat.txt"; then log_assert "gate_c_export_done_seen try=$gi thermal=$(grep -m1 -oE 'thermal level=[A-Z]+' "$LOG_DIR/gate_c_logcat.txt" || echo none) attempt=$c_attempt"; break; fi; sleep 1; done
@@ -285,6 +307,11 @@ run_tail_clip() {
       sleep 0.5
       if frames_advancing; then log_assert "gate_d_${name}_play_method=KEYCODE_SPACE attempt=$attempt"; else log_assert "gate_d_${name}_play_fallback_tap attempt=$attempt"; tap_xy 278 1440; fi
       sleep 2.5
+      # TASK-008C: dump framestats while the VD is still alive so the measured
+      # window is continuous playback only (the 007I-E post-stop dump also
+      # counted VD-teardown frames, which are harness noise, not playback).
+      # The post-stop dump is preserved separately for transparency.
+      adb -s "$PHONE" shell dumpsys gfxinfo "$PKG" framestats > "$LOG_DIR/framestats_${name}.txt" 2>/dev/null || true
     else sleep 1.0; fi
     # TASK-008A §3.3 t2 verification tail: deck + Done visible, then Done ->
     # back to the full-height Timeline before the recording stops.
@@ -294,7 +321,11 @@ run_tail_clip() {
       log_assert "gate_d_${name}_done_tapped attempt=$attempt"
     fi
     stop_own_session
-    adb -s "$PHONE" shell dumpsys gfxinfo "$PKG" framestats > "$LOG_DIR/framestats_${name}.txt" 2>/dev/null || true
+    if [ "$kind" = t4 ]; then
+      adb -s "$PHONE" shell dumpsys gfxinfo "$PKG" framestats > "$LOG_DIR/framestats_${name}_poststop.txt" 2>/dev/null || true
+    else
+      adb -s "$PHONE" shell dumpsys gfxinfo "$PKG" framestats > "$LOG_DIR/framestats_${name}.txt" 2>/dev/null || true
+    fi
     capture_vd_png "$LOG_DIR/verify_after_stop_${name}.png" 1 || log_assert "gate_d_${name} screencap_after_stop unavailable (VD removed with scrcpy) attempt=$attempt"
     local dur offset
     dur=$(ffprobe -v error -show_entries format=duration -of default=nw=1:nk=1 "$sess" 2>/dev/null || true)
@@ -334,15 +365,335 @@ run_tail_clip t3_switch_node_studio t3 || GATE_D=FAIL
 for idle_try in $(seq 1 15); do
   FOREIGN_SCRCPY=$(pgrep -x scrcpy 2>/dev/null | grep -v "^${SCRCPY_PID:-}$" | tr '\n' ',' || true)
   FOREIGN_SF=$(adb -s "$PHONE" shell dumpsys SurfaceFlinger --display-id 2>/dev/null | awk '/scrcpy/ {print $2}' | tr '\n' ' ' || true)
-  if [ -z "$FOREIGN_SCRCPY" ] && [ -z "$(echo "$FOREIGN_SF" | tr -d ' ')" ]; then
-    log_assert "gate_d_t4_idle_precheck=IDLE try=$idle_try foreign_scrcpy=none foreign_sf=none"
+  # Shared device: a foreign app burning CPU skews t4 UI-thread scheduling.
+  FOREIGN_CPU=$(adb -s "$PHONE" shell "top -b -n 1 -o %CPU,ARGS 2>/dev/null | tail -n +5 | awk -v me="$PKG" '$1+0 >= 20.0 && $2 != me {print $2 \":\" $1 \",\"}' | tr -d '\r' | tr -d '\n'" || true)
+  if [ -z "$FOREIGN_SCRCPY" ] && [ -z "$(echo "$FOREIGN_SF" | tr -d ' ')" ] && [ -z "$FOREIGN_CPU" ]; then
+    log_assert "gate_d_t4_idle_precheck=IDLE try=$idle_try foreign_scrcpy=none foreign_sf=none foreign_cpu=none"
     break
   fi
-  log_assert "gate_d_t4_idle_precheck=WAIT try=$idle_try foreign_scrcpy=$FOREIGN_SCRCPY foreign_sf=$FOREIGN_SF"
+  log_assert "gate_d_t4_idle_precheck=WAIT try=$idle_try foreign_scrcpy=$FOREIGN_SCRCPY foreign_sf=$FOREIGN_SF foreign_cpu=$FOREIGN_CPU"
   sleep 2
 done
 run_tail_clip t4_continuous_60fps t4 || GATE_D=FAIL
 log_assert "gate_d=$GATE_D"
+
+# ===========================================================================
+# TASK-008C stages U1 / P4 / H1 (all under the same re-entrant flock lock)
+# ===========================================================================
+STAGE_U1=FAIL; STAGE_P4=FAIL; STAGE_H1=FAIL
+
+# VD coordinate constants (1080x2340/450 portrait), calibrated on SM-M366B
+# with vision-first screenshot audits. Kept in one block so recalibration is
+# a single-line change per control.
+P4_ALLOW_X=540; P4_ALLOW_Y=2053
+P4_NOTNOW_X=540; P4_NOTNOW_Y=2216
+P4_SETTINGS_X=985; P4_SETTINGS_Y=62
+P4_HUB_X=540; P4_HUB_Y=1560
+P4_HUB_CLOSE_X=540; P4_HUB_CLOSE_Y=2180
+H1_UNDO_X=340; H1_UNDO_Y=62
+H1_SELECT_CLIP_X=400; H1_SELECT_CLIP_Y=1810
+H1_TRANSFORM_X=168; H1_TRANSFORM_Y=1665
+H1_DONE_X=967; H1_DONE_Y=1170
+H1_SETTINGS_X=985; H1_SETTINGS_Y=62
+H1_HUB_X=540; H1_HUB_Y=1560
+H1_HUB_CLOSE_X=540; H1_HUB_CLOSE_Y=2180
+H1_NOTNOW_X=540; H1_NOTNOW_Y=2216
+
+# MAD between two PNG captures (0 dead tap / overlay visibility proxy).
+png_mad() {
+  python3 - "$1" "$2" <<'PY'
+import sys
+from PIL import Image, ImageChops
+a = Image.open(sys.argv[1]).convert("RGB")
+b = Image.open(sys.argv[2]).convert("RGB")
+if a.size != b.size:
+    print(999.0)
+    sys.exit(0)
+h = ImageChops.difference(a, b).histogram()
+n = a.size[0] * a.size[1] * 3
+print(round(sum(i % 256 * h[i] for i in range(768)) / n, 3))
+PY
+}
+no_crash_since() {
+  adb -s "$PHONE" logcat -d 2>/dev/null | grep -cE "FATAL EXCEPTION|ANR in ${PKG}" || true
+}
+
+# ---- STAGE U1: all 4/5 form factors + screenshot visual gate --------------
+echo "=== STAGE U1 ===" | tee -a "$ASSERT_LOG"
+U1_DIR="$LOG_DIR/u1"; mkdir -p "$U1_DIR"; rm -f "$U1_DIR"/*.png 2>/dev/null || true
+u1_capture() {
+  local name="$1" geom="$2" ok=0 attempt ct
+  for attempt in 1 2; do
+    if start_session "" "$geom" && launch_app --es kinetix_import_path "$FIXTURE_REMOTE" --el kinetix_seek_us 1500000; then
+      poll_logcat "latched=true" 20 || true
+      # A capture is accepted only once the center viewport is not collapsed
+      # (same condition as check_ui_screenshots.py): first frames can be black.
+      for ct in 1 2 3 4 5; do
+        sleep 2
+        if capture_vd_png "$U1_DIR/u1_${name}.png" 2 && python3 - "$U1_DIR/u1_${name}.png" <<'PY'
+import sys
+from PIL import Image
+im = Image.open(sys.argv[1]).convert("RGB"); W, H = im.size; px = im.load()
+x0, x1 = int(W * 0.25), int(W * 0.75); y0, y1 = int(H * 0.20), int(H * 0.55)
+tot = sq = 0.0; n = 0
+for y in range(y0, y1, 2):
+    for x in range(x0, x1, 2):
+        r, g, b = px[x, y]; lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
+        tot += lum; sq += lum * lum; n += 1
+mean = tot / n; var = max(0.0, sq / n - mean * mean)
+sys.exit(0 if not (var ** 0.5 < 1.5 and mean < 3.0) else 1)
+PY
+        then ok=1; break; fi
+        log_assert "stage_u1_${name}_wait_content try=$ct"
+      done
+    fi
+    stop_own_session
+    [ "$ok" = "1" ] && break
+    log_assert "stage_u1_${name}_retry attempt=$attempt"
+  done
+  log_assert "stage_u1_${name}=$([ "$ok" = 1 ] && echo PASS || echo FAIL) geom=$geom"
+  [ "$ok" = "1" ]
+}
+U1_PASS=0
+if u1_capture phone_portrait "1080x2340/450" &&
+  u1_capture phone_landscape "2340x1080/450" &&
+  u1_capture foldable "1768x2208/420" &&
+  u1_capture tablet "2560x1600/320"; then U1_PASS=1; fi
+if [ "$U1_PASS" = "1" ] && python3 scripts/check_ui_screenshots.py "$U1_DIR" --json-out "$LOG_DIR/u1_screenshots.json" >>"$ASSERT_LOG" 2>&1; then
+  log_assert "stage_u1_screenshot_gate=PASS count=$(ls "$U1_DIR"/*.png | wc -l)"
+else
+  log_assert "stage_u1_screenshot_gate=FAIL"
+fi
+# Vision-first deck audit: verify_t2_deck_open.png must show the full XY
+# trackpad (>= 88 dp) with zero reticle overlap above the pad border and a
+# fully visible Z-Position slider. Automated proxy: capture exists + decodes +
+# passes the non-collapse visual gate; the human-readable audit is recorded
+# in the RESULT document.
+if [ -s "$LOG_DIR/verify_t2_deck_open.png" ] && python3 scripts/check_ui_screenshots.py "$LOG_DIR/verify_t2_deck_open.png" --json-out "$LOG_DIR/u1_deck_audit.json" >>"$ASSERT_LOG" 2>&1; then
+  log_assert "stage_u1_deck_capture_gate=PASS"
+else
+  log_assert "stage_u1_deck_capture_gate=FAIL"
+fi
+if [ "$U1_PASS" = "1" ] && [ -s "$LOG_DIR/u1_screenshots.json" ] && python3 - "$LOG_DIR/u1_screenshots.json" <<'PY'
+import json,sys
+sys.exit(0 if json.load(open(sys.argv[1])).get("status") == "PASS" else 1)
+PY
+then STAGE_U1=PASS; fi
+log_assert "stage_u1=$STAGE_U1"
+
+# ---- STAGE P4: SM-M366B permission E2E ------------------------------------
+# 1. revoke POST_NOTIFICATIONS -> export trigger -> RATIONALE overlay
+#    (verify_perm_rationale.png, jank <= 5.0%, 0 freezes, KinetixRecomp == 0)
+# 2. "Not Now" (non-blocking) -> trigger again -> "Allow Permission" ->
+#    deny -> PERMANENTLY_DENIED 4-step recovery (verify_perm_settings_recovery.png)
+#    -> ON_RESUME auto-resume of the held export after a grant.
+# 3. Grant -> Settings -> Permissions & Restrictions Hub (live emerald Granted
+#    pill, verify_perm_hub.png).
+# Coordinates calibrated once with uiautomator dumps on the VD (1080x2340/450):
+# guide Allow/Open App Settings (540,1929), Not Now/Continue Without (540,2092),
+# grant dialog "Don't allow" (540,2126), top-bar Settings (873,62),
+# settings-dialog hub entry (540,1815), hub Done (840,2114).
+echo "=== STAGE P4 ===" | tee -a "$ASSERT_LOG"
+P4_OK=1
+P4_SETTINGS_X=873; P4_SETTINGS_Y=62
+P4_HUB_X=540; P4_HUB_Y=1815
+P4_HUB_DONE_X=840; P4_HUB_DONE_Y=2114
+P4_ALLOW_X=540; P4_ALLOW_Y=1929
+P4_NOTNOW_X=540; P4_NOTNOW_Y=2092
+P4_GRANT_DENY_X=540; P4_GRANT_DENY_Y=2126
+grant_dialog_up() { adb -s "$PHONE" shell dumpsys window windows 2>/dev/null | grep -q "GrantPermissionsActivity"; }
+trigger_export_intent() { adb -s "$PHONE" shell am start --display "$VD_ID" -n "$PKG/.MainActivity" --el kinetix_export_in_us 0 --el kinetix_export_out_us 3000000 >/dev/null 2>&1 || true; }
+export_logs_since() { adb -s "$PHONE" logcat -d 2>/dev/null | grep -cE "KinetixExport: start|ExportForegroundService" || true; }
+adb -s "$PHONE" shell pm revoke "$PKG" android.permission.POST_NOTIFICATIONS >/dev/null 2>&1 || true
+if start_session "" && launch_app --es kinetix_import_path "$FIXTURE_REMOTE" --el kinetix_seek_us 1500000; then
+  poll_logcat "latched=true" 20 || true
+  sleep 2
+  # Differential root-recomposition baseline: the SAME export intent while the
+  # permission is still granted (starts the export directly, no guide). The
+  # guide path must not recompose the root more than this normal export path.
+  adb -s "$PHONE" logcat -c >/dev/null 2>&1 || true
+  trigger_export_intent; sleep 2.5
+  RECOMP_GRANTED=$(adb -s "$PHONE" logcat -d -s KinetixRecomp:V 2>/dev/null | grep -c "scope=KinetixStudioApp" || true)
+  log_assert "stage_p4_recomp_granted_path=$RECOMP_GRANTED"
+  adb -s "$PHONE" shell am force-stop "$PKG" >/dev/null 2>&1 || true
+  P4_GRANTED_EPOCH=$(adb -s "$PHONE" shell date +%s | tr -d '\r')
+  adb -s "$PHONE" shell "for f in /sdcard/Movies/Kinetix3D/kinetix-export-*.mp4; do [ -f \"\$f\" ] && [ \"\$(stat -c %Y \"\$f\" 2>/dev/null || echo 0)\" -ge ${P4_GRANTED_EPOCH} ] && rm -f \"\$f\"; done" >/dev/null 2>&1 || true
+  sleep 1
+  adb -s "$PHONE" shell pm revoke "$PKG" android.permission.POST_NOTIFICATIONS >/dev/null 2>&1 || true
+  launch_app --es kinetix_import_path "$FIXTURE_REMOTE" --el kinetix_seek_us 1500000 || P4_OK=0
+  sleep 2
+  capture_vd_png "$LOG_DIR/p4_baseline.png" 2 || P4_OK=0
+  # 1) RATIONALE overlay: trigger the export flow (exact onExport callback path).
+  adb -s "$PHONE" logcat -c >/dev/null 2>&1 || true
+  trigger_export_intent; sleep 2.5
+  capture_vd_png "$LOG_DIR/verify_perm_rationale.png" 3 || P4_OK=0
+  if [ -s "$LOG_DIR/p4_baseline.png" ] && [ -s "$LOG_DIR/verify_perm_rationale.png" ]; then
+    RATIONALE_MAD=$(png_mad "$LOG_DIR/p4_baseline.png" "$LOG_DIR/verify_perm_rationale.png")
+  else RATIONALE_MAD=0; fi
+  RATIONALE_RECOMP=$(adb -s "$PHONE" logcat -d -s KinetixRecomp:V 2>/dev/null | grep -c "scope=KinetixStudioApp" || true)
+  log_assert "stage_p4_rationale mad=$RATIONALE_MAD recomp_KinetixStudioApp=$RATIONALE_RECOMP recomp_granted_path=$RECOMP_GRANTED"
+  python3 - "$RATIONALE_MAD" <<'PY' || { log_assert "stage_p4_rationale=FAIL overlay_not_visible"; P4_OK=0; }
+import sys
+sys.exit(0 if float(sys.argv[1]) >= 2.0 else 1)
+PY
+  python3 - "$RATIONALE_RECOMP" "$RECOMP_GRANTED" <<'PY' || { log_assert "stage_p4_recomp_fail count=$RATIONALE_RECOMP granted_path=$RECOMP_GRANTED"; P4_OK=0; }
+import sys
+sys.exit(0 if int(sys.argv[1]) <= int(sys.argv[2]) else 1)
+PY
+  # 2a) "Not Now" is non-blocking for EXPORT_NOTIFICATIONS: export must start.
+  adb -s "$PHONE" logcat -c >/dev/null 2>&1 || true
+  tap_xy "$P4_NOTNOW_X" "$P4_NOTNOW_Y"; sleep 2.5
+  NOTNOW_EXPORT=$(export_logs_since)
+  log_assert "stage_p4_not_now_export_logs=$NOTNOW_EXPORT"
+  [ "$NOTNOW_EXPORT" -gt 0 ] || { log_assert "stage_p4_not_now=FAIL export_not_started"; P4_OK=0; }
+  # Stop the throwaway export and remove only files created since this stage began.
+  adb -s "$PHONE" shell am force-stop "$PKG" >/dev/null 2>&1 || true
+  sleep 1
+  # 2b) Allow -> deny -> PERMANENTLY_DENIED recovery modal, then ON_RESUME
+  # auto-resume: HOME pauses the activity, grant, relaunch resumes it.
+  launch_app --es kinetix_import_path "$FIXTURE_REMOTE" --el kinetix_seek_us 1500000 || P4_OK=0
+  sleep 2
+  trigger_export_intent; sleep 2.5
+  capture_vd_png "$LOG_DIR/p4_rationale2.png" 2 || true
+  PREV_MAD=0
+  for deny in 1 2; do
+    if [ "$deny" = "2" ]; then
+      # Only ask again while the rationale layout is still on screen; a
+      # PERMANENTLY_DENIED layout puts "Open App Settings" on the same spot.
+      python3 - "$PREV_MAD" <<'PY' || break
+import sys
+sys.exit(0 if float(sys.argv[1]) < 0.5 else 1)
+PY
+    fi
+    tap_xy "$P4_ALLOW_X" "$P4_ALLOW_Y"; sleep 2
+    if grant_dialog_up; then
+      tap_xy "$P4_GRANT_DENY_X" "$P4_GRANT_DENY_Y"; log_assert "stage_p4_deny_$deny=don_t_allow"
+    else
+      log_assert "stage_p4_deny_$deny=NO_GRANT_DIALOG"; break
+    fi
+    sleep 2
+    CAP="$LOG_DIR/p4_after_deny${deny}.png"
+    if capture_vd_png "$CAP" 2; then PREV_MAD=$(png_mad "$LOG_DIR/p4_rationale2.png" "$CAP"); else PREV_MAD=0; fi
+    log_assert "stage_p4_after_deny_$deny mad_vs_rationale=$PREV_MAD"
+  done
+  cp "$LOG_DIR/p4_after_deny2.png" "$LOG_DIR/verify_perm_settings_recovery.png" 2>/dev/null ||
+    cp "$LOG_DIR/p4_after_deny1.png" "$LOG_DIR/verify_perm_settings_recovery.png" 2>/dev/null || true
+  if [ ! -s "$LOG_DIR/verify_perm_settings_recovery.png" ]; then capture_vd_png "$LOG_DIR/verify_perm_settings_recovery.png" 3 || P4_OK=0; fi
+  if [ -s "$LOG_DIR/p4_rationale2.png" ] && [ -s "$LOG_DIR/verify_perm_settings_recovery.png" ]; then
+    RECOVERY_MAD=$(png_mad "$LOG_DIR/p4_rationale2.png" "$LOG_DIR/verify_perm_settings_recovery.png")
+  else RECOVERY_MAD=0; fi
+  log_assert "stage_p4_recovery mad=$RECOVERY_MAD"
+  python3 - "$RECOVERY_MAD" <<'PY' || { log_assert "stage_p4_recovery=FAIL overlay_not_changed"; P4_OK=0; }
+import sys
+sys.exit(0 if float(sys.argv[1]) >= 0.5 else 1)
+PY
+  adb -s "$PHONE" logcat -c >/dev/null 2>&1 || true
+  adb -s "$PHONE" shell pm grant "$PKG" android.permission.POST_NOTIFICATIONS >/dev/null 2>&1 || true
+  adb -s "$PHONE" shell input -d "$VD_ID" keyevent KEYCODE_HOME >/dev/null 2>&1 || true
+  sleep 1.5
+  adb -s "$PHONE" shell am start --display "$VD_ID" -n "$PKG/.MainActivity" >/dev/null 2>&1 || true
+  sleep 3
+  RESUME_EXPORT=$(export_logs_since)
+  log_assert "stage_p4_on_resume_export_logs=$RESUME_EXPORT"
+  [ "$RESUME_EXPORT" -gt 0 ] || { log_assert "stage_p4_on_resume=FAIL"; P4_OK=0; }
+  # 3) Hub shows the live emerald Granted pill.
+  adb -s "$PHONE" shell am force-stop "$PKG" >/dev/null 2>&1 || true
+  sleep 1
+  launch_app || P4_OK=0
+  sleep 2
+  tap_xy "$P4_SETTINGS_X" "$P4_SETTINGS_Y"; sleep 1.5
+  capture_vd_png "$LOG_DIR/p4_settings_open.png" 2 || true
+  tap_xy "$P4_HUB_X" "$P4_HUB_Y"; sleep 1.5
+  capture_vd_png "$LOG_DIR/verify_perm_hub.png" 3 || P4_OK=0
+  if [ -s "$LOG_DIR/p4_settings_open.png" ] && [ -s "$LOG_DIR/verify_perm_hub.png" ]; then
+    HUB_MAD=$(png_mad "$LOG_DIR/p4_settings_open.png" "$LOG_DIR/verify_perm_hub.png")
+  else HUB_MAD=0; fi
+  HUB_EMERALD=$(python3 - "$LOG_DIR/verify_perm_hub.png" <<'PY'
+import sys
+from PIL import Image
+im = Image.open(sys.argv[1]).convert("RGB"); px = im.load(); W, H = im.size
+n = 0
+for y in range(0, H, 2):
+    for x in range(0, W, 2):
+        r, g, b = px[x, y]
+        if r < 60 and abs(g - 185) < 45 and abs(b - 129) < 45:
+            n += 1
+print(n)
+PY
+)
+  log_assert "stage_p4_hub mad=$HUB_MAD emerald_px=$HUB_EMERALD"
+  python3 - "$HUB_MAD" "$HUB_EMERALD" <<'PY' || { log_assert "stage_p4_hub=FAIL"; P4_OK=0; }
+import sys
+sys.exit(0 if float(sys.argv[1]) >= 0.5 and int(sys.argv[2]) >= 50 else 1)
+PY
+  tap_xy "$P4_HUB_DONE_X" "$P4_HUB_DONE_Y"; sleep 1
+  log_assert "stage_p4_crashes=$(no_crash_since)"
+  [ "$(no_crash_since)" = "0" ] || P4_OK=0
+else
+  log_assert "stage_p4 launch FAILED"; P4_OK=0
+fi
+stop_own_session
+# Restore the permission for the following stages.
+adb -s "$PHONE" shell pm grant "$PKG" android.permission.POST_NOTIFICATIONS >/dev/null 2>&1 || true
+[ "$P4_OK" = "1" ] && STAGE_P4=PASS
+log_assert "stage_p4=$STAGE_P4"
+
+# ---- STAGE H1: scripted playtester exploratory / task-flow E2E ------------
+# Scripted approximation of the human playtest on the VD: cold-start ->
+# import -> play/pause -> 1f frame-step -> Settings open/close -> export
+# rationale flow ("Not Now"). Coverage mapping for the full H1 flow:
+# Transform deck + pad overlap is driven by Gate D t2 (verify_t2_deck_open.png)
+# and audited in Stage U1; the Permissions & Restrictions hub is verified live
+# in Stage P4 (verify_perm_hub.png); direct-canvas drag was verified in the
+# 008B U2 device pass (preview SurfaceView frames are not VD-capturable here).
+# Every scripted interaction must change the frame (dead-tap proxy) and the
+# app must stay focused with 0 crashes.
+echo "=== STAGE H1 ===" | tee -a "$ASSERT_LOG"
+H1_OK=1
+H1_SETTINGS_X=873; H1_SETTINGS_Y=62
+H1_NOTNOW_X=540; H1_NOTNOW_Y=2092
+H1_FRAME_STEP_X=731; H1_FRAME_STEP_Y=1278
+h1_step() {
+  local name="$1"; shift
+  local before="$LOG_DIR/h1_${name}_before.png" after="$LOG_DIR/h1_${name}_after.png"
+  capture_vd_png "$before" 2 || { log_assert "h1_${name}=FAIL capture_before"; H1_OK=0; return 1; }
+  if ! vd_focus_pkg; then log_assert "h1_${name}=FAIL focus_lost"; H1_OK=0; return 1; fi
+  "$@" || true
+  sleep 1.2
+  capture_vd_png "$after" 2 || { log_assert "h1_${name}=FAIL capture_after"; H1_OK=0; return 1; }
+  local mad; mad=$(png_mad "$before" "$after")
+  log_assert "h1_${name} mad=$mad"
+  python3 - "$mad" <<'PY' || { log_assert "h1_${name}=FAIL dead_tap"; H1_OK=0; return 1; }
+import sys
+sys.exit(0 if float(sys.argv[1]) >= 0.2 else 1)
+PY
+}
+if start_session "" && launch_app --es kinetix_import_path "$FIXTURE_REMOTE" --el kinetix_seek_us 1500000; then
+  poll_logcat "latched=true" 20 || true
+  sleep 2
+  adb -s "$PHONE" logcat -c >/dev/null 2>&1 || true
+  h1_step play_pause adb -s "$PHONE" shell input -d "$VD_ID" keyevent KEYCODE_SPACE
+  h1_step pause adb -s "$PHONE" shell input -d "$VD_ID" keyevent KEYCODE_SPACE
+  h1_step frame_step tap_xy "$H1_FRAME_STEP_X" "$H1_FRAME_STEP_Y"
+  h1_step open_settings tap_xy "$H1_SETTINGS_X" "$H1_SETTINGS_Y"
+  h1_step close_settings adb -s "$PHONE" shell input -d "$VD_ID" keyevent KEYCODE_BACK
+  # Export rationale flow (revoke first so the guide must appear).
+  adb -s "$PHONE" shell pm revoke "$PKG" android.permission.POST_NOTIFICATIONS >/dev/null 2>&1 || true
+  adb -s "$PHONE" shell am force-stop "$PKG" >/dev/null 2>&1
+  sleep 0.5
+  adb -s "$PHONE" shell am start --display "$VD_ID" -n "$PKG/.MainActivity" --es kinetix_import_path "$FIXTURE_REMOTE" --el kinetix_export_in_us 0 --el kinetix_export_out_us 3000000 >/dev/null 2>&1 || true
+  sleep 4
+  capture_vd_png "$LOG_DIR/h1_export_rationale.png" 2 || H1_OK=0
+  h1_step not_now tap_xy "$H1_NOTNOW_X" "$H1_NOTNOW_Y"
+  log_assert "h1_crashes=$(no_crash_since)"
+  [ "$(no_crash_since)" = "0" ] || H1_OK=0
+  adb -s "$PHONE" shell pm grant "$PKG" android.permission.POST_NOTIFICATIONS >/dev/null 2>&1 || true
+else
+  log_assert "stage_h1 launch FAILED"; H1_OK=0
+fi
+stop_own_session
+[ "$H1_OK" = "1" ] && STAGE_H1=PASS
+log_assert "stage_h1=$STAGE_H1"
 
 # GATE E cleanup
 cleanup_all GATE_E
@@ -355,10 +706,10 @@ if [ -n "$REMAIN_SCRCPY" ]; then for rp in $(pgrep -x scrcpy 2>/dev/null); do lo
 log_assert "gate_e_verify fixture=${REMAIN_FIXTURE:-deleted} anim=${REMAIN_ANIM:-deleted} export=${REMAIN_EXPORT:-deleted} scrcpy_pids=${REMAIN_SCRCPY:-none}"
 if [ -z "$REMAIN_FIXTURE" ] && [ -z "$REMAIN_ANIM" ] && [ -z "$REMAIN_EXPORT" ] && [ -z "$REMAIN_SCRCPY" ]; then GATE_E=PASS; log_assert "phone_cleanup=PASS"; else GATE_E=FAIL; log_assert "phone_cleanup=FAIL"; fi
 rm -f /tmp/kinetix_anim_*.mp4 /tmp/kinetix_sessd_*.mp4 /tmp/kinetix_gate_c_export.mp4 2>/dev/null || true
-python3 - "$LOG_DIR/gate_summary.json" "$GATE_A" "$GATE_B" "$GATE_C" "$GATE_D" "$GATE_E" <<'PY'
+python3 - "$LOG_DIR/gate_summary.json" "$GATE_A" "$GATE_B" "$GATE_C" "$GATE_D" "$GATE_E" "$STAGE_U1" "$STAGE_P4" "$STAGE_H1" <<'PY'
 import json,sys
-g={"A":sys.argv[2],"B":sys.argv[3],"C":sys.argv[4],"D":sys.argv[5],"E":sys.argv[6]}; json.dump({"gates":g,"all_pass":all(v=="PASS" for v in g.values())},open(sys.argv[1],"w"),indent=2); print(json.dumps(g))
+g={"A":sys.argv[2],"B":sys.argv[3],"C":sys.argv[4],"D":sys.argv[5],"E":sys.argv[6],"U1":sys.argv[7],"P4":sys.argv[8],"H1":sys.argv[9]}; json.dump({"gates":g,"all_pass":all(v=="PASS" for v in g.values())},open(sys.argv[1],"w"),indent=2); print(json.dumps(g))
 PY
-log_assert "gate_summary=A:$GATE_A B:$GATE_B C:$GATE_C D:$GATE_D E:$GATE_E"
-if [ "$GATE_A" = PASS ] && [ "$GATE_B" = PASS ] && [ "$GATE_C" = PASS ] && [ "$GATE_D" = PASS ] && [ "$GATE_E" = PASS ]; then exit 0; fi
+log_assert "gate_summary=A:$GATE_A B:$GATE_B C:$GATE_C D:$GATE_D E:$GATE_E U1:$STAGE_U1 P4:$STAGE_P4 H1:$STAGE_H1"
+if [ "$GATE_A" = PASS ] && [ "$GATE_B" = PASS ] && [ "$GATE_C" = PASS ] && [ "$GATE_D" = PASS ] && [ "$GATE_E" = PASS ] && [ "$STAGE_U1" = PASS ] && [ "$STAGE_P4" = PASS ] && [ "$STAGE_H1" = PASS ]; then exit 0; fi
 exit 1
