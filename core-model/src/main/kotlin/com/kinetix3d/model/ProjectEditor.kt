@@ -189,6 +189,113 @@ object ProjectEditor {
         )
     }
 
+    /**
+     * TASK-008A §4: appends a new track of [type] (`V<n>` / `A<n>`, numbered
+     * one past the highest existing index of that kind) to the active
+     * composition. Pure state transition (one undo step for callers).
+     */
+    fun addTrack(
+        state: ProjectState,
+        type: TrackType,
+    ): ProjectState {
+        val composition = state.activeComposition()
+        val track = TrackNode(trackId = nextTrackId(composition, type), type = type)
+        val updatedComposition = composition.copy(tracks = composition.tracks.add(track))
+        return state.copy(
+            compositions = state.compositions.putting(composition.compositionId, updatedComposition),
+        )
+    }
+
+    /**
+     * TASK-008A §4: inserts a clip at [startUs] onto the first non-overlapping
+     * track of the target kind — [preferredTrackId] first (when it matches the
+     * target type), then any existing free track, otherwise a freshly created
+     * `V<n>`/`A<n>` track — all in ONE pure state transition (one undo step
+     * reverts both the auto-created track and the clip). An overlap on track T
+     * is any clip with `timelineInUs < safeStart + safeDur && timelineOutUs >
+     * safeStart`. [addClip] above is preserved unchanged for compatibility.
+     */
+    fun addClipNonOverlapping(
+        state: ProjectState,
+        preferredTrackId: String?,
+        startUs: Long,
+        durationUs: Long,
+        sourceInUs: Long = 0L,
+        assetId: String? = null,
+        isAudio: Boolean = false,
+    ): ProjectState {
+        val composition = state.activeComposition()
+        val targetType = if (isAudio) TrackType.AUDIO else TrackType.VIDEO
+        val payload: ClipPayload = if (isAudio) AudioClipPayload else VideoClipPayload
+        val safeStart = startUs.coerceAtLeast(0L)
+        val safeDur = durationUs.coerceAtLeast(MIN_CLIP_DURATION_US)
+        val safeSourceIn = sourceInUs.coerceAtLeast(0L)
+        val safeEnd = safeStart + safeDur
+
+        fun hasOverlap(trackId: String): Boolean =
+            composition.clips.values.any { clip ->
+                clip.trackId == trackId &&
+                    clip.timelineInUs < safeEnd &&
+                    clip.timelineOutUs > safeStart
+            }
+
+        val preferred =
+            composition.tracks.firstOrNull { it.trackId == preferredTrackId && it.type == targetType }
+        val targetTrackId =
+            when {
+                preferred != null && !hasOverlap(preferred.trackId) -> {
+                    preferred.trackId
+                }
+
+                else -> {
+                    composition.tracks
+                        .firstOrNull { it.type == targetType && !hasOverlap(it.trackId) }
+                        ?.trackId
+                        ?: nextTrackId(composition, targetType)
+                }
+            }
+        val trackExists = composition.tracks.any { it.trackId == targetTrackId }
+        val clipId = uniqueClipId(composition, "clip-${composition.clips.size + 1}")
+        val clip =
+            ClipNode(
+                clipId = clipId,
+                trackId = targetTrackId,
+                timelineInUs = safeStart,
+                timelineOutUs = safeEnd,
+                sourceInUs = safeSourceIn,
+                sourceOutUs = safeSourceIn + safeDur,
+                assetId = assetId,
+                payload = payload,
+            )
+        val updatedComposition =
+            composition.copy(
+                tracks =
+                    if (trackExists) {
+                        composition.tracks
+                    } else {
+                        composition.tracks.add(TrackNode(trackId = targetTrackId, type = targetType))
+                    },
+                clips = composition.clips.putting(clipId, clip),
+            )
+        return state.copy(
+            compositions = state.compositions.putting(composition.compositionId, updatedComposition),
+        )
+    }
+
+    private fun nextTrackId(
+        composition: CompositionGraph,
+        type: TrackType,
+    ): String {
+        val prefix = if (type == TrackType.AUDIO) "A" else "V"
+        val highest =
+            composition.tracks
+                .filter { it.type == type }
+                .mapNotNull { track -> track.trackId.removePrefix(prefix).toIntOrNull() }
+                .maxOrNull()
+                ?: 0
+        return "$prefix${highest + 1}"
+    }
+
     /** Moves [assetId] into [binId]; blank names fall back to [DEFAULT_MEDIA_BIN]. */
     fun setAssetBin(
         state: ProjectState,

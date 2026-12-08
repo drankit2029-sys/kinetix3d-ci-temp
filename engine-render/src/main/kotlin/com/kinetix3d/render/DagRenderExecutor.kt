@@ -37,6 +37,7 @@ import com.kinetix3d.render.stage3d.Stage3DEngine
 import com.kinetix3d.render.stage3d.Stage3DTransparencyMode
 import com.kinetix3d.render.stage3d.WboitPass
 import com.kinetix3d.render.text.Text2DKernel
+import kotlin.math.abs
 
 class DagRenderExecutor(
     private val pool: ReferenceCountedFboPool,
@@ -381,13 +382,91 @@ class DagRenderExecutor(
         if (ctx.pass.nodeId == OVERLAY_INPUT_ID) return true
         val out = pool.acquire(ctx.roiWidth, ctx.roiHeight) ?: return false
         val sourceReady = !source.isExternal || source.isFrameReady
-        if (source.isExternal && !sourceReady) {
+        // TASK-008A §1: Fit/Contain scaling so a source whose aspect differs
+        // from the composition viewport renders UNSTRETCHED (black
+        // pillarbox/letterbox outside [0,1]^2). Multi-tile-safe: the source
+        // is first sampled UNCROPPED into [out], then the fit UV matrix is
+        // applied per tile (tile coords folded into buildUvMatrix), so a
+        // tiled frame is never double-cropped. Unknown source dims (0)
+        // yield (1f, 1f) and take the legacy single-pass path unchanged.
+        val (fitScaleX, fitScaleY) =
+            AspectFitMath.computeAspectFitScale(
+                srcW = source.sourceWidth,
+                srcH = source.sourceHeight,
+                compW = ctx.viewportWidth,
+                compH = ctx.viewportHeight,
+            )
+        val needsAspectFit =
+            sourceReady &&
+                (abs(fitScaleX - 1f) > 0.005f || abs(fitScaleY - 1f) > 0.005f) &&
+                !kernelInit.isFailed("clipTransform")
+        if (!sourceReady) {
             // never sample an unlatched OES texture: clear output FBO to opaque black
             GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, out.framebufferId)
             GLES20.glViewport(0, 0, ctx.roiWidth, ctx.roiHeight)
             GLES20.glClearColor(0f, 0f, 0f, 1f)
             GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
-        } else if (source.isExternal) {
+            adoptOutput(ctx, out)
+            checkGl("group-input-not-ready")
+            return true
+        }
+        if (needsAspectFit) {
+            // 1) Sample the FULL uncropped source into `out`.
+            if (source.isExternal) {
+                externalPassThrough.render(
+                    inputTexture = source.textureId,
+                    outputFramebuffer = out.framebufferId,
+                    width = ctx.roiWidth,
+                    height = ctx.roiHeight,
+                    tileOffsetX = 0f,
+                    tileOffsetY = 0f,
+                    tileScaleX = 1f,
+                    tileScaleY = 1f,
+                    textureMatrix = source.textureMatrix(),
+                )
+            } else {
+                passThrough.render(
+                    inputTexture = source.textureId,
+                    outputFramebuffer = out.framebufferId,
+                    width = ctx.roiWidth,
+                    height = ctx.roiHeight,
+                    tileOffsetX = 0f,
+                    tileOffsetY = 0f,
+                    tileScaleX = 1f,
+                    tileScaleY = 1f,
+                )
+            }
+            // 2) Fit pass into a second FBO; on pool exhaustion drop `out`.
+            val fitted =
+                pool.acquire(ctx.roiWidth, ctx.roiHeight) ?: run {
+                    pool.release(out)
+                    return false
+                }
+            // 3) Fit/Contain UV matrix with this tile's coordinates folded in.
+            val uvMatrix =
+                ClipTransformMath.buildUvMatrix(
+                    ResolvedClipTransform(scaleX = fitScaleX, scaleY = fitScaleY),
+                    aspectRatio =
+                        ctx.viewportWidth.toFloat() / ctx.viewportHeight.toFloat().coerceAtLeast(1f),
+                    tileOffsetX = ctx.offsetX,
+                    tileOffsetY = ctx.offsetY,
+                    tileScaleX = if (ctx.scaleX > 0f) ctx.scaleX else 1f,
+                    tileScaleY = if (ctx.scaleY > 0f) ctx.scaleY else 1f,
+                )
+            clipTransformKernel.draw(
+                sourceTexture = out.textureId,
+                outputFramebuffer = fitted.framebufferId,
+                width = ctx.roiWidth,
+                height = ctx.roiHeight,
+                uvMatrix = uvMatrix,
+            )
+            // 4) Release the uncropped intermediate and adopt the fitted frame.
+            pool.release(out)
+            adoptOutput(ctx, fitted)
+            checkGl("group-input")
+            return true
+        }
+        if (source.isExternal) {
             externalPassThrough.render(
                 inputTexture = source.textureId,
                 outputFramebuffer = out.framebufferId,
@@ -412,7 +491,7 @@ class DagRenderExecutor(
             )
         }
         adoptOutput(ctx, out)
-        checkGl(if (sourceReady) "group-input" else "group-input-not-ready")
+        checkGl("group-input")
         return true
     }
 

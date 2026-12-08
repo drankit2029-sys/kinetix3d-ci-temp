@@ -60,6 +60,7 @@ import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -931,48 +932,56 @@ internal fun StudioTimelineDeck(
     effectiveNodeGraph: NodeGraph = holder.nodeGraph.nodeStudioGraphState.value ?: demoClipGraph(),
     timelinePanel: @Composable (Modifier) -> Unit,
 ) {
-    // swappable Timeline | Trackpad | Curve lower deck inside timelineSlot;
-    // PlaybackClock hoisted, so swapping never halts playback; 52.dp bottomDockSlot preserved.
-    // TASK-007I-C §1.4: TimelinePanel and OmniTrackpadDeck stay warm-mounted in
-    // this persistent Box (neither reads playheadUsState in composition, so
-    // KinetixRecomp == 0 across deck switches); Curve mounts lazily when
-    // selected. Switching tabs is a zIndex/alpha composite, not a cold compose.
+    // TASK-008A §3: the Timeline is the permanent full-height default (no
+    // [Timeline | Trackpad | Curve] segmented bar, no blank void below the
+    // tabs). Transform/Curve open warm-mounted CONTEXTUAL panes (placement-
+    // phase parked offscreen while inactive) over it from the selected
+    // clip's action bar; "Done" returns to the full-height Timeline.
+    // PlaybackClock stays hoisted, so opening a pane never halts playback.
+    // DebugAutomationConfig.openTrackpad/openGraphEditor still set
+    // lowerDeckTabState directly (preserved hooks).
     val activeTab = holder.lowerDeckTabState.intValue
-    Column(modifier = modifier) {
-        ObsidianSegmentedBar(
-            items = listOf("Timeline", "Trackpad", "Curve"),
-            selectedIndex = activeTab,
-            onSelect = { holder.lowerDeckTabState.intValue = it },
-            minTouchTarget = minTouchTarget,
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
-        )
-        Box(Modifier.weight(1f)) {
-            Box(
-                Modifier
-                    .matchParentSize()
-                    .zIndex(if (activeTab == LOWER_DECK_TIMELINE) 1f else 0f)
-                    .graphicsLayer { alpha = if (activeTab == LOWER_DECK_TIMELINE) 1f else 0f }
-                    .background(ObsidianCanvas)
-                    .warmPaneTouchBlock(activeTab == LOWER_DECK_TIMELINE),
-            ) {
-                timelinePanel(Modifier.fillMaxSize().clip(RoundedCornerShape(12.dp)))
-            }
-            val trackpadClipId = holder.selectedClipIdState.value ?: activeClipProvider()?.clipId ?: ""
-            val trackpadTransform =
-                holder.timeline.demoState
-                    .activeComposition()
-                    .clips[trackpadClipId]
-                    ?.transform ?: TransformBlock()
-            Box(
-                Modifier
-                    .matchParentSize()
-                    .zIndex(if (activeTab == LOWER_DECK_TRACKPAD) 1f else 0f)
-                    .graphicsLayer { alpha = if (activeTab == LOWER_DECK_TRACKPAD) 1f else 0f }
-                    .background(ObsidianCanvas)
-                    .warmPaneTouchBlock(activeTab == LOWER_DECK_TRACKPAD),
-            ) {
+    val trackpadClipId = holder.selectedClipIdState.value ?: activeClipProvider()?.clipId ?: ""
+    val selectedClipNode =
+        holder.timeline.demoState
+            .activeComposition()
+            .clips[trackpadClipId]
+    val trackpadTransform = selectedClipNode?.transform ?: TransformBlock()
+    val contextualClipName =
+        selectedClipNode?.assetId?.let {
+            holder.timeline.demoState.mediaPool[it]
+                ?.displayName()
+        }
+            ?: selectedClipNode?.clipId
+            ?: "clip"
+    Box(modifier) {
+        // Permanent full-height Timeline at (0, 0): ruler + track headers +
+        // clips + playhead always visible by default, never occluded by a
+        // hidden sibling (inactive panes are parked at y = 100_000, z -1).
+        Box(Modifier.fillMaxSize()) {
+            timelinePanel(Modifier.fillMaxSize())
+        }
+        // Contextual Transform (OmniTrackpadDeck), warm-mounted offscreen.
+        val trackpadActive = activeTab == LOWER_DECK_TRACKPAD
+        Box(
+            Modifier
+                .fillMaxSize()
+                .zIndex(if (trackpadActive) 10f else -1f)
+                .layout { measurable, constraints ->
+                    val p = measurable.measure(constraints)
+                    layout(p.width, p.height) {
+                        p.placeRelative(0, if (trackpadActive) 0 else 100_000)
+                    }
+                }.background(ObsidianCanvas)
+                .warmPaneTouchBlock(trackpadActive),
+        ) {
+            Column(Modifier.fillMaxSize()) {
+                LowerDeckContextualHeader(
+                    title = "Transform · $contextualClipName",
+                    onDone = { holder.lowerDeckTabState.intValue = LOWER_DECK_TIMELINE },
+                )
                 OmniTrackpadDeck(
-                    modifier = Modifier.fillMaxSize().padding(8.dp),
+                    modifier = Modifier.fillMaxWidth().weight(1f).padding(8.dp),
                     targetId = trackpadClipId,
                     transientMutationManager = holder.nodeGraph.transientMutationManager,
                     initialTransform = trackpadTransform,
@@ -993,22 +1002,77 @@ internal fun StudioTimelineDeck(
                     onTextInputOrModalActiveChange = { holder.precisionPillActiveState.value = it },
                 )
             }
-            if (activeTab == LOWER_DECK_CURVE) {
-                Box(
-                    Modifier
-                        .matchParentSize()
-                        .zIndex(1f)
-                        .background(ObsidianCanvas)
-                        .warmPaneTouchBlock(true),
-                ) {
-                    StudioCurveEditorHost(
-                        modifier = Modifier.fillMaxSize().padding(8.dp),
-                        holder = holder,
-                        effectiveNodeGraph = effectiveNodeGraph,
-                        activeClipProvider = activeClipProvider,
-                    )
-                }
+        }
+        // Contextual Curve (StudioCurveEditorHost), warm-mounted offscreen.
+        val curveActive = activeTab == LOWER_DECK_CURVE
+        Box(
+            Modifier
+                .fillMaxSize()
+                .zIndex(if (curveActive) 10f else -1f)
+                .layout { measurable, constraints ->
+                    val p = measurable.measure(constraints)
+                    layout(p.width, p.height) {
+                        p.placeRelative(0, if (curveActive) 0 else 100_000)
+                    }
+                }.background(ObsidianCanvas)
+                .warmPaneTouchBlock(curveActive),
+        ) {
+            Column(Modifier.fillMaxSize()) {
+                LowerDeckContextualHeader(
+                    title = "Curve · $contextualClipName",
+                    onDone = { holder.lowerDeckTabState.intValue = LOWER_DECK_TIMELINE },
+                )
+                StudioCurveEditorHost(
+                    modifier = Modifier.fillMaxWidth().weight(1f).padding(8.dp),
+                    holder = holder,
+                    effectiveNodeGraph = effectiveNodeGraph,
+                    activeClipProvider = activeClipProvider,
+                )
             }
+        }
+    }
+}
+
+/** TASK-008A §3: compact 36.dp contextual header with a >= 44.dp "Done" target. */
+@Composable
+private fun LowerDeckContextualHeader(
+    title: String,
+    onDone: () -> Unit,
+) {
+    Row(
+        modifier =
+            Modifier
+                .fillMaxWidth()
+                .heightIn(min = 36.dp)
+                .padding(horizontal = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = title,
+            color = InkPrimary,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        Box(
+            modifier =
+                Modifier
+                    .defaultMinSize(minWidth = 44.dp, minHeight = 44.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(KinetixCyan, RoundedCornerShape(999.dp))
+                    .clickable(role = Role.Button) { onDone() }
+                    .padding(horizontal = 14.dp, vertical = 6.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = "Done",
+                color = Color(0xFF0B0D12),
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+            )
         }
     }
 }
@@ -1074,6 +1138,10 @@ internal fun StudioTimelinePanel(
         onToggleFocusMode = onToggleFocusMode,
         beatMarkersUs = holder.beatMarkersUsState.value,
         beatSnapEnabled = holder.beatSnapEnabledState.value,
+        // TASK-008A §3/§4: contextual deck openers + true multi-track creation.
+        onOpenTransform = { holder.lowerDeckTabState.intValue = LOWER_DECK_TRACKPAD },
+        onOpenCurve = { holder.lowerDeckTabState.intValue = LOWER_DECK_CURVE },
+        onAddTrack = { timeline.addTrack(it) },
         modifier = modifier.clip(RoundedCornerShape(12.dp)),
     )
 }

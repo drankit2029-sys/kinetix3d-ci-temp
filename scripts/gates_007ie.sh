@@ -2,9 +2,13 @@
 # TASK-007I-E Gates A-E (SM-M366B, VD only, never display 0, never uiautomator).
 # Gate D: tail-anchored final-2.2s slicing; stop scrcpy with SIGTERM (007I-E S3)
 # BEFORE dumpsys framestats; t4 uses --allow-capture-duplicates (Option 1).
+# TASK-008A §3.3: t2 gesture is now select clip -> tap "Transform" (contextual
+# OmniTrackpadDeck + "Done") -> tap "Done" -> full-height Timeline. Measured
+# VD coords (1080x2340): select V1 clip (400,1810), Transform pill (168,1665),
+# Done button (967,1170). vd_focus_pkg pre-tap guard + SIGTERM stop preserved.
 set -u
 cd "/mnt/Storage/Projects/God level video editor/wt-007i"
-LOG_DIR="/tmp/kinetix-007i-e-logs"; mkdir -p "$LOG_DIR"
+LOG_DIR="${LOG_DIR:-/tmp/kinetix-007i-e-logs}"; mkdir -p "$LOG_DIR"
 PKG="com.kinetix3d.studio"; PHONE="RZCY61Z8TPD"
 FIXTURE_LOCAL="/tmp/kinetix_rc1_fixture_15s.mp4"
 FIXTURE_DIR="/sdcard/Android/data/${PKG}/files"
@@ -265,7 +269,7 @@ run_tail_clip() {
     fi
     if [ "$launched" != "1" ]; then log_assert "gate_d_${name}=FAIL attempt=$attempt launch"; stop_own_session; rm -f "$sess"; continue; fi
     if [ "$kind" = t1 ]; then tap_xy 362 62; sleep 2; capture_vd_png "$LOG_DIR/verify_pre_${name}.png" 1 || true; fi
-    if [ "$kind" = t2 ]; then tap_xy 110 1212; sleep 1; fi
+    if [ "$kind" = t2 ]; then tap_xy 400 1810; sleep 1; capture_vd_png "$LOG_DIR/verify_pre_${name}.png" 1 || true; fi
     if [ "$kind" = t3 ]; then adb -s "$PHONE" shell input -d "$VD_ID" swipe 800 62 200 62 300; sleep 1; tap_xy 340 62; sleep 1; fi
     if ! vd_alive; then log_assert "gate_d_${name}=FAIL attempt=$attempt VD died before tap (infra)"; stop_own_session; rm -f "$sess"; continue; fi
     if ! vd_focus_pkg; then log_assert "gate_d_${name}=INFRA_FOCUS_LOST attempt=$attempt foreign-VD-race (focus not $PKG)"; stop_own_session; rm -f "$sess"; continue; fi
@@ -273,7 +277,7 @@ run_tail_clip() {
     if [ "$kind" = t4 ]; then adb -s "$PHONE" logcat -c >/dev/null 2>&1 || true; fi
     case "$kind" in
       t1) tap_xy 540 1137 ;;
-      t2) tap_xy 359 1212 ;;
+      t2) tap_xy 168 1665 ;;
       t3) tap_xy 610 62 ;;
       t4) adb -s "$PHONE" shell input -d "$VD_ID" keyevent KEYCODE_SPACE >/dev/null 2>&1 ;;
     esac
@@ -282,6 +286,13 @@ run_tail_clip() {
       if frames_advancing; then log_assert "gate_d_${name}_play_method=KEYCODE_SPACE attempt=$attempt"; else log_assert "gate_d_${name}_play_fallback_tap attempt=$attempt"; tap_xy 278 1440; fi
       sleep 2.5
     else sleep 1.0; fi
+    # TASK-008A §3.3 t2 verification tail: deck + Done visible, then Done ->
+    # back to the full-height Timeline before the recording stops.
+    if [ "$kind" = t2 ]; then
+      capture_vd_png "$LOG_DIR/verify_t2_deck_open.png" 1 || true
+      tap_xy 967 1170; sleep 0.6
+      log_assert "gate_d_${name}_done_tapped attempt=$attempt"
+    fi
     stop_own_session
     adb -s "$PHONE" shell dumpsys gfxinfo "$PKG" framestats > "$LOG_DIR/framestats_${name}.txt" 2>/dev/null || true
     capture_vd_png "$LOG_DIR/verify_after_stop_${name}.png" 1 || log_assert "gate_d_${name} screencap_after_stop unavailable (VD removed with scrcpy) attempt=$attempt"

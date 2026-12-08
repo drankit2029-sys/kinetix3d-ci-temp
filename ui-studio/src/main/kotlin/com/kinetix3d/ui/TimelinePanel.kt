@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -86,6 +87,7 @@ import com.kinetix3d.model.PolygonClipPayload
 import com.kinetix3d.model.PreCompClipPayload
 import com.kinetix3d.model.TextClipPayload
 import com.kinetix3d.model.TimelineMarker
+import com.kinetix3d.model.TrackType
 import com.kinetix3d.model.VideoClipPayload
 import com.kinetix3d.ui.theme.InkPrimary
 import com.kinetix3d.ui.theme.KinetixAmber
@@ -105,6 +107,7 @@ private val TimelineGrid = Color(0xFF1E2430)
 private val TimelineText = Color(0xFFF1F5F9)
 private val TimelineMuted = Color(0xFF94A3B8)
 private val TimelineAccent = Color(0xFF22D3EE)
+private val TimelineAudioBadge = Color(0xFF10B981)
 private val ClipColors =
     listOf(
         Color(0xFF1E3A5F), // primary video
@@ -257,6 +260,11 @@ fun TimelinePanel(
     onToggleFocusMode: () -> Unit = {},
     beatMarkersUs: List<Long> = emptyList(),
     beatSnapEnabled: Boolean = false,
+    /** TASK-008A §3: contextual deck openers for the selected clip (null = hidden). */
+    onOpenTransform: (() -> Unit)? = null,
+    onOpenCurve: (() -> Unit)? = null,
+    /** TASK-008A §4: appends a V<n>/A<n> track (null = +V/+A buttons hidden). */
+    onAddTrack: ((TrackType) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     var pxPerSecond by remember { mutableFloatStateOf(72f) }
@@ -419,6 +427,41 @@ fun TimelinePanel(
                     )
                 }
             }
+            // TASK-008A §4: +V / +A track creation row (>= 48.dp targets) directly
+            // under the transport controls (the transport row itself is already
+            // full-width in portrait, so both buttons stay on-screen here).
+            if (onAddTrack != null) {
+                Row(
+                    modifier =
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 8.dp, vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    for ((label, type) in listOf("+V" to TrackType.VIDEO, "+A" to TrackType.AUDIO)) {
+                        Box(
+                            modifier =
+                                Modifier
+                                    .heightIn(min = 48.dp)
+                                    .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(Color(0xFF171C25), RoundedCornerShape(10.dp))
+                                    .border(1.dp, ObsidianHairline, RoundedCornerShape(10.dp))
+                                    .clickable { onAddTrack(type) }
+                                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = label,
+                                color = if (type == TrackType.AUDIO) TimelineAudioBadge else KinetixCyan,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                    }
+                }
+            }
         }
         if (selectedClip != null) {
             Column(
@@ -462,6 +505,14 @@ fun TimelinePanel(
                             Icon(icon, contentDescription = null, tint = InkPrimary, modifier = Modifier.size(14.dp))
                             Text(label, color = InkPrimary, fontSize = 11.sp)
                         }
+                    }
+                    // TASK-008A §3: contextual deck openers (leading pills so they
+                    // are reachable without scrolling the action row).
+                    if (onOpenTransform != null) {
+                        ActionPill("Transform", StudioIcons.Sliders) { onOpenTransform() }
+                    }
+                    if (onOpenCurve != null) {
+                        ActionPill("Curve", StudioIcons.Layers) { onOpenCurve() }
                     }
                     ActionPill("Split", StudioIcons.Scissors) { onSplitClip(selectedClip.id) }
                     ActionPill("Delete", StudioIcons.Delete) { onDeleteClip(selectedClip.id) }
@@ -661,17 +712,34 @@ fun TimelinePanel(
                                     .padding(start = 8.dp),
                             verticalArrangement = Arrangement.Center,
                         ) {
-                            Text(
-                                text = track.name,
-                                color = TimelineText,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                            Text(
-                                text = track.type,
-                                color = TimelineMuted,
-                                fontSize = 8.sp,
-                            )
+                            // TASK-008A §4: distinct track-type badges
+                            // (V<n> cyan, A<n> emerald) + muted type label.
+                            val badgeColor =
+                                if (track.type == TrackType.AUDIO.name) TimelineAudioBadge else KinetixCyan
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Box(
+                                    modifier =
+                                        Modifier
+                                            .clip(RoundedCornerShape(999.dp))
+                                            .background(badgeColor, RoundedCornerShape(999.dp))
+                                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                                ) {
+                                    Text(
+                                        text = track.name,
+                                        color = Color(0xFF0B0D12),
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                }
+                                Text(
+                                    text = track.type,
+                                    color = TimelineMuted,
+                                    fontSize = 8.sp,
+                                )
+                            }
                         }
                     }
                 }

@@ -21,9 +21,22 @@ class MediaSource(
     override var textureId = 0
         private set
 
+    // TASK-008A §1: bitmap dimensions of the uploaded texture (post-scale).
+    @Volatile
+    private var bitmapWidth = 0
+
+    @Volatile
+    private var bitmapHeight = 0
+
+    override val sourceWidth: Int get() = bitmapWidth
+
+    override val sourceHeight: Int get() = bitmapHeight
+
     override fun initialize(): Boolean {
         val bitmap = loadBitmap() ?: return false
         val flipped = flipVertically(bitmap)
+        bitmapWidth = flipped.width
+        bitmapHeight = flipped.height
         val textures = IntArray(1)
         GLES20.glGenTextures(1, textures, 0)
         textureId = textures[0]

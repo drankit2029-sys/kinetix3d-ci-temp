@@ -83,6 +83,17 @@ import java.io.File
 import java.util.Locale
 import kotlin.math.roundToInt
 
+/**
+ * TASK-008A §2 pure loupe gate: the offset loupe may activate ONLY while the
+ * POLYGON_PEN viewport overlay owns the preview AND the pointer is pressed.
+ * Plain preview taps in NONE / VIEWER_SPLIT / STAGE_3D_CAMERA modes must
+ * never activate the loupe (kills the stray oversized blue circle on tap).
+ */
+internal fun shouldActivateLoupe(
+    mode: ViewportOverlayMode,
+    pressed: Boolean,
+): Boolean = mode == ViewportOverlayMode.POLYGON_PEN && pressed
+
 /** Layer-1 + Layer-2 preview surface with 0x0 parking and exclusive overlays. */
 @Composable
 internal fun StudioPreviewPane(
@@ -138,6 +149,13 @@ internal fun StudioViewportContainer(
     val previewAxisLock = holder.previewAxisLockState.value
     val transientMutationManager = holder.nodeGraph.transientMutationManager
     val stage3DCameraAccumulator = holder.nodeGraph.stage3DCameraAccumulator
+    // TASK-008A §2: latest POLYGON_PEN enablement for the pointer observer
+    // below (plain taps outside POLYGON_PEN must never raise the loupe).
+    val currentPolygonPenEnabled by rememberUpdatedState(polygonPenEnabled)
+    val currentViewportOverlayMode by rememberUpdatedState(viewportOverlayMode)
+    LaunchedEffect(polygonPenEnabled) {
+        if (!polygonPenEnabled) holder.loupeActiveState.value = false
+    }
 
     // Layer 1: single permanently mounted preview surface (no recomposition on bounds updates)
     Box(
@@ -173,7 +191,9 @@ internal fun StudioViewportContainer(
                         androidx.compose.ui.geometry
                             .Size(size.width.toFloat(), size.height.toFloat())
                 }.pointerInput(Unit) {
-                    // non-consuming observer: drive offset-loupe anchor without stealing touch
+                    // non-consuming observer: drive offset-loupe anchor without stealing touch.
+                    // TASK-008A §2: loupeActive is gated strictly to POLYGON_PEN —
+                    // default/split/stage3d preview taps clear it (never raise LoupeSpec).
                     awaitPointerEventScope {
                         while (true) {
                             val event = awaitPointerEvent()
@@ -181,7 +201,9 @@ internal fun StudioViewportContainer(
                             when (event.type) {
                                 PointerEventType.Press, PointerEventType.Move -> {
                                     holder.loupeAnchorPxState.value = change.position
-                                    holder.loupeActiveState.value = change.pressed
+                                    holder.loupeActiveState.value =
+                                        shouldActivateLoupe(currentViewportOverlayMode, change.pressed) &&
+                                        currentPolygonPenEnabled
                                 }
 
                                 PointerEventType.Release -> {
@@ -379,14 +401,17 @@ internal fun StudioViewportContainer(
                 },
             )
         }
+        // TASK-008A §2: no matchParentSize (it inflated the 110.dp loupe to a
+        // stray oversized circle); the overlay's own .offset{}.size(diameterDp)
+        // now measures cleanly at 110.dp x 110.dp and tracks the finger.
         OffsetLoupeOverlay(
             anchorXPx = loupeAnchorPx.x,
             anchorYPx = loupeAnchorPx.y,
             containerWidthPx = loupeContainerSize.width,
             containerHeightPx = loupeContainerSize.height,
-            modifier = Modifier.matchParentSize(),
-            visible = loupeActive && !viewerSplitEnabled && previewVisibleState.value,
-            active = loupeActive && !viewerSplitEnabled,
+            modifier = Modifier,
+            visible = polygonPenEnabled && loupeActive && !viewerSplitEnabled && previewVisibleState.value,
+            active = polygonPenEnabled && loupeActive && !viewerSplitEnabled,
             onLoupeStateChanged = { loupeState ->
                 holder.renderViewState.value?.setLoupeSpec(
                     LoupeSpec(

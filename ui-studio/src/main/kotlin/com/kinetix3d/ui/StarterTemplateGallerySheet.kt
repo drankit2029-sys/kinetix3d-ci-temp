@@ -19,6 +19,15 @@
  * the scrim click and every Use Template button guard on
  * `visibleState.value` inside their callbacks. Reads zero playhead
  * state, so KinetixRecomp == 0.
+ *
+ * TASK-008A §0.5 DisplayList startup pre-warm: a non-delegated
+ * `warmedState` flips to true after 2 idle frames at app launch. While
+ * unwarmed (and hidden with zero progress) the sheet is placed at
+ * (0, 0) with alpha 0.001f so RenderThread/Skia records and uploads all
+ * 6 card display lists + glyph atlases at launch, NEVER during t1;
+ * the pre-warm is non-interactive (the sheet pointer loop consumes
+ * only while visible). After warming it parks at y = 100_000 with
+ * alpha = progressState.value (0f) exactly as before.
  */
 
 package com.kinetix3d.ui
@@ -49,9 +58,12 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -89,6 +101,16 @@ fun StarterTemplateGallerySheet(
             animationSpec = tween(durationMillis = 240),
             label = "starterSheet",
         )
+    // TASK-008A §0.5: 2-frame idle startup pre-warm (never read in the
+    // composition body; reads live only in the layout/graphicsLayer
+    // phases below), so the first on-screen draw at t1 has every card
+    // display list + glyph atlas already hot in RenderThread.
+    val warmedState = remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        withFrameNanos {}
+        withFrameNanos {}
+        warmedState.value = true
+    }
     BackHandler(enabled = visibleState.value) { onDismiss() }
 
     // Guarded, identity-stable callbacks: the cards never see a visibility
@@ -118,14 +140,18 @@ fun StarterTemplateGallerySheet(
                 .layout { measurable, constraints ->
                     val placeable = measurable.measure(constraints)
                     layout(placeable.width, placeable.height) {
-                        if (visibleState.value || progressState.value > 0f) {
-                            placeable.placeRelative(0, 0)
-                        } else {
-                            placeable.placeRelative(0, 100_000)
-                        }
+                        placeable.placeRelative(
+                            0,
+                            if (visibleState.value || progressState.value > 0f || !warmedState.value) 0 else 100_000,
+                        )
                     }
                 }.graphicsLayer {
-                    alpha = progressState.value
+                    alpha =
+                        if (!warmedState.value && !visibleState.value && progressState.value == 0f) {
+                            0.001f
+                        } else {
+                            progressState.value
+                        }
                     compositingStrategy = CompositingStrategy.ModulateAlpha
                 },
     ) {
@@ -158,11 +184,17 @@ fun StarterTemplateGallerySheet(
                     // modifier node): children (scroll, Use Template buttons)
                     // handle events first in the Main pass, then this loop
                     // consumes whatever reaches the Final pass so touches
-                    // inside the open sheet never bleed through.
+                    // inside the open sheet never bleed through. While the
+                    // sheet is hidden (incl. the 2-frame 0.001f startup
+                    // pre-warm) NOTHING is consumed: the pre-warm is
+                    // completely invisible and non-interactive.
                     .pointerInput(Unit) {
                         awaitPointerEventScope {
                             while (true) {
-                                awaitPointerEvent(PointerEventPass.Final).changes.forEach { it.consume() }
+                                val event = awaitPointerEvent(PointerEventPass.Final)
+                                if (visibleState.value) {
+                                    event.changes.forEach { it.consume() }
+                                }
                             }
                         }
                     }.padding(horizontal = 16.dp, vertical = 8.dp),

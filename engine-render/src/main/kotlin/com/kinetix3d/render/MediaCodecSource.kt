@@ -31,6 +31,18 @@ class MediaCodecSource(
     override var textureId = 0
         private set
 
+    // TASK-008A §1: display-oriented (post-rotation) source dimensions,
+    // written on the decode thread once the track format is known.
+    @Volatile
+    private var latchedSourceWidth = 0
+
+    @Volatile
+    private var latchedSourceHeight = 0
+
+    override val sourceWidth: Int get() = latchedSourceWidth
+
+    override val sourceHeight: Int get() = latchedSourceHeight
+
     override val isExternal: Boolean = true
 
     private val frameAvailable = AtomicBoolean(false)
@@ -249,7 +261,19 @@ class MediaCodecSource(
             mediaExtractor.selectTrack(trackIndex)
             val width = format.getInteger(MediaFormat.KEY_WIDTH)
             val height = format.getInteger(MediaFormat.KEY_HEIGHT)
+            // Codec buffer size stays RAW (unswapped); only the exposed
+            // display-oriented sourceWidth/sourceHeight swap on 90/270.
             surfaceTexture?.setDefaultBufferSize(width, height)
+            val rotation =
+                if (format.containsKey(MediaFormat.KEY_ROTATION)) {
+                    format.getInteger(MediaFormat.KEY_ROTATION)
+                } else {
+                    0
+                }
+            val (displayWidth, displayHeight) =
+                AspectFitMath.rotatedDimensions(width, height, rotation)
+            latchedSourceWidth = displayWidth
+            latchedSourceHeight = displayHeight
             val mime = format.getString(MediaFormat.KEY_MIME) ?: return
             val decoder = MediaCodec.createDecoderByType(mime)
             codec = decoder
