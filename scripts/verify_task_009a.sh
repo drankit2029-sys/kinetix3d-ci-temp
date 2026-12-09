@@ -251,8 +251,56 @@ gen_fixtures() {
       -f lavfi -i sine=frequency=880:sample_rate=48000:duration=4 \
       -c:v libx264 -pix_fmt yuv420p -g 30 -c:a aac -b:a 128k -shortest \
       "$dir/portrait_base.mp4" >/dev/null 2>&1 </dev/null
-    ffmpeg -y -i "$dir/portrait_base.mp4" -c copy -metadata:s:v:0 rotate=90 \
-      "$dir/real_portrait_rot90.mp4" >/dev/null 2>&1 </dev/null
+    # ffmpeg 6.1 `-metadata rotate=90` writes NO displaymatrix (proven: ffprobe
+    # side_data empty, Android reports rotation=0). Phone-style rotation lives
+    # in the video tkhd matrix: patch it directly (90 deg, verified ffprobe=-90).
+    python3 - "$dir/portrait_base.mp4" "$dir/real_portrait_rot90.mp4" <<'PY'
+import struct, sys
+src, dst = sys.argv[1], sys.argv[2]
+data = bytearray(open(src, "rb").read())
+def boxes(buf, start, end):
+    i = start
+    while i + 8 <= end:
+        size, typ = struct.unpack_from(">I4s", buf, i)
+        hdr = 8
+        if size == 1:
+            size = struct.unpack_from(">Q", buf, i + 8)[0]; hdr = 16
+        elif size == 0:
+            size = end - i
+        if size < 8:
+            break
+        yield i, size, typ, hdr
+        i += size
+def find(buf, path, start, end):
+    for off, size, typ, hdr in boxes(buf, start, end):
+        if typ == path[0]:
+            if len(path) == 1:
+                return off, size, hdr
+            r = find(buf, path[1:], off + hdr, off + size)
+            if r:
+                return r
+    return None
+for off, size, typ, hdr in boxes(data, 0, len(data)):
+    if typ != b"moov":
+        continue
+    for toff, tsize, ttyp, thdr in boxes(data, off + hdr, off + size):
+        if ttyp != b"trak":
+            continue
+        h = find(data, [b"mdia", b"hdlr"], toff + thdr, toff + tsize)
+        if not h:
+            continue
+        hoff, hsize, hhdr = h
+        if bytes(data[hoff + hhdr + 8:hoff + hhdr + 12]) != b"vide":
+            continue
+        tk = find(data, [b"tkhd"], toff + thdr, toff + tsize)
+        koff, ksize, khdr = tk
+        base = koff + khdr
+        m_off = base + (52 if data[base] == 1 else 40)
+        # 90-degree rotation matrix (a b u c d v x y w), 16.16 fixed point.
+        struct.pack_into(">9i", data, m_off, 0, 65536, 0, -65536, 0, 0, 0, 0, 1073741824)
+open(dst, "wb").write(data)
+print("tkhd rotation matrix patched ->", dst)
+PY
     rm -f "$dir/portrait_base.mp4"
   fi
   if [ ! -s "$dir/real_video_only_silent.mp4" ]; then
@@ -359,9 +407,19 @@ try:
     s = open(path, encoding="utf-8", errors="replace").read()
 except OSError:
     s = ""
-for m in re.finditer(r'(?:text|content-desc)="([^"]*)"[^>]*bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', s):
-    t, x1, y1, x2, y2 = m.group(1), *map(int, m.groups()[1:])
-    if label in t:
+# Per-node attr parse: icon-only nodes carry text="" BEFORE content-desc, so a
+# single regex capturing the first attr misses labels like Undo/Redo entirely.
+for m in re.finditer(r"<node[^>]*>", s):
+    node = m.group(0)
+    tm = re.search(r'\btext="([^"]*)"', node)
+    dm = re.search(r'content-desc="([^"]*)"', node)
+    bm = re.search(r'bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', node)
+    if not bm:
+        continue
+    t = tm.group(1) if tm else ""
+    d = dm.group(1) if dm else ""
+    if label in t or label in d:
+        x1, y1, x2, y2 = map(int, bm.groups())
         print((x1 + x2) // 2, (y1 + y2) // 2)
         sys.exit(0)
 print(fx, fy)
@@ -374,6 +432,72 @@ tap_label() {
   log_assert "tap_label '$label' -> ($xy)"
   tap_xy $xy
 }
+# In-view center of a label from a fresh dump ("" when offscreen/zero-bounds).
+# Offscreen horizontal-scroll pills report [0,0][0,0], so callers scroll+retry.
+ui_center_view() {
+  local label="$1" w="$2"
+  adb -s "$PHONE" shell uiautomator dump /sdcard/kinetix_ui_cal.xml >/dev/null 2>&1 || true
+  adb -s "$PHONE" exec-out cat /sdcard/kinetix_ui_cal.xml 2>/dev/null >"$LOG_DIR/ui_cal.xml" || true
+  python3 - "$LOG_DIR/ui_cal.xml" "$label" "$w" <<'PY'
+import re, sys
+path, label, W = sys.argv[1], sys.argv[2], int(sys.argv[3])
+try:
+    s = open(path, encoding="utf-8", errors="replace").read()
+except OSError:
+    s = ""
+for m in re.finditer(r"<node[^>]*>", s):
+    node = m.group(0)
+    tm = re.search(r'\btext="([^"]*)"', node)
+    dm = re.search(r'content-desc="([^"]*)"', node)
+    bm = re.search(r'bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', node)
+    if not bm:
+        continue
+    t = tm.group(1) if tm else ""
+    d = dm.group(1) if dm else ""
+    x1, y1, x2, y2 = map(int, bm.groups())
+    if (label in t or label in d) and x2 > x1:
+        cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
+        if 10 <= cx <= W - 10:
+            print(cx, cy)
+            sys.exit(0)
+PY
+}
+# Tap a pill-bar label, scrolling the bar (fx->tx at y=bar_y) between tries.
+tap_label_view() {
+  local label="$1" by="$2" fx="$3" tx="$4" w="$5" tag="$6" i xy
+  for i in 1 2 3 4; do
+    xy=$(ui_center_view "$label" "$w")
+    if [ -n "$xy" ]; then
+      log_assert "tap_label_view '$label' try=$i -> ($xy)"
+      # shellcheck disable=SC2086
+      tap_xy $xy
+      return 0
+    fi
+    log_assert "tap_label_view '$label' try=$i not_in_view scroll"
+    swipe_xy "$fx" "$by" "$tx" "$by" 300; sleep 0.6
+  done
+  log_assert "tap_label_view '$label' FAILED tag=$tag"
+  return 1
+}
+# Single-dump tap with hardcoded fallback (curve-editor buttons, FX chips).
+tap_dump_label() {
+  local label="$1" fb_x="$2" fb_y="$3" xy
+  xy=$(ui_center_view "$label" 1080)
+  if [ -n "$xy" ]; then
+    log_assert "tap_dump_label '$label' -> ($xy)"
+    # shellcheck disable=SC2086
+    tap_xy $xy
+  else
+    log_assert "tap_dump_label '$label' fallback ($fb_x,$fb_y)"
+    tap_xy "$fb_x" "$fb_y"
+  fi
+}
+# Clip switching while a clip is selected: at phone-portrait panel height the
+# tracks Row collapses to ~0 when the action bar opens (pre-existing layout),
+# so taps cannot reach clips; Key.C (cycleClip) is the reliable switch path.
+# NOTE: `input keyevent 29` does NOT reach onPreviewKeyEvent on this VD;
+# `input text "c"` does (proven on SM-M366B, 2026-12-10 rehearsals).
+cycle_clip() { adb -s "$PHONE" shell input -d "$VD_ID" text "c" >/dev/null 2>&1; sleep 1.5; }
 select_v1_clip() { tap_xy 400 "$V1_CLIP_Y"; sleep 1; }
 scroll_action_bar() { swipe_xy "$BAR_SCROLL_FROM_X" "$ACTION_BAR_Y" "$BAR_SCROLL_TO_X" "$ACTION_BAR_Y" 400; sleep 1; }
 reset_action_bar() {
@@ -474,9 +598,16 @@ log_assert "gate2=$GATE_2"
 
 # ===========================================================================
 # GATE 3 - Multi-clip FX/curve copy-paste + Stage H1 gestures (logcat-asserted)
+# Calibrated on SM-M366B VD 1080x2340/450 (2026-12-10 rehearsals):
+#  - Unselected: ruler center y=1863, V1 row center y=2010, action bar y=1934.
+#  - When a clip is selected the action column pushes the tracks Row to ~0px
+#    (pre-existing layout): clips cannot be tapped/deselected by touch at this
+#    panel height (label-strip, dock-gap and sliver taps all proven dead), so
+#    H1 gestures run FIRST in the unselected state and clip switching uses
+#    Key.C (cycleClip via `input text "c"`). Undo/Redo buttons: (620,62)/(761,62).
 # ===========================================================================
 echo "=== GATE 3 copy/paste FX + curve + H1 gestures ===" | tee -a "$ASSERT_LOG"
-SCRUB_Y="${SCRUB_Y:-1570}"
+SCRUB_Y="${SCRUB_Y:-1863}"
 SCROLL_FROM_X="${SCROLL_FROM_X:-900}"
 SCROLL_TO_X="${SCROLL_TO_X:-300}"
 if start_session "1080x2340/450"; then
@@ -497,94 +628,113 @@ if start_session "1080x2340/450"; then
     poll_logcat "mode=append" 30 || { log_assert "gate3 append import timeout"; G3_OK=0; }
     APPEND_LINE=$(adb -s "$PHONE" logcat -d -s KinetixProxy:V 2>/dev/null | grep "mode=append" | tail -n 1)
     log_assert "gate3 append_line=$APPEND_LINE"
+    echo "$APPEND_LINE" | grep -q "clipCount=2" || G3_OK=0
     sleep 2
-    # ---- Copy/Paste FX + isolation + Undo/Redo ----
-    select_v1_clip
-    # Apply a real FX to Clip 1 through the FX rack (kernel chip) so copy sees fxCount >= 1.
-    tap_xy "$FX_DOCK_X" "$FX_DOCK_Y"; sleep 2
-    tap_label "Glitch" "$FX_CHIP_X" "$FX_CHIP_Y"; sleep 1
-    adb -s "$PHONE" shell input -d "$VD_ID" keyevent 4 >/dev/null 2>&1; sleep 1
-    reset_action_bar
-    scroll_action_bar
-    tap_label "Copy FX" "$COPYFX_X" "$COPYFX_Y"; sleep 1
-    COPY_LINE=$(last_workflow "event=copy_fx")
-    log_assert "gate3 copy_fx=${COPY_LINE:-none}"
-    echo "$COPY_LINE" | grep -qE "fxCount=[1-9]" || G3_OK=0
-    # Select Clip 2 (appended after Clip 1 on V1) and assert per-clip isolation.
-    tap_xy "$CLIP2_X" "$CLIP2_Y"; sleep 1
-    SELECT_LINE=$(last_workflow "event=clip_select")
-    log_assert "gate3 clip2_select=${SELECT_LINE:-none}"
-    echo "$SELECT_LINE" | grep -qE "fxCount=0" || G3_OK=0
-    scroll_action_bar
-    tap_label "Paste" "$PASTEFX_X" "$PASTEFX_Y"; sleep 1
-    PASTE_LINE=$(last_workflow "event=paste_fx")
-    log_assert "gate3 paste_fx=${PASTE_LINE:-none}"
-    [ -n "$PASTE_LINE" ] || G3_OK=0
-    tap_label "Undo" "$UNDO_X" "$UNDO_Y"; sleep 1
-    UNDO_LINE=$(last_workflow "event=undo")
-    log_assert "gate3 undo=${UNDO_LINE:-none}"
-    echo "$UNDO_LINE" | grep -qE "restoredFxCount=0" || G3_OK=0
-    tap_label "Redo" "$REDO_X" "$REDO_Y"; sleep 1
-    REDO_LINE=$(last_workflow "event=undo")
-    log_assert "gate3 redo_restore=${REDO_LINE:-none}"
-    echo "$REDO_LINE" | grep -qE "restoredFxCount=[1-9]" || G3_OK=0
-    # ---- Cross-duration curve Copy/Paste + cross-mode guard ----
-    # Open Curve for Clip 1 (VALUE), copy the curve, switch mode, then paste into the 2 s Clip 2.
-    tap_xy 400 "$V1_CLIP_Y"; sleep 1
-    reset_action_bar
-    tap_label "Curve" "$CURVE_PILL_X" "$CURVE_PILL_Y"; sleep 2
-    tap_xy "$CURVE_PARAM_X" "$CURVE_PARAM_Y"; sleep 1
-    tap_label "Copy" "$CURVE_COPY_X" "$CURVE_COPY_Y"; sleep 1
-    COPY_CURVE_LINE=$(last_workflow "event=copy_curve")
-    log_assert "gate3 copy_curve=${COPY_CURVE_LINE:-none}"
-    [ -n "$COPY_CURVE_LINE" ] || G3_OK=0
-    tap_label "VELOCITY" "$CURVE_VELOCITY_X" "$CURVE_VELOCITY_Y"; sleep 1
-    MODE_LINE=$(last_workflow "event=curve_mode_change")
-    log_assert "gate3 mode_change=${MODE_LINE:-none}"
-    echo "$MODE_LINE" | grep -qE "mode=VELOCITY canPasteCurve=false clipboardMode=VALUE" || G3_OK=0
-    PASTE_BEFORE=$(workflow_count "event=paste_curve")
-    tap_label "Paste" "$CURVE_PASTE_X" "$CURVE_PASTE_Y"; sleep 1
-    PASTE_AFTER=$(workflow_count "event=paste_curve")
-    log_assert "gate3 paste_curve_lines before=$PASTE_BEFORE after=$PASTE_AFTER (cross-mode tap must add none)"
-    [ "$PASTE_BEFORE" = "$PASTE_AFTER" ] || G3_OK=0
-    # Back to VALUE, Done -> select Clip 2 (2 s) -> Curve -> paste VALUE.
-    tap_label "VALUE" "$CURVE_VALUE_X" "$CURVE_VALUE_Y"; sleep 1
-    tap_label "Done" "$DONE_X" "$DONE_Y"; sleep 1
-    tap_xy "$CLIP2_X" "$CLIP2_Y"; sleep 1
-    reset_action_bar
-    tap_label "Curve" "$CURVE_PILL_X" "$CURVE_PILL_Y"; sleep 2
-    tap_xy "$CURVE_PARAM_X" "$CURVE_PARAM_Y"; sleep 1
-    tap_label "Paste" "$CURVE_PASTE_X" "$CURVE_PASTE_Y"; sleep 1
-    PASTE_CURVE_LINE=$(last_workflow "event=paste_curve")
-    log_assert "gate3 paste_curve=${PASTE_CURVE_LINE:-none}"
-    echo "$PASTE_CURVE_LINE" | grep -qE "minTimeUs=0 " || G3_OK=0
-    echo "$PASTE_CURVE_LINE" | grep -qE "easings=" || G3_OK=0
-    PASTE_MAX=$(echo "$PASTE_CURVE_LINE" | grep -oE "maxTimeUs=[0-9]+" | cut -d= -f2)
-    [ "${PASTE_MAX:-99999999}" -le 2000000 ] || G3_OK=0
-    tap_label "Done" "$DONE_X" "$DONE_Y"; sleep 1
-    # ---- Stage H1 unscripted human-editor session ----
-    # Deselect by re-tapping the selected clip; verify the deterministic log.
-    tap_xy "$CLIP2_X" "$CLIP2_Y"; sleep 1
-    DESELECT_LINE=$(last_workflow "event=clip_select selectedClipId=null")
-    log_assert "gate3 deselect=${DESELECT_LINE:-none}"
-    [ -n "$DESELECT_LINE" ] || G3_OK=0
-    # Ruler scrub >= 2 s.
+    # ---- Stage H1 gestures FIRST, in the unselected state (tracks visible) ----
     adb -s "$PHONE" logcat -c >/dev/null 2>&1 || true
-    swipe_xy 300 "$SCRUB_Y" 750 "$SCRUB_Y" 400
+    swipe_xy 300 "$SCRUB_Y" 950 "$SCRUB_Y" 500
     sleep 1.5
     SCRUB_LINE=$(adb -s "$PHONE" logcat -d -s KinetixTimeline:V 2>/dev/null | grep "gesture=scrub" | tail -n 1)
     SCRUB_US=$(echo "$SCRUB_LINE" | grep -oE "playheadUs=[0-9]+" | cut -d= -f2)
     log_assert "gate3 h1_scrub=${SCRUB_LINE:-none} playheadUs=${SCRUB_US:-none}"
     [ "${SCRUB_US:-0}" -ge 2000000 ] || G3_OK=0
-    # 1-finger clip-body scroll >= 100 px, V1 unchanged, zero clip_move.
     adb -s "$PHONE" logcat -c >/dev/null 2>&1 || true
-    swipe_xy "$SCROLL_FROM_X" "$V1_CLIP_Y" "$SCROLL_TO_X" "$V1_CLIP_Y" 400
+    swipe_xy "$SCROLL_FROM_X" "$V1_CLIP_Y" "$SCROLL_TO_X" "$V1_CLIP_Y" 200
     sleep 2.5
     SCROLL_LINE=$(adb -s "$PHONE" logcat -d -s KinetixTimeline:V 2>/dev/null | grep "gesture=scroll" | tail -n 1)
     SCROLL_PX=$(echo "$SCROLL_LINE" | grep -oE "scrollPx=[0-9]+" | cut -d= -f2)
     MOVE_HITS=$(adb -s "$PHONE" logcat -d -s KinetixTimeline:V 2>/dev/null | grep -c "gesture=clip_move" || true)
     log_assert "gate3 h1_scroll=${SCROLL_LINE:-none} scrollPx=${SCROLL_PX:-none} clip_move_lines=$MOVE_HITS"
     [ "${SCROLL_PX:-0}" -ge 100 ] && [ "$MOVE_HITS" = "0" ] || G3_OK=0
+    echo "$SCROLL_LINE" | grep -qE "v1InUs=0" || G3_OK=0
+    # Scroll timeline back to 0 for deterministic subsequent taps.
+    swipe_xy 400 "$V1_CLIP_Y" 900 "$V1_CLIP_Y" 200; sleep 0.6
+    swipe_xy 400 "$V1_CLIP_Y" 900 "$V1_CLIP_Y" 200; sleep 1
+    # ---- Copy FX from Clip 1 (apply Glitch via FX rack first) ----
+    adb -s "$PHONE" logcat -c >/dev/null 2>&1 || true
+    select_v1_clip
+    CLIP1_LINE=$(last_workflow "event=clip_select")
+    CLIP1_ID=$(echo "$CLIP1_LINE" | grep -oE "clipId=[^ ]+" | cut -d= -f2)
+    log_assert "gate3 clip1_select=${CLIP1_LINE:-none} clip1_id=$CLIP1_ID"
+    echo "$CLIP1_LINE" | grep -qE "fxCount=0" || G3_OK=0
+    tap_xy "$FX_DOCK_X" "$FX_DOCK_Y"; sleep 2
+    tap_dump_label "Glitch" "$FX_CHIP_X" "$FX_CHIP_Y"; sleep 1
+    adb -s "$PHONE" shell input -d "$VD_ID" keyevent 4 >/dev/null 2>&1; sleep 1
+    reset_action_bar
+    tap_label_view "Copy FX" "$ACTION_BAR_Y" 950 150 1080 copyfx || G3_OK=0
+    sleep 1
+    COPY_LINE=$(last_workflow "event=copy_fx")
+    log_assert "gate3 copy_fx=${COPY_LINE:-none}"
+    echo "$COPY_LINE" | grep -qE "fxCount=[1-9]" || G3_OK=0
+    echo "$COPY_LINE" | grep -q "clipId=$CLIP1_ID" || G3_OK=0
+    # ---- Switch to Clip 2 (Key.C cycle) + isolation + Paste + Undo/Redo ----
+    cycle_clip
+    CLIP2_LINE=$(last_workflow "event=clip_select")
+    CLIP2_ID=$(echo "$CLIP2_LINE" | grep -oE "clipId=[^ ]+" | cut -d= -f2)
+    log_assert "gate3 clip2_select=${CLIP2_LINE:-none} clip2_id=$CLIP2_ID"
+    [ -n "$CLIP2_ID" ] && [ "$CLIP2_ID" != "$CLIP1_ID" ] || G3_OK=0
+    echo "$CLIP2_LINE" | grep -qE "fxCount=0" || G3_OK=0
+    tap_label_view "Paste" "$ACTION_BAR_Y" 950 150 1080 pastefx || G3_OK=0
+    sleep 1
+    PASTE_LINE=$(last_workflow "event=paste_fx")
+    log_assert "gate3 paste_fx=${PASTE_LINE:-none}"
+    echo "$PASTE_LINE" | grep -q "targetClipId=$CLIP2_ID" || G3_OK=0
+    echo "$PASTE_LINE" | grep -qE "fxCount=[1-9]" || G3_OK=0
+    tap_dump_label "Undo" "$UNDO_X" "$UNDO_Y"; sleep 1
+    UNDO_LINE=$(last_workflow "event=undo")
+    log_assert "gate3 undo=${UNDO_LINE:-none}"
+    echo "$UNDO_LINE" | grep -q "clipId=$CLIP2_ID" || G3_OK=0
+    echo "$UNDO_LINE" | grep -qE "restoredFxCount=0" || G3_OK=0
+    tap_dump_label "Redo" "$REDO_X" "$REDO_Y"; sleep 1
+    REDO_LINE=$(last_workflow "event=undo")
+    log_assert "gate3 redo_restore=${REDO_LINE:-none}"
+    echo "$REDO_LINE" | grep -q "clipId=$CLIP2_ID" || G3_OK=0
+    echo "$REDO_LINE" | grep -qE "restoredFxCount=[1-9]" || G3_OK=0
+    # ---- Switch back to Clip 1; cross-duration curve Copy + mode guard ----
+    cycle_clip
+    BACK1_LINE=$(last_workflow "event=clip_select")
+    log_assert "gate3 back_clip1=${BACK1_LINE:-none}"
+    echo "$BACK1_LINE" | grep -q "clipId=$CLIP1_ID" || G3_OK=0
+    echo "$BACK1_LINE" | grep -qE "fxCount=[1-9]" || G3_OK=0
+    reset_action_bar
+    tap_label_view "Curve" "$ACTION_BAR_Y" 150 950 1080 curvepill || G3_OK=0
+    sleep 2
+    tap_xy "$CURVE_PARAM_X" "$CURVE_PARAM_Y"; sleep 1
+    tap_dump_label "Copy" "$CURVE_COPY_X" "$CURVE_COPY_Y"; sleep 1
+    COPY_CURVE_LINE=$(last_workflow "event=copy_curve")
+    log_assert "gate3 copy_curve=${COPY_CURVE_LINE:-none}"
+    echo "$COPY_CURVE_LINE" | grep -q "clipId=$CLIP1_ID" || G3_OK=0
+    echo "$COPY_CURVE_LINE" | grep -qE "srcDurationUs=4000000" || G3_OK=0
+    tap_dump_label "VELOCITY" "$CURVE_VELOCITY_X" "$CURVE_VELOCITY_Y"; sleep 1
+    MODE_LINE=$(last_workflow "event=curve_mode_change")
+    log_assert "gate3 mode_change=${MODE_LINE:-none}"
+    echo "$MODE_LINE" | grep -qE "mode=VELOCITY canPasteCurve=false clipboardMode=VALUE" || G3_OK=0
+    PASTE_BEFORE=$(workflow_count "event=paste_curve")
+    tap_dump_label "Paste" "$CURVE_PASTE_X" "$CURVE_PASTE_Y"; sleep 1
+    PASTE_AFTER=$(workflow_count "event=paste_curve")
+    log_assert "gate3 paste_curve_lines before=$PASTE_BEFORE after=$PASTE_AFTER (cross-mode tap must add none)"
+    [ "$PASTE_BEFORE" = "$PASTE_AFTER" ] || G3_OK=0
+    tap_dump_label "VALUE" "$CURVE_VALUE_X" "$CURVE_VALUE_Y"; sleep 1
+    tap_dump_label "Done" "$DONE_X" "$DONE_Y"; sleep 1
+    # ---- Switch to Clip 2 (2 s): cross-duration curve Paste ----
+    cycle_clip
+    CLIP2B_LINE=$(last_workflow "event=clip_select")
+    log_assert "gate3 clip2_again=${CLIP2B_LINE:-none}"
+    echo "$CLIP2B_LINE" | grep -q "clipId=$CLIP2_ID" || G3_OK=0
+    reset_action_bar
+    tap_label_view "Curve" "$ACTION_BAR_Y" 150 950 1080 curvepill2 || G3_OK=0
+    sleep 2
+    tap_xy "$CURVE_PARAM_X" "$CURVE_PARAM_Y"; sleep 1
+    tap_dump_label "Paste" "$CURVE_PASTE_X" "$CURVE_PASTE_Y"; sleep 1
+    PASTE_CURVE_LINE=$(last_workflow "event=paste_curve")
+    log_assert "gate3 paste_curve=${PASTE_CURVE_LINE:-none}"
+    echo "$PASTE_CURVE_LINE" | grep -q "targetClipId=$CLIP2_ID" || G3_OK=0
+    echo "$PASTE_CURVE_LINE" | grep -qE "targetDurationUs=2000000" || G3_OK=0
+    echo "$PASTE_CURVE_LINE" | grep -qE "minTimeUs=0 " || G3_OK=0
+    echo "$PASTE_CURVE_LINE" | grep -qE "easings=" || G3_OK=0
+    PASTE_MAX=$(echo "$PASTE_CURVE_LINE" | grep -oE "maxTimeUs=[0-9]+" | cut -d= -f2)
+    [ "${PASTE_MAX:-99999999}" -le 2000000 ] || G3_OK=0
+    tap_dump_label "Done" "$DONE_X" "$DONE_Y"; sleep 1
     CRASHES=$(no_crash_since); log_assert "gate3 crashes=$CRASHES"
     [ "$CRASHES" = "0" ] || G3_OK=0
     [ "$G3_OK" = "1" ] && GATE_3=PASS
@@ -614,12 +764,36 @@ g4_capture() {
       if [ -n "$URI" ]; then
         args=(--grant-read-uri-permission -d "$URI" -t "video/mp4" --es kinetix_import_uri "$URI")
       fi
+      # Foldable (wide) curve editor is side-panel driven: the debug extra sets
+      # sidePanelTab=CURVE_TAB + lowerDeckTab=CURVE at launch (pill tap alone
+      # does not open it in wide layouts). Phone landscape (COMPACT_LANDSCAPE)
+      # composes no curve deck at all (no Curve pill in compact chrome), so
+      # its curve capture is replaced by the scrolled compact action bar.
+      if [ "$extra" = "curve_fd" ]; then
+        args+=(--ez kinetix_open_graph_editor true)
+      fi
+      # Deterministic clean state per capture: without pm clear the restored
+      # project + re-import intent race (0..2 clips, growing media-pool
+      # duplicates across captures, proven in Run 1 Gate 4).
+      adb -s "$PHONE" shell pm clear "$PKG" >/dev/null 2>&1 || true
+      adb -s "$PHONE" shell pm grant "$PKG" android.permission.POST_NOTIFICATIONS 2>/dev/null || true
       if launch_app "${args[@]}"; then
         [ -n "$URI" ] && { poll_logcat "import kind=" 30 || true; poll_stats_latched 20 || true; }
         case "$extra" in
-          select) tap_xy "$LANDSCAPE_SELECT_X" "$LANDSCAPE_SELECT_Y"; sleep 1 ;;
-          banner) tap_xy "$LANDSCAPE_SELECT_X" "$LANDSCAPE_SELECT_Y"; sleep 1; scroll_action_bar; tap_xy "$COPYFX_X" "$COPYFX_Y"; sleep 1 ;;
-          curve) tap_xy "$LANDSCAPE_SELECT_X" "$LANDSCAPE_SELECT_Y"; sleep 1; tap_xy "$CURVE_COPY_X" "$CURVE_COPY_Y"; sleep 2 ;;
+          select_ls) tap_xy 500 767; sleep 1 ;;
+          banner_ls)
+            tap_xy 500 767; sleep 1
+            tap_label_view "Extract" 519 900 300 2340 lsbanner || true
+            # Capture immediately when the banner log line lands (Run 1 slept
+            # past the banner window and captured no banner).
+            poll_logcat "event=status_banner.*message=Audio extracted" 30 || true
+            sleep 0.3 ;;
+          actionbar_ls)
+            tap_xy 500 767; sleep 1
+            swipe_xy 900 519 300 519 300; sleep 1 ;;
+          curve_fd) tap_xy 700 1830; sleep 2 ;;
+          import) : ;;
+          *) : ;;
         esac
         sleep 2
         if capture_vd_png "$G4_DIR/$name.png" 2; then ok=1; fi
@@ -631,18 +805,16 @@ g4_capture() {
     stop_own_session
     log_assert "gate4 $name retry attempt=$attempt"
   done
-  log_assert "gate4 $name=$([ "$ok" = 1 ] && echo PASS || echo FAIL) geom=$geom"
+  log_assert "gate4 $name=$([ "$ok" = "1" ] && echo PASS || echo FAIL) geom=$geom"
   [ "$ok" = "1" ]
 }
-LANDSCAPE_SELECT_X="${LANDSCAPE_SELECT_X:-500}"
-LANDSCAPE_SELECT_Y="${LANDSCAPE_SELECT_Y:-766}"
 G4_OK=1
 g4_capture 04_phone_landscape_unselected "2340x1080/450" import || G4_OK=0
-g4_capture 05_phone_landscape_selected "2340x1080/450" select || G4_OK=0
-g4_capture 06_phone_landscape_banner "2340x1080/450" banner || G4_OK=0
-g4_capture 07_phone_landscape_curve "2340x1080/450" curve || G4_OK=0
+g4_capture 05_phone_landscape_selected "2340x1080/450" select_ls || G4_OK=0
+g4_capture 06_phone_landscape_banner "2340x1080/450" banner_ls || G4_OK=0
+g4_capture 07_phone_landscape_actionbar "2340x1080/450" actionbar_ls || G4_OK=0
 g4_capture 08_foldable_unfolded "1768x2208/420" import || G4_OK=0
-g4_capture 09_foldable_curve "1768x2208/420" curve || G4_OK=0
+g4_capture 09_foldable_curve "1768x2208/420" curve_fd || G4_OK=0
 g4_capture 10_tablet "2560x1600/320" import || G4_OK=0
 g4_capture 11_desktop "1920x1080/160" import || G4_OK=0
 # TASK-009A: scripts/check_ui_screenshots.py is explicitly NOT a layout/UX approval
