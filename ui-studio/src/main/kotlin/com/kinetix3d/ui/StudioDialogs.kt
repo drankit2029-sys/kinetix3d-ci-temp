@@ -7,6 +7,7 @@
 
 package com.kinetix3d.ui
 
+import android.os.Build
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -39,31 +40,40 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.isMetaPressed
 import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
 import com.kinetix3d.evaluator.KeyframeEvaluator
 import com.kinetix3d.media.ProxyDecisionPolicy
 import com.kinetix3d.media.ScheduledClip
@@ -97,6 +107,7 @@ import com.kinetix3d.ui.theme.InkPrimary
 import com.kinetix3d.ui.theme.InkSecondary
 import com.kinetix3d.ui.theme.KinetixAmber
 import com.kinetix3d.ui.theme.KinetixCyan
+import com.kinetix3d.ui.theme.ObsidianCanvas
 import com.kinetix3d.ui.theme.ObsidianCard
 import com.kinetix3d.ui.theme.ObsidianDialog
 import com.kinetix3d.ui.theme.ObsidianHairline
@@ -108,6 +119,7 @@ import com.kinetix3d.ui.theme.StudioIcons
 import kotlinx.collections.immutable.persistentMapOf
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
 import java.io.File
 import java.util.Locale
 
@@ -405,11 +417,18 @@ internal fun StudioSidePanel(
     rangeStartUs: Long,
     rangeEndUs: Long,
     rangeDurationUs: Long,
-    originalSourcePath: String?,
-    activeSourcePath: String?,
-    overlaySourcePath: String?,
-    overlayClip: TimelineClipUi?,
+    originalSourcePathProvider: () -> String?,
+    activeSourcePathProvider: () -> String?,
+    overlaySourcePathProvider: () -> String?,
+    overlayClipProvider: () -> TimelineClipUi?,
     effectiveNodeGraph: NodeGraph = holder.nodeGraph.nodeStudioGraphState.value ?: demoClipGraph(),
+    // TASK-008C §4.1: defaulted permission plumbing (100% source-compatible).
+    permissionGuideState: State<PermissionGuideState>? = null,
+    permissionSnapshotState: State<PermissionSnapshot>? = null,
+    onAllowPermission: (PermissionKind) -> Unit = {},
+    onOpenAppSettings: () -> Unit = {},
+    onDismissPermissionGuide: (PermissionKind, Boolean) -> Unit = { _, _ -> },
+    onRequestPermission: (PermissionKind) -> Unit = {},
 ) {
     val timeline = holder.timeline
     val nodeGraph = holder.nodeGraph
@@ -586,8 +605,8 @@ internal fun StudioSidePanel(
                         val startQuickExport: () -> Unit = {
                             val path =
                                 ProxyDecisionPolicy.exportSource(
-                                    originalSourcePath.orEmpty(),
-                                    activeSourcePath,
+                                    originalSourcePathProvider().orEmpty(),
+                                    activeSourcePathProvider(),
                                 )
                             val isImage =
                                 path.endsWith(".png", true) ||
@@ -605,13 +624,13 @@ internal fun StudioSidePanel(
                                         effects = selectedEffects,
                                         overlayPath =
                                             if (selectedEffects == listOf("composite")) {
-                                                overlaySourcePath
+                                                overlaySourcePathProvider()
                                             } else {
                                                 null
                                             },
                                         overlayPtsOffsetUs =
                                             if (selectedEffects == listOf("composite")) {
-                                                overlayClip?.let { it.sourceInUs - it.startUs } ?: 0L
+                                                overlayClipProvider()?.let { it.sourceInUs - it.startUs } ?: 0L
                                             } else {
                                                 0L
                                             },
@@ -661,6 +680,24 @@ internal fun StudioSidePanel(
                             color = StudioMuted,
                             fontSize = 11.sp,
                         )
+                        // TASK-008C §4.3: compact live status row + hub entry.
+                        PermissionCompactStatusRow(
+                            snapshot = permissionSnapshotState?.value ?: PermissionSnapshot.allGranted(),
+                        )
+                        Button(
+                            onClick = { holder.showPermissionsHubState.value = true },
+                            modifier =
+                                Modifier
+                                    .fillMaxWidth()
+                                    .defaultMinSize(minHeight = 48.dp),
+                            colors =
+                                ButtonDefaults.buttonColors(
+                                    containerColor = ObsidianCard,
+                                    contentColor = KinetixCyan,
+                                ),
+                        ) {
+                            Text("Manage Permissions & Restrictions", fontSize = 12.sp)
+                        }
                     }
                 }
                 StudioSectionTitle("Tools")
@@ -925,33 +962,68 @@ internal fun StudioTimelineDeck(
     effectiveNodeGraph: NodeGraph = holder.nodeGraph.nodeStudioGraphState.value ?: demoClipGraph(),
     timelinePanel: @Composable (Modifier) -> Unit,
 ) {
-    // swappable Timeline | Trackpad | Curve lower deck inside timelineSlot;
-    // PlaybackClock hoisted, so swapping never halts playback; 52.dp bottomDockSlot preserved.
-    Column(modifier = modifier) {
-        ObsidianSegmentedBar(
-            items = listOf("Timeline", "Trackpad", "Curve"),
-            selectedIndex = holder.lowerDeckTabState.intValue,
-            onSelect = { holder.lowerDeckTabState.intValue = it },
-            minTouchTarget = minTouchTarget,
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
-        )
-        when (holder.lowerDeckTabState.intValue) {
-            LOWER_DECK_TIMELINE -> {
-                timelinePanel(Modifier.weight(1f).clip(RoundedCornerShape(12.dp)))
-            }
-
-            LOWER_DECK_TRACKPAD -> {
-                val clipId = holder.selectedClipIdState.value ?: activeClipProvider()?.clipId ?: ""
-                val activeTransform =
-                    holder.timeline.demoState
-                        .activeComposition()
-                        .clips[clipId]
-                        ?.transform ?: TransformBlock()
+    // TASK-008A §3: the Timeline is the permanent full-height default (no
+    // [Timeline | Trackpad | Curve] segmented bar, no blank void below the
+    // tabs). Transform/Curve open warm-mounted CONTEXTUAL panes (placement-
+    // phase parked offscreen while inactive) over it from the selected
+    // clip's action bar; "Done" returns to the full-height Timeline.
+    // PlaybackClock stays hoisted, so opening a pane never halts playback.
+    // DebugAutomationConfig.openTrackpad/openGraphEditor still set
+    // lowerDeckTabState directly (preserved hooks).
+    val activeTab = holder.lowerDeckTabState.intValue
+    val trackpadClipId = holder.selectedClipIdState.value ?: activeClipProvider()?.clipId ?: ""
+    val selectedClipNode =
+        holder.timeline.demoState
+            .activeComposition()
+            .clips[trackpadClipId]
+    val trackpadTransform = selectedClipNode?.transform ?: TransformBlock()
+    val contextualClipName =
+        selectedClipNode?.assetId?.let {
+            holder.timeline.demoState.mediaPool[it]
+                ?.displayName()
+        }
+            ?: selectedClipNode?.clipId
+            ?: "clip"
+    Box(modifier) {
+        // Permanent full-height Timeline at (0, 0): ruler + track headers +
+        // clips + playhead always visible by default, never occluded by a
+        // hidden sibling (inactive panes are parked at y = 100_000, z -1).
+        Box(Modifier.fillMaxSize()) {
+            timelinePanel(Modifier.fillMaxSize())
+        }
+        // Contextual Transform (OmniTrackpadDeck), warm-mounted offscreen.
+        val trackpadActive = activeTab == LOWER_DECK_TRACKPAD
+        Box(
+            Modifier
+                .fillMaxSize()
+                .zIndex(if (trackpadActive) 10f else -1f)
+                .layout { measurable, constraints ->
+                    val p = measurable.measure(constraints)
+                    layout(p.width, p.height) {
+                        p.placeRelative(0, if (trackpadActive) 0 else 100_000)
+                    }
+                }.background(ObsidianCanvas)
+                .warmPaneTouchBlock(trackpadActive),
+        ) {
+            Column(Modifier.fillMaxSize()) {
+                LowerDeckContextualHeader(
+                    title = "Transform · $contextualClipName",
+                    onDone = { holder.lowerDeckTabState.intValue = LOWER_DECK_TIMELINE },
+                    onReset = {
+                        val resetClipId = holder.selectedClipIdState.value ?: activeClipProvider()?.clipId ?: ""
+                        holder.nodeGraph.transientMutationManager.clearAll()
+                        holder.renderViewState.value?.setTransientOverrides(TransientOverrideMap.EMPTY)
+                        holder.previewAxisLockState.value = AxisLock.NONE
+                        if (resetClipId.isNotEmpty()) {
+                            holder.timeline.resetClipTransform(resetClipId)
+                        }
+                    },
+                )
                 OmniTrackpadDeck(
-                    modifier = Modifier.weight(1f).padding(8.dp),
-                    targetId = clipId,
+                    modifier = Modifier.fillMaxWidth().weight(1f).padding(8.dp),
+                    targetId = trackpadClipId,
                     transientMutationManager = holder.nodeGraph.transientMutationManager,
-                    initialTransform = activeTransform,
+                    initialTransform = trackpadTransform,
                     onCommitOverrides = { committed ->
                         val commitClipId =
                             holder.selectedClipIdState.value ?: activeClipProvider()?.clipId ?: ""
@@ -969,15 +1041,101 @@ internal fun StudioTimelineDeck(
                     onTextInputOrModalActiveChange = { holder.precisionPillActiveState.value = it },
                 )
             }
-
-            else -> {
+        }
+        // Contextual Curve (StudioCurveEditorHost), warm-mounted offscreen.
+        val curveActive = activeTab == LOWER_DECK_CURVE
+        Box(
+            Modifier
+                .fillMaxSize()
+                .zIndex(if (curveActive) 10f else -1f)
+                .layout { measurable, constraints ->
+                    val p = measurable.measure(constraints)
+                    layout(p.width, p.height) {
+                        p.placeRelative(0, if (curveActive) 0 else 100_000)
+                    }
+                }.background(ObsidianCanvas)
+                .warmPaneTouchBlock(curveActive),
+        ) {
+            Column(Modifier.fillMaxSize()) {
+                LowerDeckContextualHeader(
+                    title = "Curve · $contextualClipName",
+                    onDone = { holder.lowerDeckTabState.intValue = LOWER_DECK_TIMELINE },
+                )
                 StudioCurveEditorHost(
-                    modifier = Modifier.weight(1f).padding(8.dp),
+                    modifier = Modifier.fillMaxWidth().weight(1f).padding(8.dp),
                     holder = holder,
                     effectiveNodeGraph = effectiveNodeGraph,
                     activeClipProvider = activeClipProvider,
                 )
             }
+        }
+    }
+}
+
+/** TASK-008A §3: compact 36.dp contextual header with a >= 44.dp "Done" target. */
+@Composable
+private fun LowerDeckContextualHeader(
+    title: String,
+    onDone: () -> Unit,
+    onReset: (() -> Unit)? = null,
+) {
+    Row(
+        modifier =
+            Modifier
+                .fillMaxWidth()
+                .heightIn(min = 36.dp)
+                .padding(horizontal = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = title,
+            color = InkPrimary,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        if (onReset != null) {
+            Box(
+                modifier =
+                    Modifier
+                        .defaultMinSize(minWidth = 44.dp, minHeight = 44.dp)
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(com.kinetix3d.ui.theme.ObsidianElevated, RoundedCornerShape(999.dp))
+                        .border(1.dp, ObsidianHairline, RoundedCornerShape(999.dp))
+                        .semantics { contentDescription = "Reset clip transform" }
+                        .clickable(role = Role.Button) { onReset() }
+                        .padding(horizontal = 14.dp, vertical = 6.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = "Reset",
+                    color = InkPrimary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                )
+            }
+            Spacer(modifier = Modifier.width(8.dp))
+        }
+        Box(
+            modifier =
+                Modifier
+                    .defaultMinSize(minWidth = 44.dp, minHeight = 44.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(KinetixCyan, RoundedCornerShape(999.dp))
+                    .clickable(role = Role.Button) { onDone() }
+                    .padding(horizontal = 14.dp, vertical = 6.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = "Done",
+                color = Color(0xFF0B0D12),
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+            )
         }
     }
 }
@@ -1011,7 +1169,14 @@ internal fun StudioTimelinePanel(
         selectedClipId = holder.selectedClipIdState.value,
         onSelectClip = { holder.selectedClipIdState.value = it },
         onTrimClip = { id, start, end ->
-            timeline.demoState = timeline.demoState.trimClip(id, start, end)
+            val existing = timeline.demoState.activeComposition().clips[id]
+            if (holder.rippleModeState.value && existing != null && start == existing.timelineInUs &&
+                end != existing.timelineOutUs
+            ) {
+                timeline.demoState = ProjectEditor.rippleTrimOut(timeline.demoState, id, end)
+            } else {
+                timeline.demoState = timeline.demoState.trimClip(id, start, end)
+            }
         },
         onTrimStart = { timeline.trimBefore = timeline.demoState },
         onTrimEnd = {
@@ -1022,7 +1187,13 @@ internal fun StudioTimelinePanel(
         onSlipClip = { id, delta -> timeline.slipClip(id, delta) },
         onSlideClip = { id, delta -> timeline.slideClip(id, delta) },
         onSplitClip = { id -> timeline.splitClip(id, holder.playheadUsState.longValue) },
-        onDeleteClip = { id -> timeline.deleteClip(id) },
+        onDeleteClip = { id ->
+            timeline.deleteClip(
+                id,
+                ripple = holder.rippleModeState.value,
+                syncAllTracks = holder.syncLockState.value,
+            )
+        },
         onDetachAudio = { id -> timeline.detachAudio(id) },
         onMoveClipStart = { timeline.moveBefore = timeline.demoState },
         onMoveClip = { id, startUs ->
@@ -1043,6 +1214,14 @@ internal fun StudioTimelinePanel(
         onToggleFocusMode = onToggleFocusMode,
         beatMarkersUs = holder.beatMarkersUsState.value,
         beatSnapEnabled = holder.beatSnapEnabledState.value,
+        // TASK-008A §3/§4: contextual deck openers + true multi-track creation.
+        onOpenTransform = { holder.lowerDeckTabState.intValue = LOWER_DECK_TRACKPAD },
+        onOpenCurve = { holder.lowerDeckTabState.intValue = LOWER_DECK_CURVE },
+        onAddTrack = { timeline.addTrack(it) },
+        rippleMode = holder.rippleModeState.value,
+        onToggleRippleMode = { holder.rippleModeState.value = !holder.rippleModeState.value },
+        syncLock = holder.syncLockState.value,
+        onToggleSyncLock = { holder.syncLockState.value = !holder.syncLockState.value },
         modifier = modifier.clip(RoundedCornerShape(12.dp)),
     )
 }
@@ -1189,17 +1368,25 @@ internal fun StudioDialogHost(
     projects: List<ProjectSummary>,
     exportStateFlow: StateFlow<ExportState>,
     layoutMode: StudioLayoutMode,
-    activeSourcePath: String?,
+    activeSourcePathProvider: () -> String?,
     rangeDurationUs: Long,
     effectiveNodeGraph: NodeGraph,
     deviceProfile: DeviceCapabilityProfile?,
     onShareDiagnostics: () -> Unit = {},
+    // TASK-008C §4.1: defaulted permission plumbing (100% source-compatible).
+    permissionGuideState: State<PermissionGuideState>? = null,
+    permissionSnapshotState: State<PermissionSnapshot>? = null,
+    onAllowPermission: (PermissionKind) -> Unit = {},
+    onOpenAppSettings: () -> Unit = {},
+    onDismissPermissionGuide: (PermissionKind, Boolean) -> Unit = { _, _ -> },
+    onRequestPermission: (PermissionKind) -> Unit = {},
 ) {
     val timeline = holder.timeline
     val export = holder.export
     val media = holder.mediaImport
     val nodeGraph = holder.nodeGraph
     val settings = timeline.demoState.settings
+    val modalScope = rememberCoroutineScope()
 
     holder.showShortcutsState.value.let { show ->
         if (show) {
@@ -1207,21 +1394,31 @@ internal fun StudioDialogHost(
                 onDismissRequest = { holder.showShortcutsState.value = false },
                 title = { Text("Keyboard shortcuts") },
                 text = {
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Column(
+                        modifier = Modifier.verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
                         listOf(
                             "Space — play / pause",
-                            "Home / ← / → — seek 0.5s",
+                            "J — step back 1 frame (paused)",
+                            "K — pause",
+                            "L — play; press again to step forward 1 frame",
+                            "← / → — step 1 frame when paused, seek 0.5s when playing",
+                            "Ctrl+← / → (Cmd+← / →) — seek 0.5s",
+                            "Home — seek to start",
+                            "M — add marker at playhead",
+                            "B / Ctrl+B — razor split at playhead (Shift+B splits all)",
                             "C — cycle selected clip",
                             "S — split selected clip",
                             "Shift+S — split all tracks",
-                            "Del / Backspace — delete clip",
+                            "Del / Backspace — delete clip (ripple if Ripple is on)",
                             "R — ripple trim out 0.5s",
                             "D — detach audio",
                             ", / . — slip source −/+0.5s",
                             "; / ' — slide clip −/+0.5s",
                             "Shift+← / → — move clip 0.5s",
                             "I / O — set in / out point",
-                            "Ctrl+Z / Ctrl+Shift+Z — undo / redo",
+                            "Ctrl+Z / Cmd+Z — undo; Ctrl+Shift+Z / Cmd+Shift+Z / Ctrl+Y — redo",
                         ).forEach { line ->
                             Text(line, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
@@ -1503,7 +1700,10 @@ internal fun StudioDialogHost(
                     Button(
                         onClick = {
                             holder.showProjectsState.value = false
-                            holder.showStarterTemplatesState.value = true
+                            modalScope.launch {
+                                withFrameNanos { }
+                                holder.showStarterTemplatesState.value = true
+                            }
                         },
                         modifier =
                             Modifier
@@ -1718,12 +1918,123 @@ internal fun StudioDialogHost(
                     ) {
                         Text("Privacy & Data Safety")
                     }
+                    // TASK-008C §4.3: dedicated Permissions & Restrictions hub entry.
+                    Button(
+                        onClick = {
+                            holder.showSettingsState.value = false
+                            holder.showPermissionsHubState.value = true
+                        },
+                        modifier =
+                            Modifier
+                                .fillMaxWidth()
+                                .defaultMinSize(minHeight = 48.dp),
+                        colors =
+                            ButtonDefaults.buttonColors(
+                                containerColor = ObsidianCard,
+                                contentColor = KinetixCyan,
+                            ),
+                    ) {
+                        Text("Permissions & Restrictions")
+                    }
                 }
             },
             confirmButton = {
                 TextButton(onClick = { holder.showSettingsState.value = false }) {
                     Text("Done")
                 }
+            },
+        )
+    }
+    // TASK-008C §4.4: in-settings Permissions & Restrictions hub (scrollable,
+    // multi-theme semantic tokens + emerald status accent, live device data).
+    if (holder.showPermissionsHubState.value) {
+        val snapshot = permissionSnapshotState?.value ?: PermissionSnapshot.allGranted()
+        val sdkInt = Build.VERSION.SDK_INT
+        ObsidianDialog(
+            onDismissRequest = { holder.showPermissionsHubState.value = false },
+            title = { Text("Permissions & Restrictions") },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(
+                        "Export permissions",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontSize = 11.sp,
+                    )
+                    PermissionHubStatusCard(
+                        title = "Export Notifications",
+                        subtitle =
+                            if (PermissionFlowController.isNotificationsApplicable(sdkInt)) {
+                                "API 33+ · export progress + completion alerts"
+                            } else {
+                                "Not required on this Android version"
+                            },
+                        granted = snapshot.isGranted(PermissionKind.EXPORT_NOTIFICATIONS),
+                        applicable = snapshot.notificationsApplicable,
+                        onGrant = { onRequestPermission(PermissionKind.EXPORT_NOTIFICATIONS) },
+                    )
+                    PermissionHubStatusCard(
+                        title = "Legacy Gallery Storage",
+                        subtitle =
+                            if (PermissionFlowController.isLegacyStorageApplicable(sdkInt)) {
+                                "API 26–28 · save exported MP4 to Gallery"
+                            } else {
+                                "Not required on this Android version"
+                            },
+                        granted = snapshot.isGranted(PermissionKind.LEGACY_STORAGE),
+                        applicable = snapshot.legacyStorageApplicable,
+                        onGrant = { onRequestPermission(PermissionKind.LEGACY_STORAGE) },
+                    )
+                    PermissionHubInfoCard(
+                        title = "Photo Picker & SAF",
+                        body = "Active · Zero Broad Storage Access",
+                        statusText = "Active",
+                        statusColor = PermissionEmerald,
+                    )
+                    Text(
+                        "Device & export restrictions",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontSize = 11.sp,
+                    )
+                    PermissionHubInfoCard(
+                        title = "Media processing (API 35+)",
+                        body =
+                            if (sdkInt >= 35) {
+                                "Foreground exports use the mediaProcessing service type."
+                            } else {
+                                "Not applicable below Android 15."
+                            },
+                        statusText = if (sdkInt >= 35) "Required" else "N/A",
+                        statusColor = if (sdkInt >= 35) MaterialTheme.colorScheme.primary else StudioMuted,
+                    )
+                    PermissionHubInfoCard(
+                        title = "Device capability profile",
+                        body =
+                            if (deviceProfile != null) {
+                                "Tier ${deviceProfile.tier} · safe VRAM ${deviceProfile.safeVramBudgetMb} MB " +
+                                    "· max HW decoders ${deviceProfile.maxHwDecoders}"
+                            } else {
+                                "Profile not yet probed on this device."
+                            },
+                        statusText = deviceProfile?.tier?.name ?: "Pending",
+                        statusColor = if (deviceProfile != null) PermissionEmerald else StudioMuted,
+                    )
+                    PermissionHubInfoCard(
+                        title = "OEM background restrictions",
+                        body =
+                            "Some vendors kill background exports. If an export stops while " +
+                                "Kinetix3D is backgrounded, allow unrestricted battery use.",
+                        statusText = "Check",
+                        statusColor = StudioMuted,
+                        actionLabel = "Open App Settings",
+                        onAction = onOpenAppSettings,
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { holder.showPermissionsHubState.value = false }) { Text("Done") }
             },
         )
     }
@@ -1817,19 +2128,16 @@ internal fun StudioDialogHost(
         onDismiss = { holder.showPrivacySheetState.value = false },
         onShareDiagnostics = onShareDiagnostics,
     )
-    StarterTemplateGallerySheet(
-        visible = holder.showStarterTemplatesState.value,
-        onSelectTemplate = { template ->
-            nodeGraph.applyPreset(template.buildGraph())
-            holder.showStarterTemplatesState.value = false
-        },
-        onDismiss = { holder.showStarterTemplatesState.value = false },
-    )
+    // TASK-007I-E §1: StarterTemplateGallerySheet is mounted as a
+    // zero-recomposition leaf directly in KinetixStudioApp's root Box
+    // (visibleState passed by reference), NOT here — reading
+    // holder.showStarterTemplatesState.value in this host would recompose
+    // the whole dialog host on every open/close.
     StudioOverlaySheets(
         holder = holder,
         exportStateFlow = exportStateFlow,
         layoutMode = layoutMode,
-        activeSourcePath = activeSourcePath,
+        activeSourcePathProvider = activeSourcePathProvider,
         rangeDurationUs = rangeDurationUs,
         effectiveNodeGraph = effectiveNodeGraph,
         deviceProfile = deviceProfile,
@@ -1845,7 +2153,7 @@ internal fun StudioOverlaySheets(
     holder: StudioStateHolder,
     exportStateFlow: StateFlow<ExportState>,
     layoutMode: StudioLayoutMode,
-    activeSourcePath: String?,
+    activeSourcePathProvider: () -> String?,
     rangeDurationUs: Long,
     effectiveNodeGraph: NodeGraph,
     deviceProfile: DeviceCapabilityProfile?,
@@ -1885,7 +2193,7 @@ internal fun StudioOverlaySheets(
         visible = export.showExportSheetState.value,
         layoutMode = layoutMode,
         projectId = timeline.demoState.projectId,
-        sourcePath = activeSourcePath.orEmpty(),
+        sourcePath = activeSourcePathProvider().orEmpty(),
         effects = nodeGraph.selectedEffectsState.value,
         durationUs = rangeDurationUs,
         width = export.exportWidthState.intValue,
@@ -2107,6 +2415,9 @@ internal fun Modifier.studioKeyboardShortcuts(
     holder: StudioStateHolder,
     isTextInputFocused: Boolean,
     durationUsProvider: () -> Long,
+    // TASK-008C §4.2: permission guide visibility without a root recomposition
+    // (the .value read happens only inside the key-event lambda below).
+    permissionGuideVisible: () -> Boolean = { false },
 ): Modifier {
     val timeline = holder.timeline
     return onPreviewKeyEvent { event ->
@@ -2132,15 +2443,63 @@ internal fun Modifier.studioKeyboardShortcuts(
                 holder.showPresetShareSheetState.value ||
                 holder.showPrivacySheetState.value ||
                 // Phase 7H: cold-start starter templates gallery
-                holder.showStarterTemplatesState.value
+                holder.showStarterTemplatesState.value ||
+                // TASK-008C: permissions hub + permission guide overlay
+                holder.showPermissionsHubState.value ||
+                permissionGuideVisible()
         if (isTextInputFocused || hasModalDialog) {
             return@onPreviewKeyEvent false
         }
-        if (event.isCtrlPressed && event.key == Key.Z) {
+        val stepFrameUs = frameDurationUs(timeline.demoState.settings.fps)
+        if ((event.isCtrlPressed || event.isMetaPressed) && event.key == Key.Z) {
             if (event.isShiftPressed) timeline.redo() else timeline.undo()
             return@onPreviewKeyEvent true
         }
+        if ((event.isCtrlPressed || event.isMetaPressed) && event.key == Key.Y) {
+            timeline.redo()
+            return@onPreviewKeyEvent true
+        }
         when (event.key) {
+            Key.B -> {
+                if (event.isShiftPressed) {
+                    timeline.splitAll(holder.playheadUsState.longValue)
+                } else {
+                    holder.selectedClipIdState.value?.let {
+                        timeline.splitClip(it, holder.playheadUsState.longValue)
+                    } ?: timeline.splitAll(holder.playheadUsState.longValue)
+                }
+                true
+            }
+
+            Key.J -> {
+                holder.playback.isPlayingState.value = false
+                holder.playback.onPlayheadChange(
+                    (holder.playheadUsState.longValue - stepFrameUs).coerceAtLeast(0L),
+                )
+                true
+            }
+
+            Key.K -> {
+                holder.playback.isPlayingState.value = false
+                true
+            }
+
+            Key.L -> {
+                if (!holder.playback.isPlayingState.value) {
+                    holder.playback.isPlayingState.value = true
+                } else {
+                    holder.playback.onPlayheadChange(
+                        (holder.playheadUsState.longValue + stepFrameUs).coerceAtMost(durationUsProvider()),
+                    )
+                }
+                true
+            }
+
+            Key.M -> {
+                timeline.addMarker(holder.playheadUsState.longValue)
+                true
+            }
+
             Key.C -> {
                 timeline.cycleClip()
                 true
@@ -2223,7 +2582,13 @@ internal fun Modifier.studioKeyboardShortcuts(
             }
 
             Key.Delete, Key.Backspace -> {
-                holder.selectedClipIdState.value?.let { timeline.deleteClip(it) }
+                holder.selectedClipIdState.value?.let {
+                    timeline.deleteClip(
+                        it,
+                        ripple = holder.rippleModeState.value,
+                        syncAllTracks = holder.syncLockState.value,
+                    )
+                }
                 true
             }
 
@@ -2238,30 +2603,233 @@ internal fun Modifier.studioKeyboardShortcuts(
             }
 
             Key.DirectionLeft -> {
-                if (event.isShiftPressed) {
-                    timeline.moveSelected(-KEY_SEEK_STEP_US)
-                } else {
-                    holder.playback.onPlayheadChange(
-                        (holder.playheadUsState.longValue - KEY_SEEK_STEP_US).coerceAtLeast(0L),
-                    )
+                when {
+                    event.isShiftPressed -> {
+                        timeline.moveSelected(-KEY_SEEK_STEP_US)
+                    }
+
+                    event.isCtrlPressed || event.isMetaPressed -> {
+                        holder.playback.onPlayheadChange(
+                            (holder.playheadUsState.longValue - KEY_SEEK_STEP_US).coerceAtLeast(0L),
+                        )
+                    }
+
+                    !holder.playback.isPlayingState.value -> {
+                        holder.playback.onPlayheadChange(
+                            (holder.playheadUsState.longValue - stepFrameUs).coerceAtLeast(0L),
+                        )
+                    }
+
+                    else -> {
+                        holder.playback.onPlayheadChange(
+                            (holder.playheadUsState.longValue - KEY_SEEK_STEP_US).coerceAtLeast(0L),
+                        )
+                    }
                 }
                 true
             }
 
             Key.DirectionRight -> {
-                if (event.isShiftPressed) {
-                    timeline.moveSelected(KEY_SEEK_STEP_US)
-                } else {
-                    holder.playback.onPlayheadChange(
-                        (holder.playheadUsState.longValue + KEY_SEEK_STEP_US)
-                            .coerceAtMost(durationUsProvider()),
-                    )
+                when {
+                    event.isShiftPressed -> {
+                        timeline.moveSelected(KEY_SEEK_STEP_US)
+                    }
+
+                    event.isCtrlPressed || event.isMetaPressed -> {
+                        holder.playback.onPlayheadChange(
+                            (holder.playheadUsState.longValue + KEY_SEEK_STEP_US)
+                                .coerceAtMost(durationUsProvider()),
+                        )
+                    }
+
+                    !holder.playback.isPlayingState.value -> {
+                        holder.playback.onPlayheadChange(
+                            (holder.playheadUsState.longValue + stepFrameUs)
+                                .coerceAtMost(durationUsProvider()),
+                        )
+                    }
+
+                    else -> {
+                        holder.playback.onPlayheadChange(
+                            (holder.playheadUsState.longValue + KEY_SEEK_STEP_US)
+                                .coerceAtMost(durationUsProvider()),
+                        )
+                    }
                 }
                 true
             }
 
             else -> {
                 false
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TASK-008C §4: Permissions & Restrictions hub components
+// ---------------------------------------------------------------------------
+
+@Composable
+private fun PermissionStatusPill(
+    text: String,
+    color: Color,
+) {
+    Box(
+        modifier =
+            Modifier
+                .clip(RoundedCornerShape(999.dp))
+                .background(color.copy(alpha = 0.16f), RoundedCornerShape(999.dp))
+                .border(1.dp, color.copy(alpha = 0.5f), RoundedCornerShape(999.dp))
+                .padding(horizontal = 8.dp, vertical = 3.dp),
+    ) {
+        Text(
+            text = text,
+            color = color,
+            fontSize = 10.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+        )
+    }
+}
+
+@Composable
+private fun PermissionCompactStatusRow(snapshot: PermissionSnapshot) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Text(
+            "Permissions",
+            color = StudioMuted,
+            fontSize = 11.sp,
+            modifier = Modifier.weight(1f),
+        )
+        PermissionStatusPill(
+            text =
+                if (snapshot.isGranted(PermissionKind.EXPORT_NOTIFICATIONS)) {
+                    "Notifications OK"
+                } else {
+                    "Notifications off"
+                },
+            color =
+                if (snapshot.isGranted(PermissionKind.EXPORT_NOTIFICATIONS)) {
+                    PermissionEmerald
+                } else {
+                    KinetixAmber
+                },
+        )
+        PermissionStatusPill(
+            text =
+                if (snapshot.isGranted(PermissionKind.LEGACY_STORAGE)) {
+                    "Storage OK"
+                } else {
+                    "Storage off"
+                },
+            color =
+                if (snapshot.isGranted(PermissionKind.LEGACY_STORAGE)) {
+                    PermissionEmerald
+                } else {
+                    KinetixAmber
+                },
+        )
+    }
+}
+
+@Composable
+private fun PermissionHubStatusCard(
+    title: String,
+    subtitle: String,
+    granted: Boolean,
+    applicable: Boolean,
+    onGrant: () -> Unit,
+) {
+    Column(
+        modifier =
+            Modifier
+                .fillMaxWidth()
+                .background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(10.dp))
+                .padding(10.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = title,
+                color = MaterialTheme.colorScheme.onSurface,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.weight(1f),
+            )
+            PermissionStatusPill(
+                text =
+                    when {
+                        !applicable -> "N/A"
+                        granted -> "Granted"
+                        else -> "Not granted"
+                    },
+                color =
+                    when {
+                        !applicable -> StudioMuted
+                        granted -> PermissionEmerald
+                        else -> KinetixAmber
+                    },
+            )
+        }
+        Text(
+            text = subtitle,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            fontSize = 11.sp,
+        )
+        if (applicable && !granted) {
+            TextButton(
+                onClick = onGrant,
+                modifier = Modifier.defaultMinSize(minHeight = 48.dp),
+            ) {
+                Text("Grant", color = MaterialTheme.colorScheme.primary)
+            }
+        }
+    }
+}
+
+@Composable
+private fun PermissionHubInfoCard(
+    title: String,
+    body: String,
+    statusText: String,
+    statusColor: Color,
+    actionLabel: String? = null,
+    onAction: (() -> Unit)? = null,
+) {
+    Column(
+        modifier =
+            Modifier
+                .fillMaxWidth()
+                .background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(10.dp))
+                .padding(10.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = title,
+                color = MaterialTheme.colorScheme.onSurface,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.weight(1f),
+            )
+            PermissionStatusPill(text = statusText, color = statusColor)
+        }
+        Text(
+            text = body,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            fontSize = 11.sp,
+        )
+        if (actionLabel != null && onAction != null) {
+            TextButton(
+                onClick = onAction,
+                modifier = Modifier.defaultMinSize(minHeight = 48.dp),
+            ) {
+                Text(actionLabel, color = MaterialTheme.colorScheme.primary)
             }
         }
     }

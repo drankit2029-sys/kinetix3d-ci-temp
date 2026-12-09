@@ -1,10 +1,19 @@
 package com.kinetix3d.render
 
 import com.kinetix3d.model.ClipNode
+import com.kinetix3d.model.CompSettings
+import com.kinetix3d.model.CompositionGraph
 import com.kinetix3d.model.Easing
 import com.kinetix3d.model.Keyframe
 import com.kinetix3d.model.KeyframeCurve
+import com.kinetix3d.model.TextClipPayload
+import com.kinetix3d.model.TextSource
 import com.kinetix3d.model.TimeRemapSpec
+import com.kinetix3d.model.TrackNode
+import com.kinetix3d.model.TrackType
+import com.kinetix3d.model.VideoClipPayload
+import kotlinx.collections.immutable.persistentListOf
+import kotlinx.collections.immutable.persistentMapOf
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
@@ -26,6 +35,51 @@ class VelocityTimeRemapEvalTest {
             timeRemap = timeRemap,
             reversed = reversed,
         )
+
+    @Test
+    fun selectBaseVideoClipIgnoresV2TextOverlayAheadOfV1InMapOrder() {
+        // TASK-007I-C §1.1: the V2 TextClipPayload "Title" (2s..6s) sits ahead of
+        // the V1 VideoClipPayload "Winter Olympics" (0s..8s) in map order; the
+        // base-video selection must stay pinned to Winter Olympics at t=3s so
+        // the preview source never rewinds to 20ms / jumps to 6020ms.
+        val settings = CompSettings(width = 3840, height = 2160, fps = 60.0)
+        val comp =
+            CompositionGraph(
+                compositionId = "main",
+                name = "Demo Edit",
+                settings = settings,
+                clips =
+                    persistentMapOf(
+                        "Title" to
+                            ClipNode(
+                                clipId = "Title",
+                                trackId = "V2",
+                                timelineInUs = 2_000_000L,
+                                timelineOutUs = 6_000_000L,
+                                payload = TextClipPayload(TextSource("Title")),
+                            ),
+                        "Winter Olympics" to
+                            ClipNode(
+                                clipId = "Winter Olympics",
+                                trackId = "V1",
+                                timelineInUs = 0L,
+                                timelineOutUs = 8_000_000L,
+                                payload = VideoClipPayload,
+                            ),
+                    ),
+                tracks =
+                    persistentListOf(
+                        TrackNode("V2", TrackType.VIDEO),
+                        TrackNode("V1", TrackType.VIDEO),
+                    ),
+            )
+        val activeClip = selectBaseVideoClip(comp, 3_000_000L)
+        assertEquals("Winter Olympics", activeClip?.clipId)
+        assertEquals(
+            3_000_000L,
+            ClipTimeRemapEvaluator.evaluateSourcePtsUs(activeClip!!, 3_000_000L),
+        )
+    }
 
     @Test
     fun constantRateOneMapsLinearlyFromSourceIn() {

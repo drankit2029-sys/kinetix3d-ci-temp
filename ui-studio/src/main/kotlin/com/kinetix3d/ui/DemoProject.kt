@@ -98,6 +98,37 @@ fun demoProjectState(): ProjectState {
     )
 }
 
+/**
+ * TASK-008E P0-2: honest blank project. Zero fake demo clips ("Winter
+ * Olympics", "Music Bed") while keeping one video (V1) and one audio (A1)
+ * track so the timeline has a real drop target on first launch.
+ */
+fun emptyProjectState(
+    projectId: String = "untitled",
+    compName: String = "Untitled Edit",
+): ProjectState {
+    val settings = CompSettings(width = 1920, height = 1080, fps = 30.0)
+    val tracks =
+        persistentListOf(
+            TrackNode("V1", TrackType.VIDEO),
+            TrackNode("A1", TrackType.AUDIO),
+        )
+    val composition =
+        CompositionGraph(
+            compositionId = "main",
+            name = compName,
+            settings = settings,
+            clips = persistentMapOf(),
+            tracks = tracks,
+        )
+    return ProjectState(
+        projectId = projectId,
+        settings = settings,
+        compositions = persistentMapOf("main" to composition),
+        activeCompId = "main",
+    )
+}
+
 fun ProjectState.trimClip(
     clipId: String,
     newInUs: Long,
@@ -198,6 +229,8 @@ internal fun rebindV1ClipForAsset(
                         trackId = v1TrackId,
                         timelineInUs = 0L,
                         timelineOutUs = duration,
+                        sourceInUs = 0L,
+                        sourceOutUs = duration,
                         assetId = asset.assetId,
                     ),
                 )

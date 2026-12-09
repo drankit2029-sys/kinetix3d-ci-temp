@@ -8,8 +8,10 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
@@ -21,6 +23,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.kinetix3d.model.OverrideKey
@@ -36,7 +39,6 @@ import com.kinetix3d.ui.theme.KinetixCyan
 import com.kinetix3d.ui.theme.KinetixTimecodeStyle
 import com.kinetix3d.ui.theme.ObsidianCard
 import com.kinetix3d.ui.theme.ObsidianHairline
-import com.kinetix3d.ui.theme.ObsidianPanel
 import com.kinetix3d.ui.theme.ObsidianPillBadge
 import com.kinetix3d.ui.theme.ObsidianSegmentedBar
 
@@ -208,8 +210,8 @@ fun OmniTrackpadDeck(
         modifier =
             modifier
                 .fillMaxWidth()
-                .background(ObsidianPanel, RoundedCornerShape(12.dp))
-                .border(1.dp, ObsidianHairline, RoundedCornerShape(12.dp))
+                .background(Color(0xFF1A202C), RoundedCornerShape(12.dp))
+                .border(1.dp, Color(0xFF2E3A4E), RoundedCornerShape(12.dp))
                 .padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
@@ -237,7 +239,17 @@ fun OmniTrackpadDeck(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             ObsidianSegmentedBar(
-                items = OmniTrackpadMode.entries.map { it.name },
+                items =
+                    OmniTrackpadMode.entries.map { m ->
+                        when (m) {
+                            OmniTrackpadMode.MOVE -> "MOVE"
+                            OmniTrackpadMode.PIVOT -> "PIVOT"
+                            OmniTrackpadMode.ROTATE -> "ROT"
+                            OmniTrackpadMode.SCALE -> "SCALE"
+                            OmniTrackpadMode.CAMERA -> "CAM"
+                            OmniTrackpadMode.PEN -> "PEN"
+                        }
+                    },
                 selectedIndex = mode.ordinal,
                 onSelect = { idx -> mode = OmniTrackpadMode.entries[idx] },
                 modifier = Modifier.weight(1f),
@@ -248,13 +260,18 @@ fun OmniTrackpadDeck(
 
         // Planar pad
         Box(
-            modifier = Modifier.fillMaxWidth().height(180.dp).defaultMinSize(minHeight = 44.dp),
+            modifier =
+                Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .heightIn(min = 88.dp)
+                    .defaultMinSize(minHeight = 44.dp),
             contentAlignment = Alignment.Center,
         ) {
             OmniPlanarPad(
                 x = seedX,
                 y = seedY,
-                modifier = Modifier.fillMaxWidth().height(180.dp),
+                modifier = Modifier.fillMaxSize(),
                 targetId = targetId,
                 xPropertyPath = xPropertyPath,
                 yPropertyPath = yPropertyPath,
@@ -288,7 +305,9 @@ fun OmniTrackpadDeck(
                 onValueChange = { emitThirdAxisUpdate(it, commit = false) },
                 onCommit = { emitThirdAxisUpdate(it, commit = true) },
                 label = thirdAxis.label,
-                modifier = Modifier.weight(1f),
+                // TASK-008C §0B.1: fixed 52.dp (>= 48.dp touch target) so the drum
+                // can never expand vertically and crush OmniPlanarPad into a slit.
+                modifier = Modifier.weight(1f).height(52.dp),
                 hapticsAndInput = haptics,
             )
             PrecisionValuePill(

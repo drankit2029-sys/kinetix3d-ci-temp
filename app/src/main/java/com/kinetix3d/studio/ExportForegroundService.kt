@@ -24,7 +24,9 @@ import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import com.kinetix3d.media.AndroidThermalMonitor
 import com.kinetix3d.media.AudioClipSource
+import com.kinetix3d.media.ExportThermalProfile
 import com.kinetix3d.media.OfflineAudioMixer
 import com.kinetix3d.media.WavStemWriter
 import com.kinetix3d.model.CompSettings
@@ -235,6 +237,18 @@ class ExportForegroundService : Service() {
                     ExportFormat.MP4_AV1 -> ExportVideoCodec.AV1
                     else -> ExportVideoCodec.H264
                 }
+            val thermalProfile = AndroidThermalMonitor(this@ExportForegroundService).currentExportProfile()
+            val adjusted = applyThermalExportProfile(request, thermalProfile)
+            android.util.Log.d(
+                "KinetixExport",
+                "thermal level=${thermalProfile.level} fps=${adjusted.fps} " +
+                    "res=${adjusted.width}x${adjusted.height} br=${adjusted.bitRate} pause=${adjusted.shouldPause}",
+            )
+            if (adjusted.shouldPause) {
+                val notice = adjusted.userNotice ?: "Export paused — device temperature critical"
+                updateNotification(0f, notice)
+                throw IllegalStateException(notice)
+            }
             val rateControl = request.rateControl.toEngine()
             val probe =
                 EncoderProbe { mime, w, h, fps, bitrate, profileId, rc ->
@@ -243,11 +257,11 @@ class ExportForegroundService : Service() {
                 }
             val codecRequest =
                 ExportCodecRequest(
-                    sourceWidth = request.width,
-                    sourceHeight = request.height,
-                    sourceFps = request.fps,
+                    sourceWidth = adjusted.width,
+                    sourceHeight = adjusted.height,
+                    sourceFps = adjusted.fps,
                     profile = profile,
-                    targetBitrate = request.bitRate,
+                    targetBitrate = adjusted.bitRate,
                     preferredCodec = preferred,
                 )
             val choice =
@@ -257,7 +271,7 @@ class ExportForegroundService : Service() {
                 HardwareExportSession(
                     sourcePath = request.sourcePath,
                     graph = graphFor(request.effects),
-                    comp = CompSettings(width = choice.width, height = choice.height, fps = request.fps),
+                    comp = CompSettings(width = choice.width, height = choice.height, fps = adjusted.fps),
                     profile = profile,
                     outputFile = output,
                     durationUs = request.durationUs,
@@ -272,7 +286,11 @@ class ExportForegroundService : Service() {
                 ).export(
                     onProgress = { progress ->
                         mutableState.value = ExportState.Running(progress)
-                        updateNotification(progress)
+                        if (adjusted.userNotice != null) {
+                            updateNotification(progress, adjusted.userNotice)
+                        } else {
+                            updateNotification(progress)
+                        }
                     },
                     isCancelled = { cancelRequested },
                 )
@@ -660,3 +678,35 @@ private fun UiRateControlMode.toEngine(): EngineRateControlMode =
         UiRateControlMode.CBR -> EngineRateControlMode.CBR
         UiRateControlMode.CRF -> EngineRateControlMode.CRF
     }
+
+internal data class ThermalAdjustedExportParams(
+    val width: Int,
+    val height: Int,
+    val fps: Double,
+    val bitRate: Int,
+    val shouldPause: Boolean,
+    val userNotice: String?,
+)
+
+internal fun applyThermalExportProfile(
+    request: ExportRequest,
+    thermal: ExportThermalProfile,
+): ThermalAdjustedExportParams {
+    val scaledW = ((request.width * thermal.resolutionScale).toInt() / 2 * 2).coerceAtLeast(16)
+    val scaledH = ((request.height * thermal.resolutionScale).toInt() / 2 * 2).coerceAtLeast(16)
+    val scaledFps =
+        if (thermal.targetFpsCap > 0) {
+            minOf(request.fps, thermal.targetFpsCap.toDouble()).coerceAtLeast(1.0)
+        } else {
+            request.fps.coerceAtLeast(1.0)
+        }
+    val scaledBitRate = (request.bitRate * thermal.bitrateScale).toInt().coerceAtLeast(250_000)
+    return ThermalAdjustedExportParams(
+        width = scaledW,
+        height = scaledH,
+        fps = scaledFps,
+        bitRate = scaledBitRate,
+        shouldPause = thermal.shouldPauseExport,
+        userNotice = thermal.userNotice,
+    )
+}

@@ -25,6 +25,17 @@ class SynchronousVideoSource(
     override var textureId = 0
         private set
 
+    // TASK-008A §1: display-oriented (post-rotation) source dimensions.
+    @Volatile
+    private var latchedSourceWidth = 0
+
+    @Volatile
+    private var latchedSourceHeight = 0
+
+    override val sourceWidth: Int get() = latchedSourceWidth
+
+    override val sourceHeight: Int get() = latchedSourceHeight
+
     override val isExternal: Boolean = true
 
     private var surfaceTexture: SurfaceTexture? = null
@@ -70,7 +81,23 @@ class SynchronousVideoSource(
             mediaExtractor.selectTrack(trackIndex)
             val width = format.getInteger(MediaFormat.KEY_WIDTH)
             val height = format.getInteger(MediaFormat.KEY_HEIGHT)
+            // Codec buffer size stays RAW (unswapped); only the exposed
+            // display-oriented sourceWidth/sourceHeight swap when the
+            // coded buffer is rotated 90/270 (KEY_ROTATION % 180 != 0).
             st.setDefaultBufferSize(width, height)
+            val rotation =
+                if (format.containsKey(MediaFormat.KEY_ROTATION)) {
+                    format.getInteger(MediaFormat.KEY_ROTATION)
+                } else {
+                    0
+                }
+            if (rotation % 180 != 0) {
+                latchedSourceWidth = height
+                latchedSourceHeight = width
+            } else {
+                latchedSourceWidth = width
+                latchedSourceHeight = height
+            }
             val outputSurface = Surface(st)
             surface = outputSurface
             val mime = format.getString(MediaFormat.KEY_MIME) ?: return false

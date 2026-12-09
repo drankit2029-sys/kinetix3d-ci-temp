@@ -18,7 +18,6 @@ import com.kinetix3d.model.DeviceCapabilityProfile
 import com.kinetix3d.model.GpuCodecQuirks
 import com.kinetix3d.model.NodeGraph
 import com.kinetix3d.model.ProjectState
-import com.kinetix3d.model.TrackType
 import com.kinetix3d.model.TransformBlock
 import com.kinetix3d.model.TransientOverrideMap
 import com.kinetix3d.render.glsl.GlslError
@@ -68,7 +67,9 @@ class KinetixRenderView
         val glslErrors: StateFlow<List<GlslError>> = glslErrorsMutable.asStateFlow()
 
         init {
-            renderThread.setSourcePath(findTestMedia(context))
+            if (allowTestFixtureAutoload) {
+                renderThread.setSourcePath(findTestMedia(context))
+            }
             renderThread.setStatsListener { stats -> post { onStats?.invoke(stats) } }
             renderThread.setSourceErrorListener { message -> post { onSourceError?.invoke(message) } }
             renderThread.setGlslErrorsListener { errors -> glslErrorsMutable.value = errors }
@@ -229,11 +230,7 @@ class KinetixRenderView
             ticketPosted = true
             val state = projectState ?: demoState()
             val comp = state.activeComposition()
-            val videoClips =
-                comp.clips.values.filter { comp.trackById(it.trackId)?.type == TrackType.VIDEO }
-            val activeClip =
-                videoClips.firstOrNull { playheadUs in it.timelineInUs until it.timelineOutUs }
-                    ?: videoClips.firstOrNull()
+            val activeClip = selectBaseVideoClip(comp, playheadUs)
             val remappedPtsUs =
                 if (activeClip != null) {
                     ClipTimeRemapEvaluator.evaluateSourcePtsUs(activeClip, playheadUs)
@@ -275,6 +272,14 @@ class KinetixRenderView
         }
 
         companion object {
+            /**
+             * TASK-008E P0-1: production/user launches must never auto-load leftover
+             * kinetix-test.mp4 / kinetix-test.png color bars. Debug automation opts in
+             * explicitly via the FLAG_DEBUGGABLE-gated kinetix_autoload_test_fixture extra.
+             */
+            @Volatile
+            var allowTestFixtureAutoload: Boolean = false
+
             /** Demo media lookup shared by the preview and the export session. */
             fun findTestMedia(context: Context): String? {
                 val directory = context.getExternalFilesDir(null) ?: return null

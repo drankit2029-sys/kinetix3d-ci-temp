@@ -32,11 +32,11 @@ import com.kinetix3d.ui.SafeZonePreset
 import com.kinetix3d.ui.StudioFocusMode
 import com.kinetix3d.ui.StudioWorkspaceMode
 import com.kinetix3d.ui.ViewportOverlayMode
-import com.kinetix3d.ui.demoProjectState
+import com.kinetix3d.ui.emptyProjectState
 
 @Stable
 class StudioStateHolder(
-    initialProject: ProjectState = demoProjectState(),
+    initialProject: ProjectState = emptyProjectState(),
     initialMediaPath: String? = null,
 ) {
     // ---- Non-delegated hot state (NEVER read in the root composition body) ----
@@ -82,12 +82,15 @@ class StudioStateHolder(
     val showPresetShareSheetState = mutableStateOf(false)
     val showPrivacySheetState = mutableStateOf(false)
     val showStarterTemplatesState = mutableStateOf(false)
+    val showPermissionsHubState = mutableStateOf(false)
 
     // ---- Timeline range ----
     val inPointUsState = mutableLongStateOf(0L)
     val outPointUsState = mutableLongStateOf(0L)
     val beatMarkersUsState = mutableStateOf<List<Long>>(emptyList())
     val beatSnapEnabledState = mutableStateOf(true)
+    val rippleModeState = mutableStateOf(false)
+    val syncLockState = mutableStateOf(false)
 
     // ---- Persistence status ----
     val persistenceStatusState = mutableStateOf("in-memory demo")

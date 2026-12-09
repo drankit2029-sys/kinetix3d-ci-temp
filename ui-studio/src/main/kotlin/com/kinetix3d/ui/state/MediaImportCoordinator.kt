@@ -29,11 +29,25 @@ import com.kinetix3d.model.MediaAssetDescriptor
 import com.kinetix3d.model.ProjectState
 import com.kinetix3d.model.VideoMime
 import com.kinetix3d.platform.project.ProjectStore
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.IOException
+import kotlin.math.roundToInt
+
+/** Result of off-main probing: no Compose state is touched until this returns to Main. */
+internal data class ProbedAssetResult(
+    val asset: MediaAssetDescriptor,
+    val sourceFps: Int,
+    val isVfr: Boolean,
+    val videoMime: String?,
+)
+
+/** Safety headroom required beyond the reported SAF import size (16 MB). */
+private const val IMPORT_FREE_SPACE_HEADROOM_BYTES = 16L * 1024L * 1024L
 
 @Stable
 class MediaImportCoordinator(
@@ -63,7 +77,7 @@ class MediaImportCoordinator(
     var onUnregisterProxyWorker: (AllIntraProxyWorker) -> Unit = {}
     var deviceProfileProvider: () -> DeviceCapabilityProfile? = { null }
     var projectStoreProvider: () -> ProjectStore? = { null }
-    var projectStateProvider: () -> ProjectState = { com.kinetix3d.ui.demoProjectState() }
+    var projectStateProvider: () -> ProjectState = { com.kinetix3d.ui.emptyProjectState() }
     var playheadUsProvider: () -> Long = { 0L }
     var applyEdit: (ProjectState) -> Unit = {}
     var onPlayheadChange: (Long) -> Unit = {}
@@ -156,7 +170,9 @@ class MediaImportCoordinator(
     ): MediaAssetDescriptor? =
         runCatching {
             describeFile(file, file.name, mimeForFile(file))
-        }.onSuccess { asset ->
+        }.onSuccess { probe ->
+            applyProbeState(probe)
+            val asset = probe.asset
             activeMediaPathState.value = asset.uri
             val state = projectStateProvider()
             val updated = state.copy(mediaPool = state.mediaPool.putting(asset.assetId, asset))
@@ -175,13 +191,25 @@ class MediaImportCoordinator(
         }.onFailure {
             importStatusState.value = "import failed: ${it.message}"
         }.getOrNull()
+            ?.asset
 
     /** Probe a SAF-imported file into a descriptor (same pipeline as [importMediaFile]). */
     suspend fun importTarget(
         target: File,
         displayName: String,
         mime: String,
-    ): MediaAssetDescriptor = describeFile(target, displayName, mime)
+    ): MediaAssetDescriptor {
+        val probe = describeFile(target, displayName, mime)
+        applyProbeState(probe)
+        return probe.asset
+    }
+
+    /** Publishes probe results to Compose state strictly on the Main dispatcher. */
+    private fun applyProbeState(probe: ProbedAssetResult) {
+        importedSourceFpsState.intValue = probe.sourceFps.coerceIn(1, 240)
+        importedSourceVfrState.value = probe.isVfr
+        importedSourceVideoMimeState.value = probe.videoMime
+    }
 
     private fun mimeForFile(file: File): String =
         when (file.extension.lowercase()) {
@@ -191,33 +219,40 @@ class MediaImportCoordinator(
             else -> "video/mp4"
         }
 
-    /** Shared image/video probing; records source fps/VFR/mime for proxy decisions. */
+    /**
+     * Shared image/video probing; records source fps/VFR/mime for proxy decisions.
+     * TASK-008E P0-1: runs entirely inside Dispatchers.IO and returns a
+     * [ProbedAssetResult] with ZERO writes to Compose MutableState.
+     */
     private suspend fun describeFile(
         file: File,
         displayName: String,
         mime: String,
-    ): MediaAssetDescriptor =
+    ): ProbedAssetResult =
         withContext(Dispatchers.IO) {
             val kind = if (mime.startsWith("image/")) AssetKind.IMAGE else AssetKind.VIDEO
             if (kind == AssetKind.IMAGE) {
                 val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
                 BitmapFactory.decodeFile(file.absolutePath, bounds)
                 val fingerprint = MediaImportProbe.computeFastFingerprint(file)
-                importedSourceFpsState.intValue = 30
-                importedSourceVfrState.value = false
-                importedSourceVideoMimeState.value = null
-                MediaAssetDescriptor(
-                    assetId = "asset-${System.currentTimeMillis()}",
-                    uri = file.absolutePath,
-                    mimeType = mime.ifBlank { "image/*" },
-                    sizeBytes = file.length(),
-                    kind = AssetKind.IMAGE,
-                    fastFingerprint = fingerprint,
-                    durationUs = 0L,
-                    width = bounds.outWidth.coerceAtLeast(0),
-                    height = bounds.outHeight.coerceAtLeast(0),
-                    rotationDegrees = 0,
-                    name = displayName,
+                ProbedAssetResult(
+                    asset =
+                        MediaAssetDescriptor(
+                            assetId = "asset-${System.currentTimeMillis()}",
+                            uri = file.absolutePath,
+                            mimeType = mime.ifBlank { "image/*" },
+                            sizeBytes = file.length(),
+                            kind = AssetKind.IMAGE,
+                            fastFingerprint = fingerprint,
+                            durationUs = 0L,
+                            width = bounds.outWidth.coerceAtLeast(0),
+                            height = bounds.outHeight.coerceAtLeast(0),
+                            rotationDegrees = 0,
+                            name = displayName,
+                        ),
+                    sourceFps = 30,
+                    isVfr = false,
+                    videoMime = null,
                 )
             } else {
                 val probe = runCatching { MediaImportProbe.probe(file.absolutePath) }.getOrNull()
@@ -225,55 +260,73 @@ class MediaImportCoordinator(
                     runCatching {
                         MediaMetadataRetriever().apply { setDataSource(file.absolutePath) }
                     }.getOrNull()
-                val durationMs =
-                    probe?.durationUs?.let { it / 1000L }
-                        ?: retriever
-                            ?.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
-                            ?.toLongOrNull()
-                        ?: 0L
-                val width =
-                    probe?.width?.takeIf { it > 0 }
-                        ?: retriever
-                            ?.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)
-                            ?.toIntOrNull()
-                        ?: 0
-                val height =
-                    probe?.height?.takeIf { it > 0 }
-                        ?: retriever
-                            ?.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
-                            ?.toIntOrNull()
-                        ?: 0
-                val rotationDegrees = probe?.rotationDegrees ?: 0
-                val sourceFps =
-                    probe
-                        ?.fps
-                        ?.takeIf { it > 0.0 }
-                        ?.toInt()
-                        ?.coerceIn(1, 120)
-                        ?: runCatching { retriever?.extractMetadata(21)?.toIntOrNull() }
-                            .getOrNull()
-                            ?.takeIf { it in 1..120 }
-                        ?: 30
-                retriever?.runCatching { release() }
-                importedSourceFpsState.intValue = sourceFps
-                importedSourceVfrState.value = probe?.isVfr ?: false
-                importedSourceVideoMimeState.value = probe?.videoMime
-                MediaAssetDescriptor(
-                    assetId = "asset-${System.currentTimeMillis()}",
-                    uri = file.absolutePath,
-                    mimeType = mime.ifBlank { "video/mp4" },
-                    sizeBytes = file.length(),
-                    kind = AssetKind.VIDEO,
-                    fastFingerprint = probe?.fastFingerprint ?: MediaImportProbe.computeFastFingerprint(file),
-                    durationUs = if (probe != null) probe.durationUs else durationMs * 1000L,
-                    width = width,
-                    height = height,
-                    rotationDegrees = rotationDegrees,
-                    colorStandard = probe?.colorStandard ?: com.kinetix3d.model.ColorStandard.UNKNOWN,
-                    colorTransfer = probe?.colorTransfer ?: com.kinetix3d.model.ColorTransfer.UNKNOWN,
-                    colorRange = probe?.colorRange ?: com.kinetix3d.model.ColorRange.UNKNOWN,
-                    name = displayName,
-                )
+                try {
+                    val durationMs =
+                        probe?.durationUs?.let { it / 1000L }
+                            ?: retriever
+                                ?.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                                ?.toLongOrNull()
+                            ?: 0L
+                    val width =
+                        probe?.width?.takeIf { it > 0 }
+                            ?: retriever
+                                ?.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)
+                                ?.toIntOrNull()
+                            ?: 0
+                    val height =
+                        probe?.height?.takeIf { it > 0 }
+                            ?: retriever
+                                ?.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
+                                ?.toIntOrNull()
+                            ?: 0
+                    // TASK-008E: METADATA_KEY_VIDEO_ROTATION (24) fallback keeps
+                    // 90/270 Samsung/Pixel portrait videos correctly oriented.
+                    val rotationDegrees =
+                        probe?.rotationDegrees
+                            ?: retriever
+                                ?.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)
+                                ?.toIntOrNull()
+                            ?: 0
+                    // TASK-008E: METADATA_KEY_CAPTURE_FRAMERATE (25), never the
+                    // old magic 21 (METADATA_KEY_LOCATION).
+                    val sourceFps =
+                        probe
+                            ?.fps
+                            ?.takeIf { it > 0.0 }
+                            ?.toInt()
+                            ?.coerceIn(1, 240)
+                            ?: retriever
+                                ?.extractMetadata(MediaMetadataRetriever.METADATA_KEY_CAPTURE_FRAMERATE)
+                                ?.toDoubleOrNull()
+                                ?.roundToInt()
+                                ?.takeIf { it in 1..240 }
+                            ?: 30
+                    ProbedAssetResult(
+                        asset =
+                            MediaAssetDescriptor(
+                                assetId = "asset-${System.currentTimeMillis()}",
+                                uri = file.absolutePath,
+                                mimeType = mime.ifBlank { "video/mp4" },
+                                sizeBytes = file.length(),
+                                kind = AssetKind.VIDEO,
+                                fastFingerprint =
+                                    probe?.fastFingerprint ?: MediaImportProbe.computeFastFingerprint(file),
+                                durationUs = if (probe != null) probe.durationUs else durationMs * 1000L,
+                                width = width,
+                                height = height,
+                                rotationDegrees = rotationDegrees,
+                                colorStandard = probe?.colorStandard ?: com.kinetix3d.model.ColorStandard.UNKNOWN,
+                                colorTransfer = probe?.colorTransfer ?: com.kinetix3d.model.ColorTransfer.UNKNOWN,
+                                colorRange = probe?.colorRange ?: com.kinetix3d.model.ColorRange.UNKNOWN,
+                                name = displayName,
+                            ),
+                        sourceFps = sourceFps,
+                        isVfr = probe?.isVfr ?: false,
+                        videoMime = probe?.videoMime,
+                    )
+                } finally {
+                    retriever?.runCatching { release() }
+                }
             }
         }
 
@@ -283,6 +336,16 @@ class MediaImportCoordinator(
         persistOnComplete: Boolean = false,
     ) {
         if (asset.kind != AssetKind.VIDEO || proxyBySourceState.value.containsKey(asset.uri)) return
+        // TASK-008E P0-1: never call ProxyDecisionPolicy.targetSize(0, 0, ...) or
+        // AllIntraProxyWorker for an unprobeable/zero-dimension source.
+        if (asset.width <= 0 || asset.height <= 0) {
+            Log.w(
+                "KinetixProxy",
+                "proxy skipped: unsupported ${asset.width}x${asset.height} source=${asset.uri}",
+            )
+            importStatusState.value = "proxy skipped: unsupported dimensions"
+            return
+        }
         val proxyFps = importedSourceFpsState.intValue.coerceIn(1, 120)
         val profile = deviceProfileProvider() ?: DeviceCapabilityProfile.tier2Default()
         val mimeForDecision = importedSourceVideoMimeState.value ?: asset.mimeType
@@ -315,8 +378,7 @@ class MediaImportCoordinator(
                 profile.largeMemoryClassMb,
             )
         val key = ProxyDecisionPolicy.cacheKey(asset.fastFingerprint ?: asset.assetId, h, proxyFps)
-        val cacheDir = File(context.getExternalFilesDir(null), "proxies")
-        cacheDir.mkdirs()
+        val cacheDir = resolveWritableDir(context, "proxies")
         val out = File(cacheDir, "$key.mp4")
         if (out.isFile) {
             proxyBySourceState.value = proxyBySourceState.value + (asset.uri to out.absolutePath)
@@ -419,7 +481,8 @@ class MediaImportCoordinator(
             null
         }
 
-    private fun scaleThumbnail(bitmap: android.graphics.Bitmap): android.graphics.Bitmap {
+    private fun scaleThumbnail(bitmap: android.graphics.Bitmap): android.graphics.Bitmap? {
+        if (bitmap.isRecycled || bitmap.width <= 0 || bitmap.height <= 0) return null
         val height = 64
         val width = (bitmap.width * height / bitmap.height).coerceAtLeast(1)
         val scaled = android.graphics.Bitmap.createScaledBitmap(bitmap, width, height, true)
@@ -427,60 +490,116 @@ class MediaImportCoordinator(
         return scaled
     }
 
-    /** SAF import entry point used by the OpenDocument launcher. */
+    /** SAF import entry point used by the OpenDocument launcher (and debug automation). */
     fun handleImportUri(uri: android.net.Uri) {
         proxyWorkerState.value?.cancel()
         proxyWorkerState.value = null
         proxyBuildingState.value = false
         scope.launch {
-            val imported =
-                runCatching {
+            // TASK-008E P0-1: end-to-end guard so no import vector can crash the app.
+            try {
+                val mime = context.contentResolver.getType(uri).orEmpty()
+                val displayName =
+                    context.contentResolver
+                        .query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+                        ?.use { cursor -> if (cursor.moveToFirst()) cursor.getString(0) else null }
+                        ?.takeIf { it.isNotBlank() }
+                val extension = resolveImportExtension(displayName, mime)
+                val target =
                     withContext(Dispatchers.IO) {
-                        val mime = context.contentResolver.getType(uri).orEmpty()
-                        val extension =
-                            when {
-                                mime.contains("png") -> "png"
-                                mime.contains("jpeg") || mime.contains("jpg") -> "jpg"
-                                mime.contains("quicktime") -> "mov"
-                                else -> "mp4"
-                            }
-                        val target =
-                            File(
-                                context.getExternalFilesDir(null),
-                                "kinetix-import-${System.currentTimeMillis()}.$extension",
-                            )
+                        val dir = resolveWritableDir(context)
+                        val requiredBytes = queryOpenableSize(uri)
+                        if (requiredBytes > 0L &&
+                            requiredBytes + IMPORT_FREE_SPACE_HEADROOM_BYTES > dir.usableSpace
+                        ) {
+                            throw IOException("Not enough free storage to import video")
+                        }
+                        val destination =
+                            File(dir, "kinetix-import-${System.currentTimeMillis()}.$extension")
                         context.contentResolver.openInputStream(uri)?.use { input ->
-                            target.outputStream().use { output -> input.copyTo(output) }
+                            destination.outputStream().use { output -> input.copyTo(output) }
                         } ?: error("Unable to open the selected file")
-                        val displayName =
-                            context.contentResolver
-                                .query(
-                                    uri,
-                                    arrayOf(OpenableColumns.DISPLAY_NAME),
-                                    null,
-                                    null,
-                                    null,
-                                )?.use { cursor ->
-                                    if (cursor.moveToFirst()) cursor.getString(0) else null
-                                }?.takeIf { it.isNotBlank() }
-                                ?: target.name
-                        importTarget(target, displayName, mime)
+                        destination
                     }
-                }
-            imported
-                .onSuccess { asset ->
-                    selectAssetForPreview(asset, persistToPrefs = true, persistToStore = true)
-                    importStatusState.value = "imported"
-                    Log.d(
-                        "KinetixProxy",
-                        "import kind=${asset.kind} ${asset.width}x${asset.height} " +
-                            "mime=${asset.mimeType} sourceFps=${importedSourceFpsState.intValue.coerceIn(1, 120)} " +
-                            "tier=${(deviceProfileProvider() ?: DeviceCapabilityProfile.tier2Default()).tier}",
-                    )
-                    startProxyPipeline(asset, persistOnComplete = true)
-                }.onFailure { error ->
-                    importStatusState.value = "import failed: ${error.message}"
-                }
+                val asset = importTarget(target, displayName ?: target.name, mime)
+                selectAssetForPreview(asset, persistToPrefs = true, persistToStore = true)
+                importStatusState.value = "imported"
+                Log.d(
+                    "KinetixProxy",
+                    "import kind=${asset.kind} ${asset.width}x${asset.height} " +
+                        "rotation=${asset.rotationDegrees} durationUs=${asset.durationUs} " +
+                        "mime=${asset.mimeType} sourceFps=${importedSourceFpsState.intValue.coerceIn(1, 240)} " +
+                        "tier=${(deviceProfileProvider() ?: DeviceCapabilityProfile.tier2Default()).tier}",
+                )
+                startProxyPipeline(asset, persistOnComplete = true)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                Log.w("KinetixImport", "import failed", t)
+                importStatusState.value = "Import failed: ${t.message ?: "unsupported media"}"
+                mediaErrorState.value = t.message ?: "Unsupported media"
+            }
+        }
+    }
+
+    /** Reads the SAF OpenableColumns.SIZE (or -1 when unavailable). */
+    private fun queryOpenableSize(uri: android.net.Uri): Long =
+        context.contentResolver
+            .query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)
+            ?.use { cursor ->
+                if (cursor.moveToFirst() && !cursor.isNull(0)) cursor.getLong(0) else -1L
+            } ?: -1L
+
+    /** Null-safe writable app directory (external files dir, else internal files dir). */
+    internal fun resolveWritableDir(
+        context: Context,
+        subDir: String? = null,
+    ): File {
+        val base = context.getExternalFilesDir(null) ?: context.filesDir
+        val dir = if (subDir != null) File(base, subDir) else base
+        dir.mkdirs()
+        return dir
+    }
+
+    /**
+     * TASK-008E: display-name-first import extension. A sanitized known
+     * extension from DISPLAY_NAME wins; otherwise the mime table decides.
+     */
+    internal fun resolveImportExtension(
+        displayName: String?,
+        mimeType: String?,
+    ): String {
+        val knownExtensions =
+            setOf(
+                "mp4",
+                "mov",
+                "m4v",
+                "mkv",
+                "webm",
+                "3gp",
+                "png",
+                "jpg",
+                "jpeg",
+                "webp",
+                "heic",
+                "heif",
+            )
+        val fromName =
+            displayName
+                ?.substringAfterLast('.', "")
+                ?.lowercase()
+                ?.takeIf { it in knownExtensions }
+        if (fromName != null) return fromName
+        return when (mimeType?.lowercase()) {
+            "video/x-matroska" -> "mkv"
+            "video/webm" -> "webm"
+            "video/3gpp" -> "3gp"
+            "video/quicktime" -> "mov"
+            "image/png" -> "png"
+            "image/jpeg" -> "jpg"
+            "image/webp" -> "webp"
+            "image/heic", "image/heif" -> "heic"
+            else -> "mp4"
         }
     }
 }

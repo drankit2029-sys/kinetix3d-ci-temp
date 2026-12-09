@@ -8,6 +8,12 @@ package com.kinetix3d.render
 interface SourceTexture {
     val textureId: Int
 
+    /** Display-oriented source width in pixels (post-rotation; 0 if unknown). */
+    val sourceWidth: Int get() = 0
+
+    /** Display-oriented source height in pixels (post-rotation; 0 if unknown). */
+    val sourceHeight: Int get() = 0
+
     /** True for `GL_TEXTURE_EXTERNAL_OES` sources (MediaCodec/SurfaceTexture). */
     val isExternal: Boolean get() = false
 

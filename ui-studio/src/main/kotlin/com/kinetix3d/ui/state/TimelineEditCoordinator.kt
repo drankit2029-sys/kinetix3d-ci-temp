@@ -10,6 +10,7 @@ import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
+import com.kinetix3d.model.AssetKind
 import com.kinetix3d.model.ClipNode
 import com.kinetix3d.model.KeyframeCurve
 import com.kinetix3d.model.MediaAssetDescriptor
@@ -17,6 +18,7 @@ import com.kinetix3d.model.NodeGraph
 import com.kinetix3d.model.ProjectEditor
 import com.kinetix3d.model.ProjectState
 import com.kinetix3d.model.TrackType
+import com.kinetix3d.model.TransformBlock
 import com.kinetix3d.model.TransientOverrideMap
 import com.kinetix3d.render.ClipTransformMath
 import com.kinetix3d.ui.CurveGraphBinding
@@ -266,12 +268,34 @@ class TimelineEditCoordinator(
         onPersist(updated, "audio detached")
     }
 
-    fun deleteClip(id: String) {
-        val updated = ProjectEditor.removeClip(demoState, id)
+    fun deleteClip(
+        id: String,
+        ripple: Boolean = false,
+        syncAllTracks: Boolean = false,
+    ) {
+        val updated =
+            if (ripple) {
+                ProjectEditor.rippleDelete(demoState, id, syncAllTracks = syncAllTracks)
+            } else {
+                ProjectEditor.removeClip(demoState, id)
+            }
         if (updated == demoState) return
         applyEdit(updated)
         selectedClipIdState.value = null
-        onClipDelete(updated, id)
+        if (ripple) {
+            onPersist(updated, "ripple deleted")
+        } else {
+            onClipDelete(updated, id)
+        }
+    }
+
+    /** Resets a clip's transform to identity [TransformBlock] in one undoable edit. */
+    fun resetClipTransform(clipId: String) {
+        if (clipId.isEmpty()) return
+        val updated = ProjectEditor.updateClipTransform(demoState, clipId) { TransformBlock() }
+        if (updated == demoState) return
+        applyEdit(updated)
+        onPersist(updated, "clip transform reset")
     }
 
     /** Cycles the selected clip through the composition's clip order. */
@@ -311,24 +335,32 @@ class TimelineEditCoordinator(
         onPersist(updated, "asset removed")
     }
 
+    /** TASK-008A §4: appends a `V<n>`/`A<n>` track (1 undoable edit + persist). */
+    fun addTrack(type: TrackType) {
+        val updated = ProjectEditor.addTrack(demoState, type)
+        if (updated == demoState) return
+        applyEdit(updated)
+        onPersist(updated, "track added")
+    }
+
     fun addAssetToTimeline(
         asset: MediaAssetDescriptor,
         playheadUs: Long,
     ) {
-        val composition = demoState.activeComposition()
-        val track =
-            composition.tracks.firstOrNull { it.trackId == "V1" && it.type == TrackType.VIDEO }
-                ?: composition.tracks.firstOrNull { it.type == TrackType.VIDEO }
-                ?: return
+        // TASK-008A §4: audio assets route to A1 (spilling A1->A2... on
+        // overlap); video/image route to V1 (spilling V1->V2...). Missing
+        // tracks are auto-created inside the same undoable transition.
+        val isAudio = asset.kind == AssetKind.AUDIO
         val duration = if (asset.durationUs > 0L) minOf(asset.durationUs, 5_000_000L) else 3_000_000L
         val updated =
-            ProjectEditor.addClip(
+            ProjectEditor.addClipNonOverlapping(
                 state = demoState,
-                trackId = track.trackId,
+                preferredTrackId = if (isAudio) "A1" else "V1",
                 startUs = playheadUs,
                 durationUs = duration,
                 sourceInUs = 0L,
                 assetId = asset.assetId,
+                isAudio = isAudio,
             )
         if (updated == demoState) return
         applyEdit(updated)
@@ -339,24 +371,22 @@ class TimelineEditCoordinator(
         playheadUs: Long,
         activeMediaPath: String?,
     ) {
-        val composition = demoState.activeComposition()
-        val track =
-            composition.tracks.firstOrNull { it.trackId == "V2" && it.type == TrackType.VIDEO }
-                ?: composition.tracks.firstOrNull { it.type == TrackType.VIDEO }
-                ?: return
         val path = activeMediaPath ?: return
         val assetId =
             demoState.mediaPool.values
                 .firstOrNull { it.uri == path }
                 ?.assetId ?: path
+        // TASK-008A §4: overlays prefer V2 and spill V2->V3... on overlap
+        // (auto-creating the track in the same undoable transition).
         val updated =
-            ProjectEditor.addClip(
+            ProjectEditor.addClipNonOverlapping(
                 state = demoState,
-                trackId = track.trackId,
+                preferredTrackId = "V2",
                 startUs = playheadUs,
                 durationUs = 3_000_000L,
                 sourceInUs = 500_000L,
                 assetId = assetId,
+                isAudio = false,
             )
         if (updated == demoState) return
         applyEdit(updated)

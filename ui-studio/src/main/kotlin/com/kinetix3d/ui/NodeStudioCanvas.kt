@@ -51,6 +51,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.input.pointer.PointerEvent
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.PointerInputChange
@@ -59,11 +60,12 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.TextMeasurer
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -192,6 +194,18 @@ private data class NodeGeom(
 )
 
 /**
+ * Pre-measured text layouts for every string drawn inside the node Canvas, so
+ * no text measurement ever happens on a draw frame (TASK-007I-B §1.5).
+ */
+private data class NodeStudioTextCache(
+    val nodeTitles: Map<String, TextLayoutResult>,
+    val fxEnabled: TextLayoutResult,
+    val fxDisabled: TextLayoutResult,
+    val socketBadges: Map<Pair<String, Long>, TextLayoutResult>,
+    val socketNames: Map<String, TextLayoutResult>,
+)
+
+/**
  * Obsidian Node Studio canvas.
  *
  * @param graph node graph (nodes positioned by [com.kinetix3d.model.GraphNode.canvasPosition] world units)
@@ -255,6 +269,67 @@ fun NodeStudioCanvas(
     val spliceThresholdPx = with(density) { SPLICE_THRESHOLD_DP.dp.toPx() }
     val controlPx = with(density) { max(minTouchDp, CONTROL_DRAW_DP).dp.toPx() }
     val nodeWidthWorld = NODE_WIDTH_DP * densityPx
+
+    // Pre-measure every Canvas text layout outside the draw phase (TASK-007I-B
+    // §1.5): the drag-free geometries supply display names + socket specs, so
+    // pan/zoom/drag frames never call measure again.
+    val nodeGeoms =
+        remember(graph, densityPx, nodeWidthWorld) {
+            graph.nodes.keys.mapNotNull { nodeId ->
+                drawNodeGeom(graph, nodeId, NodeDragState(), densityPx, nodeWidthWorld)
+            }
+        }
+    val textCache =
+        remember(nodeGeoms, textMeasurer) {
+            val titleStyle =
+                TextStyle(color = KinetixOnCyan, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+            val fxEnabledStyle =
+                TextStyle(color = KinetixCyan, fontSize = 9.sp, fontWeight = FontWeight.Bold)
+            val fxDisabledStyle =
+                TextStyle(color = InkMuted, fontSize = 9.sp, fontWeight = FontWeight.Bold)
+            val socketNameStyle = TextStyle(color = InkSecondary, fontSize = 8.sp)
+            val titles = LinkedHashMap<String, TextLayoutResult>()
+            val badges = LinkedHashMap<Pair<String, Long>, TextLayoutResult>()
+            val names = LinkedHashMap<String, TextLayoutResult>()
+            nodeGeoms.forEach { geom ->
+                if (geom.displayName !in titles) {
+                    titles[geom.displayName] =
+                        textMeasurer.measure(
+                            text = geom.displayName,
+                            style = titleStyle,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                }
+                (geom.inputs + geom.outputs).forEach { spec ->
+                    val badge = NodeStudioMath.socketBadgeFor(spec.dataType)
+                    val badgeKey = badge.letter to badge.argb
+                    if (badgeKey !in badges) {
+                        badges[badgeKey] =
+                            textMeasurer.measure(
+                                text = badge.letter,
+                                style =
+                                    TextStyle(
+                                        color = Color(badge.argb),
+                                        fontSize = 9.sp,
+                                        fontWeight = FontWeight.Bold,
+                                    ),
+                            )
+                    }
+                    if (spec.name !in names) {
+                        names[spec.name] =
+                            textMeasurer.measure(text = spec.name, style = socketNameStyle)
+                    }
+                }
+            }
+            NodeStudioTextCache(
+                nodeTitles = titles,
+                fxEnabled = textMeasurer.measure(text = "fx", style = fxEnabledStyle),
+                fxDisabled = textMeasurer.measure(text = "fx", style = fxDisabledStyle),
+                socketBadges = badges,
+                socketNames = names,
+            )
+        }
 
     Box(
         modifier =
@@ -787,7 +862,7 @@ fun NodeStudioCanvas(
                     z = z,
                     densityPx = densityPx,
                     socketRadiusWorld = socketRadiusWorld,
-                    textMeasurer = textMeasurer,
+                    textCache = textCache,
                 )
             }
         }
@@ -962,7 +1037,7 @@ private fun DrawScope.drawNode(
     z: Float,
     densityPx: Float,
     socketRadiusWorld: Float,
-    textMeasurer: TextMeasurer,
+    textCache: NodeStudioTextCache,
 ) {
     val w = geom.widthWorld * z
     val h = geom.heightWorld * z
@@ -1015,15 +1090,22 @@ private fun DrawScope.drawNode(
             style = Stroke(width = 2f * densityPx),
         )
     }
-    // title
-    drawText(
-        textMeasurer = textMeasurer,
-        text = geom.displayName,
-        topLeft = Offset(topLeft.x + 8f * densityPx * z, topLeft.y + 8f * densityPx * z),
-        style = TextStyle(color = KinetixOnCyan, fontSize = 11.sp, fontWeight = FontWeight.SemiBold),
-        size = Size(max(0f, w - 96f * densityPx * z), headerH),
-        maxLines = 1,
-    )
+    // title (pre-measured; clip to the zoom-scaled header width, never re-measure)
+    textCache.nodeTitles[geom.displayName]?.let { titleLayout ->
+        val titleLeft = topLeft.x + 8f * densityPx * z
+        val titleTop = topLeft.y + 8f * densityPx * z
+        clipRect(
+            left = titleLeft,
+            top = titleTop,
+            right = titleLeft + max(0f, w - 96f * densityPx * z),
+            bottom = titleTop + headerH,
+        ) {
+            drawText(
+                textLayoutResult = titleLayout,
+                topLeft = Offset(titleLeft, titleTop),
+            )
+        }
+    }
     // bypass + delete controls (Obsidian-drawn; >=24.dp floor hit targets in gesture layer)
     val controlDraw = CONTROL_DRAW_DP * densityPx * z
     val controlTop = topLeft.y + 4f * densityPx * z
@@ -1036,20 +1118,20 @@ private fun DrawScope.drawNode(
         controlDraw,
         densityPx,
         if (geom.enabled) KinetixCyan else InkMuted,
-        textMeasurer,
+        if (geom.enabled) textCache.fxEnabled else textCache.fxDisabled,
     )
     // sockets + accessible single-letter badges
     geom.inputs.forEachIndexed {
         index,
         spec,
         ->
-        drawSocket(geom, false, index, spec, topLeft, z, densityPx, socketRadiusWorld, textMeasurer)
+        drawSocket(geom, false, index, spec, topLeft, z, densityPx, socketRadiusWorld, textCache)
     }
     geom.outputs.forEachIndexed {
         index,
         spec,
         ->
-        drawSocket(geom, true, index, spec, topLeft, z, densityPx, socketRadiusWorld, textMeasurer)
+        drawSocket(geom, true, index, spec, topLeft, z, densityPx, socketRadiusWorld, textCache)
     }
 }
 
@@ -1098,7 +1180,7 @@ private fun DrawScope.drawBypassGlyph(
     size: Float,
     densityPx: Float,
     color: Color,
-    textMeasurer: TextMeasurer,
+    textLayoutResult: TextLayoutResult,
 ) {
     drawRoundRect(
         color = ObsidianPanel,
@@ -1116,10 +1198,8 @@ private fun DrawScope.drawBypassGlyph(
         style = Stroke(width = 1.5f * densityPx),
     )
     drawText(
-        textMeasurer = textMeasurer,
-        text = "fx",
+        textLayoutResult = textLayoutResult,
         topLeft = Offset(left + size * 0.14f, top + size * 0.12f),
-        style = TextStyle(color = color, fontSize = 9.sp, fontWeight = FontWeight.Bold),
     )
 }
 
@@ -1133,7 +1213,7 @@ private fun DrawScope.drawSocket(
     z: Float,
     densityPx: Float,
     socketRadiusWorld: Float,
-    textMeasurer: TextMeasurer,
+    textCache: NodeStudioTextCache,
 ) {
     val socketWorld = drawSocketWorld(geom, isOutput, index, densityPx)
     val rel = Offset(socketWorld.x - geom.topLeftWorld.x, socketWorld.y - geom.topLeftWorld.y)
@@ -1158,12 +1238,12 @@ private fun DrawScope.drawSocket(
         cornerRadius =
             CornerRadius(3f * densityPx, 3f * densityPx),
     )
-    drawText(
-        textMeasurer = textMeasurer,
-        text = badge.letter,
-        topLeft = Offset(badgeOffset.x + badgeSize * 0.18f, badgeOffset.y + badgeSize * 0.05f),
-        style = TextStyle(color = color, fontSize = 9.sp, fontWeight = FontWeight.Bold),
-    )
+    textCache.socketBadges[badge.letter to badge.argb]?.let { badgeLayout ->
+        drawText(
+            textLayoutResult = badgeLayout,
+            topLeft = Offset(badgeOffset.x + badgeSize * 0.18f, badgeOffset.y + badgeSize * 0.05f),
+        )
+    }
     // socket name (accessibility + clarity)
     val nameOffset =
         if (isOutput) {
@@ -1171,12 +1251,12 @@ private fun DrawScope.drawSocket(
         } else {
             Offset(screenCenter.x + radius + 4f, screenCenter.y - 5f * densityPx)
         }
-    drawText(
-        textMeasurer = textMeasurer,
-        text = spec.name,
-        topLeft = nameOffset,
-        style = TextStyle(color = InkSecondary, fontSize = 8.sp),
-    )
+    textCache.socketNames[spec.name]?.let { nameLayout ->
+        drawText(
+            textLayoutResult = nameLayout,
+            topLeft = nameOffset,
+        )
+    }
     if (!isOutput && geom.connectedInputs.contains(spec.name)) {
         drawCircle(
             color = ObsidianHairline,

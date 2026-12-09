@@ -2,42 +2,239 @@
  * Kinetix3D Studio — :ui-studio
  * Zero-permission cold-start starter template gallery (TASK-007H).
  *
- * Hosted in ObsidianBottomSheet with a scrollable column (foldable/compact/
- * tablet-safe) and >= 44.dp 1-tap actions. Reads zero playhead state, so
- * opening or scrolling the gallery never recomposes the studio root
- * (KinetixRecomp == 0 invariant).
+ * TASK-007I-E §1: zero-recomposition leaf hosted directly in
+ * KinetixStudioApp's root Box (NOT inside StudioDialogHost). The caller
+ * passes `visibleState = holder.showStarterTemplatesState` (the
+ * State<Boolean> itself, never `.value`), so toggling visibility never
+ * recomposes StudioDialogHost or KinetixStudioApp. Visibility is read
+ * only for the animateFloatAsState target / BackHandler enablement in
+ * this leaf scope, and inside placement-phase layout / draw-phase
+ * graphicsLayer blocks — never to conditionally attach modifiers.
+ * The outer Box sits at a constant zIndex(30f); when hidden it is
+ * placement-phase parked at y = 100_000 (offscreen, zero hit-testing,
+ * zero modifier-node teardown/recreation) with alpha = progress.
+ * The 6 template cards live in a stateless
+ * [StarterTemplateCardsContent] invoked through a remembered lambda,
+ * so they compose once at startup and never recompose on open/close;
+ * the scrim click and every Use Template button guard on
+ * `visibleState.value` inside their callbacks. Reads zero playhead
+ * state, so KinetixRecomp == 0.
+ *
+ * TASK-008A §0.5 DisplayList startup pre-warm: a non-delegated
+ * `warmedState` flips to true after 2 idle frames at app launch. While
+ * unwarmed (and hidden with zero progress) the sheet is placed at
+ * (0, 0) with alpha 0.001f so RenderThread/Skia records and uploads all
+ * 6 card display lists + glyph atlases at launch, NEVER during t1;
+ * the pre-warm is non-interactive (the sheet pointer loop consumes
+ * only while visible). After warming it parks at y = 100_000 with
+ * alpha = progressState.value (0f) exactly as before.
  */
 
 package com.kinetix3d.ui
 
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
 import com.kinetix3d.model.StarterTemplate
 import com.kinetix3d.model.StarterTemplateCatalog
 import com.kinetix3d.ui.theme.InkPrimary
 import com.kinetix3d.ui.theme.InkSecondary
 import com.kinetix3d.ui.theme.KinetixCyan
 import com.kinetix3d.ui.theme.KinetixOnCyan
-import com.kinetix3d.ui.theme.ObsidianBottomSheet
 import com.kinetix3d.ui.theme.ObsidianCard
+import com.kinetix3d.ui.theme.ObsidianHairline
+import com.kinetix3d.ui.theme.ObsidianPanel
 import com.kinetix3d.ui.theme.ObsidianPillBadge
 
+@Composable
+fun StarterTemplateGallerySheet(
+    visibleState: State<Boolean>,
+    templates: List<StarterTemplate> = StarterTemplateCatalog.ALL,
+    onSelectTemplate: (StarterTemplate) -> Unit,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val progressState =
+        animateFloatAsState(
+            targetValue = if (visibleState.value) 1f else 0f,
+            animationSpec = tween(durationMillis = 350),
+            label = "starterSheet",
+        )
+    // TASK-008A §0.5: 2-frame idle startup pre-warm (never read in the
+    // composition body; reads live only in the layout/graphicsLayer
+    // phases below), so the first on-screen draw at t1 has every card
+    // display list + glyph atlas already hot in RenderThread.
+    val warmedState = remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        withFrameNanos {}
+        withFrameNanos {}
+        warmedState.value = true
+    }
+    BackHandler(enabled = visibleState.value) { onDismiss() }
+
+    // Guarded, identity-stable callbacks: the cards never see a visibility
+    // parameter, so open/close cannot recompose them (guard reads live
+    // state at click time, when the sheet is offscreen/hidden = no-op).
+    val guardedOnSelect: (StarterTemplate) -> Unit =
+        remember(onSelectTemplate, visibleState) {
+            { template: StarterTemplate ->
+                if (visibleState.value) {
+                    onSelectTemplate(template)
+                }
+            }
+        }
+    // Remembered content lambda: same instance on every leaf recomposition,
+    // so the pre-composed cards are invoked from the existing slot and
+    // never recompose on open/close.
+    val cardsContent: @Composable () -> Unit =
+        remember(templates, guardedOnSelect) {
+            { StarterTemplateCardsContent(templates, guardedOnSelect) }
+        }
+
+    Box(
+        modifier =
+            modifier
+                .fillMaxSize()
+                .zIndex(30f)
+                .layout { measurable, constraints ->
+                    val placeable = measurable.measure(constraints)
+                    layout(placeable.width, placeable.height) {
+                        placeable.placeRelative(
+                            0,
+                            if (visibleState.value || progressState.value > 0f || !warmedState.value) 0 else 100_000,
+                        )
+                    }
+                }.graphicsLayer {
+                    alpha =
+                        if (!warmedState.value && !visibleState.value && progressState.value == 0f) {
+                            0.001f
+                        } else {
+                            progressState.value
+                        }
+                    compositingStrategy = CompositingStrategy.ModulateAlpha
+                },
+    ) {
+        // Constant scrim: always attached (no conditional clickable node);
+        // hidden state is unreachable via the offscreen placement above,
+        // and the guard makes any stray click a no-op.
+        Box(
+            modifier =
+                Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.62f))
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                    ) {
+                        if (visibleState.value) {
+                            onDismiss()
+                        }
+                    },
+        )
+        Column(
+            modifier =
+                Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .graphicsLayer { translationY = (1f - progressState.value) * 96.dp.toPx() }
+                    .background(ObsidianPanel, RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp))
+                    .navigationBarsPadding()
+                    // Constant pointer consumption (no visibility-conditional
+                    // modifier node): children (scroll, Use Template buttons)
+                    // handle events first in the Main pass, then this loop
+                    // consumes whatever reaches the Final pass so touches
+                    // inside the open sheet never bleed through. While the
+                    // sheet is hidden (incl. the 2-frame 0.001f startup
+                    // pre-warm) NOTHING is consumed: the pre-warm is
+                    // completely invisible and non-interactive.
+                    .pointerInput(Unit) {
+                        awaitPointerEventScope {
+                            while (true) {
+                                val event = awaitPointerEvent(PointerEventPass.Final)
+                                if (visibleState.value) {
+                                    event.changes.forEach { it.consume() }
+                                }
+                            }
+                        }
+                    }.padding(horizontal = 16.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Box(
+                modifier =
+                    Modifier
+                        .align(Alignment.CenterHorizontally)
+                        .padding(top = 10.dp, bottom = 6.dp)
+                        .width(36.dp)
+                        .height(4.dp)
+                        .background(ObsidianHairline, RoundedCornerShape(2.dp)),
+            )
+            Text(
+                text = "Starter Templates",
+                color = InkPrimary,
+                fontWeight = FontWeight.SemiBold,
+            )
+            Column(
+                modifier =
+                    Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 480.dp)
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 4.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                cardsContent()
+            }
+            Spacer(Modifier.height(16.dp))
+        }
+    }
+}
+
+/**
+ * Source-compatible Boolean overload: wraps the plain value in an updated
+ * State so existing callers keep working. Reads [visible] only inside the
+ * updated-state holder, never in the leaf cards.
+ */
 @Composable
 fun StarterTemplateGallerySheet(
     visible: Boolean,
@@ -46,69 +243,75 @@ fun StarterTemplateGallerySheet(
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    ObsidianBottomSheet(
-        show = visible,
+    val visibleState = rememberUpdatedState(visible)
+    StarterTemplateGallerySheet(
+        visibleState = visibleState,
+        templates = templates,
+        onSelectTemplate = onSelectTemplate,
         onDismiss = onDismiss,
-        title = "Starter Templates",
-    ) {
-        Column(
-            modifier =
-                modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 4.dp)
-                    .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
+        modifier = modifier,
+    )
+}
+
+/**
+ * Stateless pre-composed template cards (never a LazyColumn). Has zero
+ * visibility parameter: it composes once at startup and is never
+ * recomposed on open/close. [onSelect] is the guarded callback from the
+ * sheet, which no-ops while hidden.
+ */
+@Composable
+private fun StarterTemplateCardsContent(
+    templates: List<StarterTemplate>,
+    onSelect: (StarterTemplate) -> Unit,
+) {
+    Text(
+        text = "No permissions needed — pick a look and make it yours.",
+        color = InkSecondary,
+        fontSize = 12.sp,
+    )
+    templates.forEach { template ->
+        ObsidianCard(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                ObsidianPillBadge(text = template.aspectLabel)
+                ObsidianPillBadge(text = template.category)
+                Spacer(Modifier.weight(1f))
+                Text(
+                    text = starterTemplateDurationLabel(template.durationUs),
+                    color = InkSecondary,
+                    fontSize = 11.sp,
+                )
+            }
             Text(
-                text = "No permissions needed — pick a look and make it yours.",
+                text = template.name,
+                color = InkPrimary,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+            Text(
+                text = template.description,
                 color = InkSecondary,
                 fontSize = 12.sp,
             )
-            templates.forEach { template ->
-                ObsidianCard(modifier = Modifier.fillMaxWidth()) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        ObsidianPillBadge(text = template.aspectLabel)
-                        ObsidianPillBadge(text = template.category)
-                        Spacer(Modifier.weight(1f))
-                        Text(
-                            text = starterTemplateDurationLabel(template.durationUs),
-                            color = InkSecondary,
-                            fontSize = 11.sp,
-                        )
-                    }
-                    Text(
-                        text = template.name,
-                        color = InkPrimary,
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    Text(
-                        text = template.description,
-                        color = InkSecondary,
-                        fontSize = 12.sp,
-                    )
-                    Button(
-                        onClick = { onSelectTemplate(template) },
-                        modifier =
-                            Modifier
-                                .fillMaxWidth()
-                                .defaultMinSize(minHeight = 44.dp),
-                        colors =
-                            ButtonDefaults.buttonColors(
-                                containerColor = KinetixCyan,
-                                contentColor = KinetixOnCyan,
-                            ),
-                    ) {
-                        Text(
-                            text = "Use Template",
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                    }
-                }
+            Button(
+                onClick = { onSelect(template) },
+                modifier =
+                    Modifier
+                        .fillMaxWidth()
+                        .defaultMinSize(minHeight = 44.dp),
+                colors =
+                    ButtonDefaults.buttonColors(
+                        containerColor = KinetixCyan,
+                        contentColor = KinetixOnCyan,
+                    ),
+            ) {
+                Text(
+                    text = "Use Template",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
             }
         }
     }

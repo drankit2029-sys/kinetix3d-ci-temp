@@ -12,6 +12,12 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateRotation
+import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -24,6 +30,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
@@ -44,6 +52,8 @@ import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
@@ -56,6 +66,8 @@ import com.kinetix3d.media.DecoderPool
 import com.kinetix3d.model.DeviceCapabilityProfile
 import com.kinetix3d.model.NodeGraph
 import com.kinetix3d.model.Stage3DAndSimSchemas
+import com.kinetix3d.model.TransformBlock
+import com.kinetix3d.model.TransientOverrideMap
 import com.kinetix3d.model.displayName
 import com.kinetix3d.render.KinetixRenderView
 import com.kinetix3d.render.LoupeSpec
@@ -75,9 +87,21 @@ import com.kinetix3d.ui.theme.ObsidianSegmentedBar
 import com.kinetix3d.ui.theme.PreviewTelemetryPill
 import com.kinetix3d.ui.theme.StudioIcons
 import com.kinetix3d.ui.theme.sanitizeTelemetryDisplayName
+import kotlinx.coroutines.flow.distinctUntilChanged
 import java.io.File
 import java.util.Locale
 import kotlin.math.roundToInt
+
+/**
+ * TASK-008A §2 pure loupe gate: the offset loupe may activate ONLY while the
+ * POLYGON_PEN viewport overlay owns the preview AND the pointer is pressed.
+ * Plain preview taps in NONE / VIEWER_SPLIT / STAGE_3D_CAMERA modes must
+ * never activate the loupe (kills the stray oversized blue circle on tap).
+ */
+internal fun shouldActivateLoupe(
+    mode: ViewportOverlayMode,
+    pressed: Boolean,
+): Boolean = mode == ViewportOverlayMode.POLYGON_PEN && pressed
 
 /** Layer-1 + Layer-2 preview surface with 0x0 parking and exclusive overlays. */
 @Composable
@@ -109,7 +133,7 @@ internal fun StudioPreviewPane(
 internal fun StudioViewportContainer(
     holder: StudioStateHolder,
     decoderPool: DecoderPool?,
-    activeSourcePath: String?,
+    activeSourcePathProvider: () -> String?,
     activeCompareNodeId: String?,
     effectiveNodeGraph: NodeGraph,
     mediaError: String?,
@@ -117,7 +141,16 @@ internal fun StudioViewportContainer(
     onRegisterRenderView: (KinetixRenderView) -> Unit,
     onRelinkMedia: () -> Unit = {},
     onClearBrokenSource: () -> Unit = {},
+    activeClipIdProvider: () -> String? = {
+        holder.timeline.demoState
+            .activeComposition()
+            .clips.keys
+            .firstOrNull()
+    },
 ) {
+    // Leaf read (TASK-007I-C §1.2): the root passes a provider so playhead-
+    // derived path changes never recompose KinetixStudioApp.
+    val activeSourcePath = activeSourcePathProvider()
     val previewVisibleState = holder.previewVisibleState
     val previewBoundsState = holder.previewBoundsState
     val previewFullscreen = holder.previewFullscreenState.value
@@ -131,6 +164,14 @@ internal fun StudioViewportContainer(
     val previewAxisLock = holder.previewAxisLockState.value
     val transientMutationManager = holder.nodeGraph.transientMutationManager
     val stage3DCameraAccumulator = holder.nodeGraph.stage3DCameraAccumulator
+    // TASK-008A §2: latest POLYGON_PEN enablement for the pointer observer
+    // below (plain taps outside POLYGON_PEN must never raise the loupe).
+    val currentPolygonPenEnabled by rememberUpdatedState(polygonPenEnabled)
+    val currentViewportOverlayMode by rememberUpdatedState(viewportOverlayMode)
+    val currentActiveClipIdProvider by rememberUpdatedState(activeClipIdProvider)
+    LaunchedEffect(polygonPenEnabled) {
+        if (!polygonPenEnabled) holder.loupeActiveState.value = false
+    }
 
     // Layer 1: single permanently mounted preview surface (no recomposition on bounds updates)
     Box(
@@ -166,7 +207,9 @@ internal fun StudioViewportContainer(
                         androidx.compose.ui.geometry
                             .Size(size.width.toFloat(), size.height.toFloat())
                 }.pointerInput(Unit) {
-                    // non-consuming observer: drive offset-loupe anchor without stealing touch
+                    // non-consuming observer: drive offset-loupe anchor without stealing touch.
+                    // TASK-008A §2: loupeActive is gated strictly to POLYGON_PEN —
+                    // default/split/stage3d preview taps clear it (never raise LoupeSpec).
                     awaitPointerEventScope {
                         while (true) {
                             val event = awaitPointerEvent()
@@ -174,7 +217,9 @@ internal fun StudioViewportContainer(
                             when (event.type) {
                                 PointerEventType.Press, PointerEventType.Move -> {
                                     holder.loupeAnchorPxState.value = change.position
-                                    holder.loupeActiveState.value = change.pressed
+                                    holder.loupeActiveState.value =
+                                        shouldActivateLoupe(currentViewportOverlayMode, change.pressed) &&
+                                        currentPolygonPenEnabled
                                 }
 
                                 PointerEventType.Release -> {
@@ -372,14 +417,17 @@ internal fun StudioViewportContainer(
                 },
             )
         }
+        // TASK-008A §2: no matchParentSize (it inflated the 110.dp loupe to a
+        // stray oversized circle); the overlay's own .offset{}.size(diameterDp)
+        // now measures cleanly at 110.dp x 110.dp and tracks the finger.
         OffsetLoupeOverlay(
             anchorXPx = loupeAnchorPx.x,
             anchorYPx = loupeAnchorPx.y,
             containerWidthPx = loupeContainerSize.width,
             containerHeightPx = loupeContainerSize.height,
-            modifier = Modifier.matchParentSize(),
-            visible = loupeActive && !viewerSplitEnabled && previewVisibleState.value,
-            active = loupeActive && !viewerSplitEnabled,
+            modifier = Modifier,
+            visible = polygonPenEnabled && loupeActive && !viewerSplitEnabled && previewVisibleState.value,
+            active = polygonPenEnabled && loupeActive && !viewerSplitEnabled,
             onLoupeStateChanged = { loupeState ->
                 holder.renderViewState.value?.setLoupeSpec(
                     LoupeSpec(
@@ -415,6 +463,95 @@ internal fun StudioViewportContainer(
                     // imperative forward; KinetixRecomp==0
                     holder.renderViewState.value?.setViewerSplit(activeCompareNodeId, fraction)
                 },
+            )
+        }
+        if (viewportOverlayMode == ViewportOverlayMode.NONE &&
+            !previewFullscreen &&
+            previewVisibleState.value &&
+            !imeVisible &&
+            activeSourcePath != null &&
+            mediaError == null
+        ) {
+            Box(
+                modifier =
+                    Modifier
+                        .matchParentSize()
+                        .pointerInput(Unit) {
+                            awaitEachGesture {
+                                val down = awaitFirstDown(requireUnconsumed = false)
+                                val downPos = down.position
+                                val downTimeMs = down.uptimeMillis
+                                var lastEventTimeMs = downTimeMs
+                                var transformed = false
+                                var maxPointers = 1
+                                var releasedCleanly = false
+                                var transforming = false
+                                val clipId = holder.selectedClipIdState.value ?: currentActiveClipIdProvider() ?: ""
+                                val initialBlock =
+                                    holder.timeline.demoState
+                                        .activeComposition()
+                                        .clips[clipId]
+                                        ?.transform ?: TransformBlock()
+                                var state = PreviewCanvasTransformMath.fromTransformBlock(initialBlock)
+                                try {
+                                    while (true) {
+                                        val event = awaitPointerEvent()
+                                        lastEventTimeMs =
+                                            event.changes.maxOfOrNull { it.uptimeMillis } ?: lastEventTimeMs
+                                        maxPointers = maxOf(maxPointers, event.changes.count { it.pressed })
+                                        val firstPos = event.changes.firstOrNull()?.position
+                                        if (maxPointers >= 2 ||
+                                            (
+                                                firstPos != null &&
+                                                    (firstPos - downPos).getDistance() > viewConfiguration.touchSlop
+                                            )
+                                        ) {
+                                            transforming = true
+                                        }
+                                        if (transforming && clipId.isNotEmpty()) {
+                                            transformed = true
+                                            val pan = event.calculatePan()
+                                            val zoom = event.calculateZoom()
+                                            val rot = event.calculateRotation()
+                                            event.changes.forEach { it.consume() }
+                                            val result =
+                                                PreviewCanvasTransformMath.applyGestureDelta(
+                                                    state,
+                                                    pan.x,
+                                                    pan.y,
+                                                    zoom,
+                                                    rot,
+                                                    size.width.toFloat(),
+                                                    size.height.toFloat(),
+                                                )
+                                            state = result.state
+                                            if (holder.previewAxisLockState.value != result.axisLock) {
+                                                holder.previewAxisLockState.value = result.axisLock
+                                            }
+                                            transientMutationManager.setBatch(
+                                                PreviewCanvasTransformMath.toOverrideMap(clipId, state),
+                                            )
+                                            holder.renderViewState.value?.setTransientOverrides(
+                                                transientMutationManager.snapshot(),
+                                            )
+                                        }
+                                        if (event.changes.none { it.pressed }) break
+                                    }
+                                    releasedCleanly = true
+                                } finally {
+                                    holder.previewAxisLockState.value = AxisLock.NONE
+                                    if (transformed && clipId.isNotEmpty()) {
+                                        val committed = TransientOverrideMap.of(transientMutationManager.commit())
+                                        holder.timeline.updateClipTransform(clipId, committed)
+                                        holder.renderViewState.value?.setTransientOverrides(TransientOverrideMap.EMPTY)
+                                    } else if (releasedCleanly && !transformed && maxPointers == 1 &&
+                                        (lastEventTimeMs - downTimeMs) < 300L
+                                    ) {
+                                        holder.playback.isPlayingState.value = !holder.playback.isPlayingState.value
+                                    }
+                                }
+                            }
+                        },
             )
         }
         if (!previewFullscreen && previewVisibleState.value) {
@@ -579,13 +716,24 @@ internal fun StudioTopBar(
     minTouchTarget: Dp,
 ) {
     val timeline = holder.timeline
+    val isCompactPortrait = layoutMode == StudioLayoutMode.COMPACT_PORTRAIT
     Row(
-        modifier = modifier.fillMaxWidth().padding(horizontal = 10.dp),
+        modifier =
+            modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp)
+                .then(
+                    if (isCompactPortrait) {
+                        Modifier.horizontalScroll(rememberScrollState())
+                    } else {
+                        Modifier
+                    },
+                ),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         Row(
-            modifier = Modifier.weight(1f),
+            modifier = if (isCompactPortrait) Modifier else Modifier.weight(1f),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
@@ -646,7 +794,12 @@ internal fun StudioTopBar(
             )
         }
         // Phase 5D: TIMELINE <-> NODE_STUDIO workspace toggle (clock stays hoisted)
+        // TASK-007I-D portrait crash guard: the segmented bar contains its own
+        // horizontalScroll; inside the scrollable portrait top bar it would
+        // otherwise be measured with infinite width (IllegalStateException on
+        // device). A bounded width keeps its natural ~188.dp size finite.
         ObsidianSegmentedBar(
+            modifier = if (isCompactPortrait) Modifier.widthIn(max = 200.dp) else Modifier,
             items = listOf("Timeline", "Node Studio"),
             selectedIndex =
                 if (holder.workspaceModeState.value == StudioWorkspaceMode.NODE_STUDIO) {
@@ -702,10 +855,13 @@ internal fun StudioTopBar(
 internal fun StudioTelemetryBar(
     modifier: Modifier,
     holder: StudioStateHolder,
-    originalSourcePath: String?,
-    activeSourcePath: String?,
+    originalSourcePathProvider: () -> String?,
+    activeSourcePathProvider: () -> String?,
     minTouchTarget: Dp,
 ) {
+    // Leaf reads (TASK-007I-C §1.2): providers keep the root recomposition-free.
+    val originalSourcePath = originalSourcePathProvider()
+    val activeSourcePath = activeSourcePathProvider()
     val renderStatsState = holder.renderStatsState
     Row(
         modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
@@ -736,6 +892,33 @@ internal fun StudioTelemetryBar(
             modifier = Modifier.weight(1f, fill = false),
         )
         Spacer(Modifier.weight(1f))
+        val currentPreset = CanvasAspectPreset.fromDimensions(demoState.settings.width, demoState.settings.height)
+        Box(
+            modifier =
+                Modifier
+                    .defaultMinSize(minWidth = 44.dp, minHeight = 44.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(ObsidianElevated, RoundedCornerShape(999.dp))
+                    .border(1.dp, ObsidianHairline, RoundedCornerShape(999.dp))
+                    .semantics { contentDescription = "Canvas aspect ratio ${currentPreset.label}" }
+                    .clickable(role = Role.Button) {
+                        val settings = holder.timeline.demoState.settings
+                        val next =
+                            CanvasAspectPreset.nextPreset(
+                                CanvasAspectPreset.fromDimensions(settings.width, settings.height),
+                            )
+                        holder.timeline.applySettings(next.width, next.height, settings.fps)
+                    }.padding(horizontal = 10.dp, vertical = 6.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = currentPreset.label,
+                color = InkPrimary,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+            )
+        }
         // Phase 7A: compact safe-zone preset toggle pill (>= 44.dp Obsidian).
         Box(
             modifier =
@@ -777,6 +960,13 @@ private data class PlaybackPushState(
     val playing: Boolean,
 )
 
+/** Overlay-source snapshot pushed to the render view (TASK-007I-C §1.2). */
+private data class OverlaySourcePushState(
+    val compositeSelected: Boolean,
+    val hasOverlayClip: Boolean,
+    val overlaySourcePath: String?,
+)
+
 /**
  * Render-view wiring effects (GLSL diagnostics, project/playback push). Extracted
  * verbatim from KinetixStudioApp so the root stays a thin composition.
@@ -788,17 +978,21 @@ internal fun StudioRenderViewEffects(
     effectiveNodeGraph: NodeGraph,
     previewScale: Float,
     activeCompareNodeId: String?,
-    activeSourcePath: String?,
-    overlayClip: TimelineClipUi?,
-    overlaySourcePath: String?,
+    activeSourcePathProvider: () -> String?,
+    overlayClipProvider: () -> TimelineClipUi?,
+    overlaySourcePathProvider: () -> String?,
 ) {
     val renderView = holder.renderViewState.value
     val playheadUsState = holder.playheadUsState
     val splitFractionState = holder.splitFractionState
-    val selectedEffects = holder.nodeGraph.selectedEffectsState.value
     val onionSkinEnabled = holder.onionSkinEnabledState.value
-    val currentOverlayClip by rememberUpdatedState(overlayClip)
-    val currentIsPlaying by rememberUpdatedState(holder.playback.isPlayingState.value)
+    // TASK-007I-C §1.2: providers are read ONLY inside snapshotFlow collectors
+    // below (setSourcePath / setOverlaySourcePath / setPlaybackState), never
+    // in this composable's body, so playhead-derived changes cannot
+    // recompose the studio root.
+    val currentActiveSourcePathProvider by rememberUpdatedState(activeSourcePathProvider)
+    val currentOverlayClipProvider by rememberUpdatedState(overlayClipProvider)
+    val currentOverlaySourcePathProvider by rememberUpdatedState(overlaySourcePathProvider)
 
     LaunchedEffect(renderView) {
         val view = renderView ?: return@LaunchedEffect
@@ -825,32 +1019,42 @@ internal fun StudioRenderViewEffects(
             splitFraction = splitFractionState.floatValue,
         )
     }
-    LaunchedEffect(renderView, activeSourcePath) {
+    LaunchedEffect(renderView) {
         val view = renderView ?: return@LaunchedEffect
-        view.setSourcePath(activeSourcePath)
+        snapshotFlow { currentActiveSourcePathProvider() }.distinctUntilChanged().collect { path ->
+            view.setSourcePath(path)
+        }
     }
     LaunchedEffect(renderView, onionSkinEnabled) {
         renderView?.setOnionSkinConfig(OnionSkinConfig(enabled = onionSkinEnabled))
     }
-    LaunchedEffect(renderView, selectedEffects, overlayClip, overlaySourcePath) {
+    LaunchedEffect(renderView) {
         val view = renderView ?: return@LaunchedEffect
-        view.setOverlaySourcePath(
-            if (selectedEffects == listOf("composite") && overlayClip != null) {
-                overlaySourcePath
-            } else {
-                null
-            },
-        )
+        snapshotFlow {
+            OverlaySourcePushState(
+                compositeSelected = holder.nodeGraph.selectedEffectsState.value == listOf("composite"),
+                hasOverlayClip = currentOverlayClipProvider() != null,
+                overlaySourcePath = currentOverlaySourcePathProvider(),
+            )
+        }.distinctUntilChanged().collect { push ->
+            view.setOverlaySourcePath(
+                if (push.compositeSelected && push.hasOverlayClip) {
+                    push.overlaySourcePath
+                } else {
+                    null
+                },
+            )
+        }
     }
     LaunchedEffect(renderView) {
         val view = renderView ?: return@LaunchedEffect
         snapshotFlow {
             val pts = playheadUsState.longValue
             val overlayPts =
-                currentOverlayClip?.let { clip ->
+                currentOverlayClipProvider()?.let { clip ->
                     clip.sourceInUs + (pts - clip.startUs)
                 } ?: 0L
-            PlaybackPushState(pts, overlayPts, currentIsPlaying)
+            PlaybackPushState(pts, overlayPts, holder.playback.isPlayingState.value)
         }.collect { state ->
             view.setPlaybackState(state.playheadUs, state.overlayPtsUs, state.playing)
         }
