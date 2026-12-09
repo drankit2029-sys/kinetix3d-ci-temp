@@ -7,7 +7,9 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -16,6 +18,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -31,6 +34,7 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
@@ -107,6 +111,11 @@ fun DualModeGraphEditor(
     paramOptions: List<CurveParamTarget> = emptyList(),
     selectedParam: CurveParamTarget? = null,
     onSelectParam: (CurveParamTarget) -> Unit = {},
+    // TASK-009A §2.3: curve clipboard hooks.
+    onCopyCurve: (() -> Unit)? = null,
+    onPasteCurve: (() -> Unit)? = null,
+    canCopyCurve: Boolean = true,
+    canPasteCurve: Boolean = false,
     onResetSpeedToConstant: (() -> Unit)? = null,
     emptyMessage: String? = null,
 ) {
@@ -115,6 +124,8 @@ fun DualModeGraphEditor(
     val haptics = hapticsAndInput ?: rememberHapticsAndInputApiManager()
     val density = LocalDensity.current.density
     val handleHitRadiusPx = GraphEditorMath.HANDLE_HIT_RADIUS_DP * density
+    val compactHeight = LocalConfiguration.current.screenHeightDp < 500
+    val canvasHeight = if (compactHeight) 112.dp else 180.dp
 
     Column(
         modifier =
@@ -122,23 +133,93 @@ fun DualModeGraphEditor(
                 .fillMaxWidth()
                 .background(ObsidianPanel, RoundedCornerShape(12.dp))
                 .border(1.dp, ObsidianHairline, RoundedCornerShape(12.dp))
-                .padding(12.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+                .verticalScroll(rememberScrollState())
+                .padding(if (compactHeight) 8.dp else 12.dp),
+        verticalArrangement = Arrangement.spacedBy(if (compactHeight) 4.dp else 8.dp),
     ) {
-        // toggleable Obsidian segmented header
-        ObsidianSegmentedBar(
-            items = listOf("VALUE", "VELOCITY"),
-            selectedIndex = if (currentMode == GraphEditorMode.VALUE) 0 else 1,
-            onSelect = { idx ->
-                val m = if (idx == 0) GraphEditorMode.VALUE else GraphEditorMode.VELOCITY
-                localMode = m
-                onModeChange(m)
-            },
-            minTouchTarget = 44.dp,
-        )
+        // TASK-009A §2.3: responsive header so VALUE | VELOCITY + Copy/Paste never
+        // clip on narrow side panels (251 dp foldable inner, 296 dp landscape drawer).
+        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+            val segmented: @Composable (Modifier) -> Unit = { barModifier ->
+                ObsidianSegmentedBar(
+                    items = listOf("VALUE", "VELOCITY"),
+                    selectedIndex = if (currentMode == GraphEditorMode.VALUE) 0 else 1,
+                    onSelect = { idx ->
+                        val m = if (idx == 0) GraphEditorMode.VALUE else GraphEditorMode.VELOCITY
+                        localMode = m
+                        onModeChange(m)
+                    },
+                    minTouchTarget = 44.dp,
+                    modifier = barModifier,
+                )
+            }
+            if (maxWidth >= 300.dp) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    segmented(Modifier.weight(1f))
+                    if (onCopyCurve != null) {
+                        TextButton(
+                            onClick = onCopyCurve,
+                            enabled = canCopyCurve,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                            modifier = Modifier.defaultMinSize(minWidth = 44.dp, minHeight = 44.dp),
+                        ) {
+                            Text("Copy", maxLines = 1, softWrap = false)
+                        }
+                    }
+                    if (onPasteCurve != null) {
+                        TextButton(
+                            onClick = onPasteCurve,
+                            enabled = canPasteCurve,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                            modifier = Modifier.defaultMinSize(minWidth = 44.dp, minHeight = 44.dp),
+                        ) {
+                            Text("Paste", maxLines = 1, softWrap = false)
+                        }
+                    }
+                }
+            } else {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    segmented(Modifier.fillMaxWidth())
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        if (onCopyCurve != null) {
+                            TextButton(
+                                onClick = onCopyCurve,
+                                enabled = canCopyCurve,
+                                modifier = Modifier.weight(1f).defaultMinSize(minHeight = 44.dp),
+                            ) {
+                                Text("Copy", maxLines = 1, softWrap = false)
+                            }
+                        }
+                        if (onPasteCurve != null) {
+                            TextButton(
+                                onClick = onPasteCurve,
+                                enabled = canPasteCurve,
+                                modifier = Modifier.weight(1f).defaultMinSize(minHeight = 44.dp),
+                            ) {
+                                Text("Paste", maxLines = 1, softWrap = false)
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         // canvas + axis labels
-        Box(modifier = Modifier.fillMaxWidth().height(180.dp).background(ObsidianCanvas, RoundedCornerShape(8.dp))) {
+        Box(
+            modifier =
+                Modifier
+                    .fillMaxWidth()
+                    .height(
+                        canvasHeight,
+                    ).background(ObsidianCanvas, RoundedCornerShape(8.dp)),
+        ) {
             GraphCanvas(
                 modifier = Modifier.matchParentSize(),
                 curve = curve,

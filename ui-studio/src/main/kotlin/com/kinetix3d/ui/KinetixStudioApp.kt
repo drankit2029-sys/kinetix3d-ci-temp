@@ -22,6 +22,8 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -31,7 +33,9 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -46,7 +50,9 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.input.key.Key
@@ -64,12 +70,14 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.kinetix3d.media.AllIntraProxyWorker
 import com.kinetix3d.media.AudioPlayback
 import com.kinetix3d.media.DecoderPoolManager
 import com.kinetix3d.media.MediaSourcePathValidator
 import com.kinetix3d.media.MediaSourceValidation
 import com.kinetix3d.media.ScheduledClip
+import com.kinetix3d.model.AudioClipPayload
 import com.kinetix3d.model.ClipNode
 import com.kinetix3d.model.DeviceCapabilityProfile
 import com.kinetix3d.model.DirtyRenderLock
@@ -77,8 +85,10 @@ import com.kinetix3d.model.GpuCodecQuirks
 import com.kinetix3d.model.MediaAssetDescriptor
 import com.kinetix3d.model.NodeGraph
 import com.kinetix3d.model.ProjectState
+import com.kinetix3d.model.StudioClipboardHelper
 import com.kinetix3d.model.TrackNode
 import com.kinetix3d.model.TrackType
+import com.kinetix3d.model.VideoClipPayload
 import com.kinetix3d.model.VideoMime
 import com.kinetix3d.model.displayName
 import com.kinetix3d.platform.api.PlatformApi
@@ -88,18 +98,17 @@ import com.kinetix3d.platform.project.ProjectSummary
 import com.kinetix3d.render.KinetixRenderView
 import com.kinetix3d.render.LoupeSpec
 import com.kinetix3d.render.OnionSkinConfig
-import com.kinetix3d.render.demoClipGraph
-import com.kinetix3d.render.demoCompositeGraph
-import com.kinetix3d.render.demoEffectsGraph
-import com.kinetix3d.render.demoKernelGraph
+import com.kinetix3d.ui.state.StatusBannerEvent
 import com.kinetix3d.ui.state.StudioStateHolder
 import com.kinetix3d.ui.theme.InkPrimary
 import com.kinetix3d.ui.theme.InkSecondary
 import com.kinetix3d.ui.theme.KinetixCyan
 import com.kinetix3d.ui.theme.KinetixTheme
 import com.kinetix3d.ui.theme.ObsidianCanvas
+import com.kinetix3d.ui.theme.ObsidianCard
 import com.kinetix3d.ui.theme.StudioIcons
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collect
@@ -145,6 +154,8 @@ data class DebugAutomationConfig(
     val seekUs: Long = -1L,
     // TASK-008E P0-1/P0-4: real SAF content:// import path for Gate 2 (debuggable only).
     val importUri: String? = null,
+    // TASK-009A §3.4: "append" appends a new V1 clip instead of rebinding V1.
+    val importMode: String? = null,
     val nonce: Long = System.nanoTime(),
 )
 
@@ -288,23 +299,7 @@ fun KinetixStudioApp(
     // ---- Derived timeline/preview values ----
     val demoGraph =
         remember(selectedEffectsState.value, compositeBlendModeState.intValue) {
-            when {
-                selectedEffectsState.value.isEmpty() -> {
-                    demoClipGraph()
-                }
-
-                selectedEffectsState.value == listOf("color") -> {
-                    demoEffectsGraph()
-                }
-
-                selectedEffectsState.value == listOf("composite") -> {
-                    demoCompositeGraph(compositeBlendModeState.intValue.toFloat())
-                }
-
-                else -> {
-                    demoKernelGraph(selectedEffectsState.value)
-                }
-            }
+            buildFxRackGraph(selectedEffectsState.value, compositeBlendModeState.intValue)
         }
     val mediaNames =
         remember(demoState.mediaPool) {
@@ -517,17 +512,30 @@ fun KinetixStudioApp(
                 }
             }
         }
-        // FIX-004: undo/redo (any surface) re-syncs the Node Studio graph;
-        // assigning null for an empty restored graph cleanly removes nodes
-        // that were upserted by a since-undone inspector commit.
+        // FIX-004 + TASK-009A §2.2: undo/redo (any surface) re-syncs the Node
+        // Studio graph; assigning null for an empty restored graph cleanly
+        // removes nodes that were upserted by a since-undone inspector commit.
+        // lastUndoRedoSelectedClipId survives an immediate Undo -> Redo so an
+        // extracted A1 selection never resolves to A1's empty NodeGraph.
         timeline.onUndoRedo = { restored ->
             val comp = restored.activeComposition()
-            val clipId = holder.selectedClipIdState.value ?: activeClipState.value?.clipId
+            val restoredClipId =
+                resolveFxTargetClipId(
+                    restored,
+                    timeline.lastUndoRedoSelectedClipId ?: holder.selectedClipIdState.value,
+                    activeClipProvider(),
+                )
             val restoredClip =
-                clipId?.let { comp.clips[it] }
+                restoredClipId?.let { comp.clips[it] }
                     ?: comp.clips.values.firstOrNull { comp.trackById(it.trackId)?.type == TrackType.VIDEO }
-            nodeGraph.nodeStudioGraphState.value =
-                restoredClip?.nodeGraph?.takeIf { it.nodes.isNotEmpty() }
+            syncNodeGraphFromClip(nodeGraph, restoredClip?.nodeGraph)
+            val restoredFxCount = restoredClip?.nodeGraph?.let(StudioClipboardHelper::countEffects) ?: 0
+            runCatching {
+                Log.i(
+                    "KinetixWorkflow",
+                    "event=undo clipId=${restoredClip?.clipId ?: "none"} restoredFxCount=$restoredFxCount",
+                )
+            }
         }
         timeline.onClipSplit = { state, left, right ->
             projectStore?.let { store ->
@@ -714,7 +722,39 @@ fun KinetixStudioApp(
     }
 
     // Phase 5D: Node Studio edits flow into the same render graph; workspace swaps never reset it.
-    val effectiveNodeGraph = nodeGraph.resolveEffectiveGraph(demoGraph)
+    // TASK-009A §2.2: clip-scoped effective graph derived WITHOUT reading the
+    // playhead-driven activeClipState in the root composition body, so
+    // KinetixRecomp == 0 is strictly preserved.
+    val selectedClipGraph =
+        holder.selectedClipIdState.value
+            ?.let { demoState.activeComposition().clips[it]?.nodeGraph }
+            ?.takeIf { StudioClipboardHelper.countEffects(it) > 0 }
+    val effectiveNodeGraph = nodeGraph.resolveEffectiveGraph(selectedClipGraph ?: demoGraph)
+
+    // Fires only on discrete clip-selection taps, NEVER on playhead ticks.
+    LaunchedEffect(holder.selectedClipIdState.value) {
+        val selectedId = holder.selectedClipIdState.value ?: return@LaunchedEffect
+        val selectedClip = timeline.demoState.activeComposition().clips[selectedId] ?: return@LaunchedEffect
+        if (selectedClip.payload is AudioClipPayload) return@LaunchedEffect
+        syncNodeGraphFromClip(nodeGraph, selectedClip.nodeGraph)
+        runCatching {
+            Log.i(
+                "KinetixWorkflow",
+                "event=clip_select clipId=$selectedId " +
+                    "fxCount=${StudioClipboardHelper.countEffects(selectedClip.nodeGraph)}",
+            )
+        }
+    }
+
+    // Persists whatever the Node Studio surface just wrote into nodeStudioGraphState.
+    fun persistNodeStudioGraph(status: String = "Node graph saved") {
+        resolveFxTargetClipId(timeline.demoState, holder.selectedClipIdState.value, activeClipProvider())
+            ?.let { id ->
+                nodeGraph.nodeStudioGraphState.value?.let { g ->
+                    timeline.updateClipNodeGraph(id, g, status)
+                }
+            }
+    }
     // Phase 5D A/B viewer split: imperative forward, KinetixRecomp stays 0.
     val activeCompareNodeId =
         compareNodeId ?: effectiveNodeGraph.nodes.keys.firstOrNull { it != effectiveNodeGraph.outputNodeId }
@@ -734,7 +774,10 @@ fun KinetixStudioApp(
     // + MediaCodecSource pipeline (never the synthetic kinetix_import_path bypass).
     LaunchedEffect(debugAutomation) {
         val importUri = debugAutomation?.importUri ?: return@LaunchedEffect
-        media.handleImportUri(Uri.parse(importUri))
+        media.handleImportUri(
+            Uri.parse(importUri),
+            appendToV1 = debugAutomation?.importMode == "append",
+        )
     }
 
     StudioDebugAutomationEffect(
@@ -770,6 +813,9 @@ fun KinetixStudioApp(
                                 isTextInputFocused,
                                 { timelineProject.durationUs },
                                 permissionGuideVisible = { permissionGuide.value.isVisible },
+                                onExtractAudio = { clipId ->
+                                    launchAudioExtraction(holder, context, scope, clipId)
+                                },
                             ),
                 ) {
                     val studioLayoutMode = classifyStudioLayout(maxWidth.value.toInt(), maxHeight.value.toInt())
@@ -906,20 +952,33 @@ fun KinetixStudioApp(
                                 pipPreview = null,
                                 onRequestAddNode = { worldPos ->
                                     nodeGraph.addNode(effectiveNodeGraph, "kinetix.blur", null, worldPos)
+                                    persistNodeStudioGraph()
                                 },
                                 onSelectNode = { id -> selectedNodeStudioId = id },
                                 onConnectNodes = { from, fromSock, to, toSock ->
                                     nodeGraph.connect(effectiveNodeGraph, from, fromSock, to, toSock)
+                                    persistNodeStudioGraph()
                                 },
                                 onDisconnectEdge = { to, toSock ->
                                     nodeGraph.disconnect(effectiveNodeGraph, to, toSock)
+                                    persistNodeStudioGraph()
                                 },
                                 onSpliceNode = { wire, nodeId ->
                                     nodeGraph.spliceNode(effectiveNodeGraph, wire.toNodeId, wire.toSocket, nodeId)
+                                    persistNodeStudioGraph()
                                 },
-                                onToggleBypass = { id -> nodeGraph.toggleBypass(effectiveNodeGraph, id) },
-                                onDeleteNode = { id -> nodeGraph.deleteNode(effectiveNodeGraph, id) },
-                                onNodeMoved = { id, pos -> nodeGraph.moveNode(effectiveNodeGraph, id, pos) },
+                                onToggleBypass = { id ->
+                                    nodeGraph.toggleBypass(effectiveNodeGraph, id)
+                                    persistNodeStudioGraph()
+                                },
+                                onDeleteNode = { id ->
+                                    nodeGraph.deleteNode(effectiveNodeGraph, id)
+                                    persistNodeStudioGraph()
+                                },
+                                onNodeMoved = { id, pos ->
+                                    nodeGraph.moveNode(effectiveNodeGraph, id, pos)
+                                    persistNodeStudioGraph()
+                                },
                             )
                         },
                         bottomDockSlot = { mod -> StudioBottomDock(mod, holder, activeClipProvider) },
@@ -953,6 +1012,7 @@ fun KinetixStudioApp(
                     rangeDurationUs = rangeDurationUs,
                     effectiveNodeGraph = effectiveNodeGraph,
                     deviceProfile = deviceProfile,
+                    activeClipProvider = activeClipProvider,
                     onShareDiagnostics = onShareDiagnostics,
                     permissionGuideState = permissionGuide,
                     permissionSnapshotState = permissionSnapshot,
@@ -969,7 +1029,15 @@ fun KinetixStudioApp(
                 StarterTemplateGallerySheet(
                     visibleState = holder.showStarterTemplatesState,
                     onSelectTemplate = { template ->
-                        nodeGraph.applyPreset(template.buildGraph())
+                        val templateGraph = template.buildGraph()
+                        nodeGraph.applyPreset(templateGraph)
+                        resolveFxTargetClipId(
+                            timeline.demoState,
+                            holder.selectedClipIdState.value,
+                            activeClipProvider(),
+                        )?.let { clipId ->
+                            timeline.updateClipNodeGraph(clipId, templateGraph, "Preset applied")
+                        }
                         holder.showStarterTemplatesState.value = false
                     },
                     onDismiss = { holder.showStarterTemplatesState.value = false },
@@ -984,6 +1052,30 @@ fun KinetixStudioApp(
                     onOpenAppSettings = onOpenAppSettings,
                     onDismiss = onDismissPermissionGuide,
                 )
+
+                // TASK-009A §3.1: zero-recomposition transient status banner leaf.
+                // statusBannerEventState is passed by reference; this root body
+                // never reads .value, so KinetixRecomp == 0 is strictly preserved.
+                StudioStatusBanner(
+                    bannerEventState = holder.statusBannerEventState,
+                    modifier =
+                        Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(innerPadding)
+                            .padding(horizontal = 16.dp)
+                            .padding(
+                                bottom =
+                                    if (classifyStudioLayout(
+                                            configuration.screenWidthDp,
+                                            configuration.screenHeightDp,
+                                        ) == StudioLayoutMode.COMPACT_PORTRAIT
+                                    ) {
+                                        64.dp
+                                    } else {
+                                        12.dp
+                                    },
+                            ),
+                )
             }
         }
     }
@@ -993,4 +1085,44 @@ fun KinetixStudioApp(
 @Composable
 private fun KinetixStudioAppPreview() {
     KinetixStudioApp()
+}
+
+/**
+ * TASK-009A §3.1: transient status-banner leaf. The event state is read ONLY
+ * here (never in KinetixStudioApp's root body) so posting a banner can never
+ * recompose the app root. [StatusBannerEvent.seq] is strictly monotonic, so
+ * consecutive identical messages always re-trigger the 2.8 s auto-dismiss.
+ */
+@Composable
+private fun StudioStatusBanner(
+    bannerEventState: State<StatusBannerEvent?>,
+    modifier: Modifier = Modifier,
+) {
+    val event = bannerEventState.value
+    var visibleEvent by remember { mutableStateOf<StatusBannerEvent?>(null) }
+    LaunchedEffect(event?.seq) {
+        if (event != null) {
+            visibleEvent = event
+            delay(2_800L)
+            visibleEvent = null
+        }
+    }
+    val shown = visibleEvent ?: return
+    Box(
+        modifier =
+            modifier
+                .clip(RoundedCornerShape(999.dp))
+                .background(ObsidianCard, RoundedCornerShape(999.dp))
+                .border(1.dp, KinetixCyan, RoundedCornerShape(999.dp))
+                .clickable { visibleEvent = null }
+                .padding(horizontal = 14.dp, vertical = 8.dp),
+    ) {
+        Text(
+            text = shown.message,
+            color = InkPrimary,
+            fontSize = 12.sp,
+            maxLines = 1,
+            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+        )
+    }
 }

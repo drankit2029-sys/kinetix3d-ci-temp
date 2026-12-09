@@ -109,6 +109,76 @@ class WavStemWriterTest {
         assertFailsWith<IllegalArgumentException> { WavStemWriter(tempTarget("x.wav"), bitsPerSample = 8) }
     }
 
+    @Test
+    fun `writePcm16Bytes matches writePcm16 sample parity`() {
+        val shorts = ShortArray(1000) { (it * 37 - 500).toShort() }
+        val packed =
+            ByteArray(shorts.size * 2) { idx ->
+                val s = shorts[idx / 2].toInt()
+                if (idx % 2 == 0) (s and 0xFF).toByte() else ((s ushr 8) and 0xFF).toByte()
+            }
+
+        val viaShorts = tempTarget("parity_shorts.wav")
+        WavStemWriter(viaShorts, sampleRate = 44_100, channels = 2, bitsPerSample = 16).use { w ->
+            w.writePcm16(shorts)
+            w.finish()
+        }
+        val viaBytes = tempTarget("parity_bytes.wav")
+        WavStemWriter(viaBytes, sampleRate = 44_100, channels = 2, bitsPerSample = 16).use { w ->
+            // Offset/length slicing must respect the frame-aligned window.
+            w.writePcm16Bytes(packed, offset = 4, length = packed.size - 4)
+            w.finish()
+        }
+
+        val shortsBytes = viaShorts.readBytes()
+        val bytesBytes = viaBytes.readBytes()
+        assertEquals(44 + shorts.size * 2, shortsBytes.size, "44 header + 16-bit PCM data bytes")
+        assertEquals(44 + packed.size - 4, bytesBytes.size)
+        assertEquals(readIntLE(bytesBytes, 40), readIntLE(shortsBytes, 40) - 4)
+        assertEquals(readIntLE(bytesBytes, 4), 36 + packed.size - 4)
+        // Sample parity after the 2-frame (4-byte) skip.
+        for (i in 4 until packed.size) {
+            assertEquals(shortsBytes[44 + i], bytesBytes[44 + i - 4], "sample byte $i")
+        }
+    }
+
+    @Test
+    fun `multi second buffered writePcm16 over 64 KB produces valid header and exact length`() {
+        val target = tempTarget("stem_multi_second.wav")
+        val sampleRate = 48_000
+        val channels = 2
+        val totalFrames = sampleRate * 3 // 3 s stereo = 576 000 bytes > 64 KB
+        val expected = ShortArray(totalFrames * channels) { (it % 512 - 256).toShort() }
+        WavStemWriter(target, sampleRate = sampleRate, channels = channels, bitsPerSample = 16).use { w ->
+            var written = 0
+            while (written < expected.size) {
+                // Frame-aligned chunks (channels = 2) so no partial frame is dropped.
+                val chunk = minOf(998, expected.size - written)
+                w.writePcm16(expected, offset = written, count = chunk)
+                written += chunk
+            }
+            w.finish()
+        }
+
+        val bytes = target.readBytes()
+        val dataBytes = totalFrames * channels * 2
+        assertEquals(44 + dataBytes, bytes.size, "44-byte header + exact PCM payload")
+        assertEquals("RIFF", String(bytes, 0, 4))
+        assertEquals("WAVE", String(bytes, 8, 4))
+        assertEquals("data", String(bytes, 36, 4))
+        assertEquals(36 + dataBytes, readIntLE(bytes, 4))
+        assertEquals(dataBytes, readIntLE(bytes, 40))
+        assertEquals(16, readShortLE(bytes, 34))
+        assertEquals(4, readShortLE(bytes, 32))
+        // Full sample parity for every frame.
+        for (i in expected.indices) {
+            val off = 44 + i * 2
+            val actual = ((bytes[off].toInt() and 0xFF) or ((bytes[off + 1].toInt() and 0xFF) shl 8)).toShort()
+            assertEquals(expected[i], actual, "sample $i")
+        }
+        assertFalse(File(target.absolutePath + ".tmp").exists(), "0 leftover temp files")
+    }
+
     private fun readIntLE(
         b: ByteArray,
         off: Int,

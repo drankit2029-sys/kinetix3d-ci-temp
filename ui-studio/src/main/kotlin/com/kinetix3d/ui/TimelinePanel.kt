@@ -61,6 +61,7 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawWithCache
@@ -263,6 +264,16 @@ fun TimelinePanel(
     onSplitClip: (String) -> Unit = {},
     onDeleteClip: (String) -> Unit = {},
     onDetachAudio: (String) -> Unit = {},
+    // TASK-009A §1.4: unified "Extract Audio" pill (real extraction, not metadata detach).
+    onExtractAudio: ((String) -> Unit)? = null,
+    isExtractingAudio: Boolean = false,
+    canExtractAudio: Boolean = true,
+    hasExtractedAudioForSelection: Boolean = false,
+    // TASK-009A §2.3: contextual per-clip FX copy/paste.
+    onCopyFx: ((String) -> Unit)? = null,
+    onPasteFx: ((String) -> Unit)? = null,
+    canCopyFx: Boolean = true,
+    copiedFxSummary: String? = null,
     onMoveClipStart: (String) -> Unit = {},
     onMoveClip: (String, Long) -> Unit = { _, _ -> },
     onMoveClipEnd: (String, Long) -> Unit = { _, _ -> },
@@ -510,7 +521,7 @@ fun TimelinePanel(
                         .fillMaxWidth()
                         .then(
                             if (compactChrome) {
-                                Modifier.height(36.dp).horizontalScroll(transportScrollState)
+                                Modifier.height(36.dp)
                             } else {
                                 Modifier
                             },
@@ -518,185 +529,253 @@ fun TimelinePanel(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = if (compactChrome) Arrangement.spacedBy(6.dp) else Arrangement.spacedBy(8.dp),
             ) {
-                ObsidianIconButton(
-                    icon = if (muted) StudioIcons.VolumeOff else StudioIcons.VolumeUp,
-                    contentDescription = if (muted) "Unmute" else "Mute",
-                    onClick = { onMutedChange(!muted) },
-                    minTouchTarget = if (compactChrome) 32.dp else minTouchTarget,
-                    tint = if (muted) KinetixAmber else InkPrimary,
-                )
-                if (onToggleRippleMode != null) {
-                    Box(
-                        modifier =
-                            Modifier
-                                .defaultMinSize(minWidth = 44.dp, minHeight = 44.dp)
-                                .clip(RoundedCornerShape(999.dp))
-                                .background(
-                                    if (rippleMode) KinetixCyan else ObsidianElevated,
-                                    RoundedCornerShape(999.dp),
-                                ).border(1.dp, ObsidianHairline, RoundedCornerShape(999.dp))
-                                .semantics {
-                                    contentDescription =
-                                        if (rippleMode) "Ripple mode on" else "Ripple mode off"
-                                }.clickable(role = Role.Button) { onToggleRippleMode() }
-                                .padding(horizontal = 10.dp, vertical = 6.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = "Ripple",
-                            color = if (rippleMode) KinetixOnCyan else TimelineMuted,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                        )
-                    }
-                }
-                if (rippleMode && onToggleSyncLock != null) {
-                    Box(
-                        modifier =
-                            Modifier
-                                .defaultMinSize(minWidth = 44.dp, minHeight = 44.dp)
-                                .clip(RoundedCornerShape(999.dp))
-                                .background(if (syncLock) KinetixCyan else ObsidianElevated, RoundedCornerShape(999.dp))
-                                .border(1.dp, ObsidianHairline, RoundedCornerShape(999.dp))
-                                .semantics { contentDescription = if (syncLock) "Sync lock on" else "Sync lock off" }
-                                .clickable(role = Role.Button) { onToggleSyncLock() }
-                                .padding(horizontal = 10.dp, vertical = 6.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = "Sync",
-                            color = if (syncLock) KinetixOnCyan else TimelineMuted,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                        )
-                    }
-                }
-                if (!compactChrome) Spacer(Modifier.weight(1f))
+                // TASK-009A §2.3: in phone landscape the leading/middle strip scrolls
+                // horizontally while the trailing Zoom - / Fit / + cluster stays pinned.
                 Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    if (!compactChrome) {
-                        Box(
-                            modifier =
-                                Modifier
-                                    .defaultMinSize(minWidth = 44.dp, minHeight = 44.dp)
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(ObsidianElevated, RoundedCornerShape(10.dp))
-                                    .border(1.dp, ObsidianHairline, RoundedCornerShape(10.dp))
-                                    .semantics { contentDescription = "Step back 1 frame" }
-                                    .clickable(role = Role.Button) {
-                                        if (isPlaying) onPlayingChange(false)
-                                        val step = frameDurationUs(project.fps)
-                                        onPlayheadChange((playheadUsProvider() - step).coerceAtLeast(0L))
-                                    }.padding(horizontal = 8.dp, vertical = 6.dp),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text(
-                                text = "◀1f",
-                                color = TimelineMuted,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                            )
-                        }
-                    }
-                    Box(
-                        modifier =
+                    modifier =
+                        if (compactChrome) {
                             Modifier
-                                .size(if (compactChrome) 32.dp else 44.dp)
-                                .clip(CircleShape)
-                                .background(KinetixCyan)
-                                .clickable { onPlayingChange(!isPlaying) },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            imageVector = if (isPlaying) StudioIcons.Pause else StudioIcons.PlayArrow,
-                            contentDescription = if (isPlaying) "Pause" else "Play",
-                            tint = KinetixOnCyan,
-                            modifier = Modifier.size(if (compactChrome) 18.dp else 22.dp),
-                        )
-                    }
-                    if (!compactChrome) {
+                                .weight(1f)
+                                .horizontalScroll(transportScrollState)
+                                .padding(horizontal = 8.dp)
+                        } else {
+                            Modifier.weight(1f)
+                        },
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement =
+                        if (compactChrome) {
+                            Arrangement.spacedBy(
+                                6.dp,
+                            )
+                        } else {
+                            Arrangement.spacedBy(8.dp)
+                        },
+                ) {
+                    ObsidianIconButton(
+                        icon = if (muted) StudioIcons.VolumeOff else StudioIcons.VolumeUp,
+                        contentDescription = if (muted) "Unmute" else "Mute",
+                        onClick = { onMutedChange(!muted) },
+                        minTouchTarget = if (compactChrome) 32.dp else minTouchTarget,
+                        tint = if (muted) KinetixAmber else InkPrimary,
+                    )
+                    if (onToggleRippleMode != null) {
                         Box(
                             modifier =
                                 Modifier
-                                    .defaultMinSize(minWidth = 44.dp, minHeight = 44.dp)
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(ObsidianElevated, RoundedCornerShape(10.dp))
-                                    .border(1.dp, ObsidianHairline, RoundedCornerShape(10.dp))
-                                    .semantics { contentDescription = "Step forward 1 frame" }
-                                    .clickable(role = Role.Button) {
-                                        if (isPlaying) onPlayingChange(false)
-                                        val step = frameDurationUs(project.fps)
-                                        onPlayheadChange((playheadUsProvider() + step).coerceAtMost(durationUs))
-                                    }.padding(horizontal = 8.dp, vertical = 6.dp),
+                                    .then(if (compactChrome) Modifier.height(32.dp) else Modifier)
+                                    .defaultMinSize(
+                                        minWidth = if (compactChrome) 32.dp else 44.dp,
+                                        minHeight = if (compactChrome) 32.dp else 44.dp,
+                                    ).clip(RoundedCornerShape(999.dp))
+                                    .background(
+                                        if (rippleMode) KinetixCyan else ObsidianElevated,
+                                        RoundedCornerShape(999.dp),
+                                    ).border(1.dp, ObsidianHairline, RoundedCornerShape(999.dp))
+                                    .semantics {
+                                        contentDescription =
+                                            if (rippleMode) "Ripple mode on" else "Ripple mode off"
+                                    }.clickable(role = Role.Button) { onToggleRippleMode() }
+                                    .padding(
+                                        horizontal = if (compactChrome) 8.dp else 10.dp,
+                                        vertical = if (compactChrome) 0.dp else 6.dp,
+                                    ),
                             contentAlignment = Alignment.Center,
                         ) {
                             Text(
-                                text = "1f▶",
-                                color = TimelineMuted,
+                                text = "Ripple",
+                                color = if (rippleMode) KinetixOnCyan else TimelineMuted,
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 maxLines = 1,
                             )
                         }
                     }
-                    TimecodeBadge(playheadUsProvider = playheadUsProvider, isPlaying = isPlaying)
-                }
-                if (compactChrome) {
-                    // TASK-008E §4.3: selected-clip quick actions live in the same
-                    // single 36.dp row (the second ActionPill drawer is gone).
-                    @Composable
-                    fun CompactPill(
-                        label: String,
-                        onClick: () -> Unit,
-                    ) {
+                    if (rippleMode && onToggleSyncLock != null) {
                         Box(
                             modifier =
                                 Modifier
-                                    .height(32.dp)
-                                    .clip(RoundedCornerShape(999.dp))
-                                    .background(Color(0xFF171C25), RoundedCornerShape(999.dp))
-                                    .border(1.dp, ObsidianHairline, RoundedCornerShape(999.dp))
-                                    .clickable(onClick = onClick)
-                                    .padding(horizontal = 10.dp),
+                                    .then(if (compactChrome) Modifier.height(32.dp) else Modifier)
+                                    .defaultMinSize(
+                                        minWidth = if (compactChrome) 32.dp else 44.dp,
+                                        minHeight = if (compactChrome) 32.dp else 44.dp,
+                                    ).clip(RoundedCornerShape(999.dp))
+                                    .background(
+                                        if (syncLock) KinetixCyan else ObsidianElevated,
+                                        RoundedCornerShape(999.dp),
+                                    ).border(1.dp, ObsidianHairline, RoundedCornerShape(999.dp))
+                                    .semantics {
+                                        contentDescription = if (syncLock) "Sync lock on" else "Sync lock off"
+                                    }.clickable(role = Role.Button) { onToggleSyncLock() }
+                                    .padding(
+                                        horizontal = if (compactChrome) 8.dp else 10.dp,
+                                        vertical = if (compactChrome) 0.dp else 6.dp,
+                                    ),
                             contentAlignment = Alignment.Center,
                         ) {
-                            Text(label, color = InkPrimary, fontSize = 11.sp, maxLines = 1)
-                        }
-                    }
-                    if (onAddTrack != null) {
-                        for ((label, type) in listOf("+V" to TrackType.VIDEO, "+A" to TrackType.AUDIO)) {
-                            CompactPill(label) { onAddTrack(type) }
-                        }
-                    }
-                    if (selectedClip != null) {
-                        CompactPill("Split") { onSplitClip(selectedClip.id) }
-                        CompactPill("Delete") { onDeleteClip(selectedClip.id) }
-                        CompactPill("Trim In") {
-                            onTrimStart()
-                            onTrimClip(
-                                selectedClip.id,
-                                selectedClip.startUs + TRIM_STEP_US,
-                                selectedClip.startUs + selectedClip.durationUs,
+                            Text(
+                                text = "Sync",
+                                color = if (syncLock) KinetixOnCyan else TimelineMuted,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
                             )
-                            onTrimEnd()
-                        }
-                        CompactPill("Trim Out") {
-                            onTrimStart()
-                            onTrimClip(
-                                selectedClip.id,
-                                selectedClip.startUs,
-                                selectedClip.startUs + selectedClip.durationUs - TRIM_STEP_US,
-                            )
-                            onTrimEnd()
                         }
                     }
+                    if (!compactChrome) Spacer(Modifier.weight(1f))
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        if (!compactChrome) {
+                            Box(
+                                modifier =
+                                    Modifier
+                                        .defaultMinSize(minWidth = 44.dp, minHeight = 44.dp)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(ObsidianElevated, RoundedCornerShape(10.dp))
+                                        .border(1.dp, ObsidianHairline, RoundedCornerShape(10.dp))
+                                        .semantics { contentDescription = "Step back 1 frame" }
+                                        .clickable(role = Role.Button) {
+                                            if (isPlaying) onPlayingChange(false)
+                                            val step = frameDurationUs(project.fps)
+                                            onPlayheadChange((playheadUsProvider() - step).coerceAtLeast(0L))
+                                        }.padding(horizontal = 8.dp, vertical = 6.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = "◀1f",
+                                    color = TimelineMuted,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                        Box(
+                            modifier =
+                                Modifier
+                                    .size(if (compactChrome) 32.dp else 44.dp)
+                                    .clip(CircleShape)
+                                    .background(KinetixCyan)
+                                    .clickable { onPlayingChange(!isPlaying) },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = if (isPlaying) StudioIcons.Pause else StudioIcons.PlayArrow,
+                                contentDescription = if (isPlaying) "Pause" else "Play",
+                                tint = KinetixOnCyan,
+                                modifier = Modifier.size(if (compactChrome) 18.dp else 22.dp),
+                            )
+                        }
+                        if (!compactChrome) {
+                            Box(
+                                modifier =
+                                    Modifier
+                                        .defaultMinSize(minWidth = 44.dp, minHeight = 44.dp)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(ObsidianElevated, RoundedCornerShape(10.dp))
+                                        .border(1.dp, ObsidianHairline, RoundedCornerShape(10.dp))
+                                        .semantics { contentDescription = "Step forward 1 frame" }
+                                        .clickable(role = Role.Button) {
+                                            if (isPlaying) onPlayingChange(false)
+                                            val step = frameDurationUs(project.fps)
+                                            onPlayheadChange((playheadUsProvider() + step).coerceAtMost(durationUs))
+                                        }.padding(horizontal = 8.dp, vertical = 6.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = "1f▶",
+                                    color = TimelineMuted,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                        TimecodeBadge(playheadUsProvider = playheadUsProvider, isPlaying = isPlaying)
+                    }
+                    if (compactChrome) {
+                        // TASK-008E §4.3: selected-clip quick actions live in the same
+                        // single 36.dp row (the second ActionPill drawer is gone).
+                        @Composable
+                        fun CompactPill(
+                            label: String,
+                            enabled: Boolean = true,
+                            onClick: () -> Unit,
+                        ) {
+                            Box(
+                                modifier =
+                                    Modifier
+                                        .height(32.dp)
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(Color(0xFF171C25), RoundedCornerShape(999.dp))
+                                        .border(1.dp, ObsidianHairline, RoundedCornerShape(999.dp))
+                                        .alpha(if (enabled) 1f else 0.45f)
+                                        .clickable(enabled = enabled, onClick = onClick)
+                                        .padding(horizontal = 10.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    label,
+                                    color = InkPrimary,
+                                    fontSize = 11.sp,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                        if (onAddTrack != null) {
+                            for ((label, type) in listOf("+V" to TrackType.VIDEO, "+A" to TrackType.AUDIO)) {
+                                CompactPill(label) { onAddTrack(type) }
+                            }
+                        }
+                        if (selectedClip != null) {
+                            CompactPill("Split") { onSplitClip(selectedClip.id) }
+                            CompactPill("Delete") { onDeleteClip(selectedClip.id) }
+                            if (selectedClip.isVideo) {
+                                // TASK-009A §1.4: unambiguous vs. the "Audio" EQ dock button.
+                                CompactPill(
+                                    label =
+                                        when {
+                                            isExtractingAudio -> "Busy…"
+                                            hasExtractedAudioForSelection -> "Linked"
+                                            else -> "Extract"
+                                        },
+                                    enabled = !isExtractingAudio && !hasExtractedAudioForSelection && canExtractAudio,
+                                ) { (onExtractAudio ?: onDetachAudio)(selectedClip.id) }
+                            }
+                            if (onCopyFx != null && selectedClip.isVideo) {
+                                CompactPill("Copy FX", enabled = canCopyFx) { onCopyFx(selectedClip.id) }
+                            }
+                            if (onPasteFx != null && selectedClip.isVideo) {
+                                CompactPill(
+                                    if (copiedFxSummary == "Transform") "Paste Tr" else "Paste FX",
+                                    enabled = copiedFxSummary != null,
+                                ) { onPasteFx(selectedClip.id) }
+                            }
+                            CompactPill("Trim In") {
+                                onTrimStart()
+                                onTrimClip(
+                                    selectedClip.id,
+                                    selectedClip.startUs + TRIM_STEP_US,
+                                    selectedClip.startUs + selectedClip.durationUs,
+                                )
+                                onTrimEnd()
+                            }
+                            CompactPill("Trim Out") {
+                                onTrimStart()
+                                onTrimClip(
+                                    selectedClip.id,
+                                    selectedClip.startUs,
+                                    selectedClip.startUs + selectedClip.durationUs - TRIM_STEP_US,
+                                )
+                                onTrimEnd()
+                            }
+                        }
+                    }
+                    if (!compactChrome) Spacer(Modifier.weight(1f))
                 }
-                if (!compactChrome) Spacer(Modifier.weight(1f))
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(2.dp),
@@ -789,21 +868,31 @@ fun TimelinePanel(
                     fun ActionPill(
                         label: String,
                         icon: androidx.compose.ui.graphics.vector.ImageVector,
+                        enabled: Boolean = true,
                         onClick: () -> Unit,
                     ) {
                         Row(
                             modifier =
                                 Modifier
-                                    .heightIn(min = minTouchTarget)
+                                    .heightIn(min = minTouchTarget.coerceAtLeast(44.dp))
                                     .background(Color(0xFF171C25), RoundedCornerShape(999.dp))
                                     .border(1.dp, ObsidianHairline, RoundedCornerShape(999.dp))
-                                    .clickable(onClick = onClick)
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .clickable(enabled = enabled, onClick = onClick)
+                                    .alpha(if (enabled) 1f else 0.45f)
                                     .padding(horizontal = 10.dp, vertical = 6.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             Icon(icon, contentDescription = null, tint = InkPrimary, modifier = Modifier.size(14.dp))
-                            Text(label, color = InkPrimary, fontSize = 11.sp)
+                            Text(
+                                label,
+                                color = InkPrimary,
+                                fontSize = 11.sp,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                         }
                     }
                     // TASK-008A §3: contextual deck openers (leading pills so they
@@ -817,7 +906,27 @@ fun TimelinePanel(
                     ActionPill("Split", StudioIcons.Scissors) { onSplitClip(selectedClip.id) }
                     ActionPill("Delete", StudioIcons.Delete) { onDeleteClip(selectedClip.id) }
                     if (selectedClip.isVideo) {
-                        ActionPill("Detach", StudioIcons.DetachAudio) { onDetachAudio(selectedClip.id) }
+                        // TASK-009A §1.4: unified Extract Audio pill replaces legacy Detach.
+                        ActionPill(
+                            label =
+                                when {
+                                    isExtractingAudio -> "Extracting…"
+                                    hasExtractedAudioForSelection -> "Audio Linked"
+                                    else -> "Extract Audio"
+                                },
+                            icon = StudioIcons.DetachAudio,
+                            enabled = !isExtractingAudio && !hasExtractedAudioForSelection && canExtractAudio,
+                        ) { (onExtractAudio ?: onDetachAudio)(selectedClip.id) }
+                        if (onCopyFx != null) {
+                            ActionPill("Copy FX", StudioIcons.Copy, enabled = canCopyFx) { onCopyFx(selectedClip.id) }
+                        }
+                        if (onPasteFx != null) {
+                            ActionPill(
+                                label = if (copiedFxSummary != null) "Paste ($copiedFxSummary)" else "Paste FX",
+                                icon = StudioIcons.Paste,
+                                enabled = copiedFxSummary != null,
+                            ) { onPasteFx(selectedClip.id) }
+                        }
                     }
                     ActionPill("Trim In", StudioIcons.TrimIn) {
                         onTrimStart()
@@ -894,6 +1003,8 @@ fun TimelinePanel(
                                 val durationUsLocal = currentDurationUs.coerceAtLeast(1_000_000L)
                                 val stickyLayoutsLocal = stickyRulerTickLayouts
                                 val markersLocal = currentMarkers
+                                // TASK-009A §3.3: resolve once at cache time (never per draw).
+                                val zeroTickOffsetPx = RULER_ZERO_CLEARANCE_DP.toPx()
                                 onDrawBehind {
                                     drawRect(TimelineTrack, size = Size(size.width, rulerPx))
                                     val seconds = (durationUsLocal / 1_000_000L).toInt().coerceAtLeast(1)
@@ -907,7 +1018,20 @@ fun TimelinePanel(
                                         )
                                         if (second % 5 == 0) {
                                             stickyLayoutsLocal[second]?.let {
-                                                drawText(it, topLeft = Offset(x + 3f, 4f))
+                                                drawText(
+                                                    it,
+                                                    topLeft =
+                                                        Offset(
+                                                            if (second ==
+                                                                0
+                                                            ) {
+                                                                x + zeroTickOffsetPx
+                                                            } else {
+                                                                x + 3f
+                                                            },
+                                                            4f,
+                                                        ),
+                                                )
                                             }
                                         }
                                     }
@@ -1014,8 +1138,15 @@ fun TimelinePanel(
                                     .height(trackHeight)
                                     .fillMaxWidth()
                                     .background(if (index % 2 == 0) TimelineTrack else TimelineTrackAlt)
-                                    .padding(start = 8.dp),
+                                    .then(
+                                        if (compactChrome) {
+                                            Modifier.padding(horizontal = 4.dp)
+                                        } else {
+                                            Modifier.padding(start = 8.dp)
+                                        },
+                                    ),
                             verticalArrangement = Arrangement.Center,
+                            horizontalAlignment = if (compactChrome) Alignment.CenterHorizontally else Alignment.Start,
                         ) {
                             // TASK-008A §4: distinct track-type badges
                             // (V<n> cyan, A<n> emerald) + muted type label.
@@ -1037,13 +1168,21 @@ fun TimelinePanel(
                                         color = Color(0xFF0B0D12),
                                         fontSize = 11.sp,
                                         fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Clip,
                                     )
                                 }
-                                Text(
-                                    text = track.type,
-                                    color = TimelineMuted,
-                                    fontSize = 8.sp,
-                                )
+                                if (!compactChrome) {
+                                    Text(
+                                        text = track.type,
+                                        color = TimelineMuted,
+                                        fontSize = 8.sp,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Clip,
+                                    )
+                                }
                             }
                         }
                     }
@@ -1451,11 +1590,15 @@ private fun TimelineStaticTracksLayer(
             drawRect(TimelineTrack, size = Size(size.width, rulerPx))
         }
         val seconds = (durationUs / 1_000_000L).toInt().coerceAtLeast(1)
+        // TASK-009A §3.3: keep the "0s" label clear of the playhead cap.
+        val zeroTickOffsetPx = RULER_ZERO_CLEARANCE_DP.toPx()
         for (second in 0..seconds) {
             val x = (second.toFloat() / seconds.toFloat()) * widthPx
             drawLine(TimelineGrid, Offset(x, 0f), Offset(x, size.height), strokeWidth = 1f)
             if (rulerPx > 0f && second % 5 == 0) {
-                rulerTickLayouts[second]?.let { drawText(it, topLeft = Offset(x + 3f, 4f)) }
+                rulerTickLayouts[second]?.let {
+                    drawText(it, topLeft = Offset(if (second == 0) x + zeroTickOffsetPx else x + 3f, 4f))
+                }
             }
         }
         project.tracks.forEachIndexed { index, track ->
@@ -1620,6 +1763,10 @@ private fun TimelineStaticTracksLayer(
 
 private const val TRIM_STEP_US = 500_000L
 private const val SNAP_DP = 10f
+
+// TASK-009A §3.3: keep the sticky/static ruler "0s" label clear of the playhead cap.
+private val PLAYHEAD_CAP_HALF_WIDTH_DP = 6.dp
+private val RULER_ZERO_CLEARANCE_DP = PLAYHEAD_CAP_HALF_WIDTH_DP + 4.dp
 
 /**
  * TASK-008E §3.2.4: scrollable canvas extent = timeline width + trailing

@@ -517,6 +517,60 @@ object StudioIcons {
             }
         }
     }
+
+    // TASK-009A §2.3: distinct clipboard glyphs so every action pill reads uniquely.
+    val Copy: ImageVector by lazy {
+        icon("Copy") {
+            path(
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 1.7f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                // Back document.
+                moveTo(8f, 8f)
+                lineTo(8f, 4f)
+                lineTo(19f, 4f)
+                lineTo(19f, 15f)
+                lineTo(15f, 15f)
+                // Front document.
+                moveTo(5f, 9f)
+                lineTo(5f, 20f)
+                lineTo(15f, 20f)
+                lineTo(15f, 9f)
+                close()
+            }
+        }
+    }
+
+    val Paste: ImageVector by lazy {
+        icon("Paste") {
+            path(
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 1.7f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                // Clipboard sheet.
+                moveTo(6f, 5f)
+                lineTo(18f, 5f)
+                lineTo(18f, 21f)
+                lineTo(6f, 21f)
+                close()
+                // Clip at the top.
+                moveTo(9f, 3f)
+                lineTo(15f, 3f)
+                lineTo(15f, 7f)
+                lineTo(9f, 7f)
+                close()
+                // Pasted sheet lines.
+                moveTo(9f, 12f)
+                lineTo(15f, 12f)
+                moveTo(9f, 16f)
+                lineTo(15f, 16f)
+            }
+        }
+    }
 }
 
 private fun icon(

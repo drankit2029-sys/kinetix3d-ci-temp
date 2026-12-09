@@ -2,8 +2,10 @@ package com.kinetix3d.ui.state
 
 import androidx.compose.runtime.mutableLongStateOf
 import com.kinetix3d.model.AssetKind
+import com.kinetix3d.model.CopiedFxStack
 import com.kinetix3d.model.MediaAssetDescriptor
 import com.kinetix3d.render.demoClipGraph
+import com.kinetix3d.render.demoKernelGraph
 import com.kinetix3d.ui.demoProjectState
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -73,6 +75,28 @@ class StudioCoordinatorsTest {
         assertTrue(v1Clips.isNotEmpty())
         assertTrue(v1Clips.any { it.assetId == asset.assetId })
         assertTrue(playhead >= 0L)
+    }
+
+    @Test
+    fun `undo redo retains selected clip id across both callbacks`() {
+        val coordinator = TimelineEditCoordinator(demoProjectState())
+        val clip2Id = "Winter Olympics"
+        val captured = mutableListOf<String?>()
+        coordinator.onUndoRedo = { _ ->
+            captured.add(coordinator.lastUndoRedoSelectedClipId)
+        }
+        coordinator.selectedClipIdState.value = clip2Id
+        val copied = CopiedFxStack(nodeGraph = demoKernelGraph(listOf("glitch")), transform = null, summary = "1 FX")
+        assertTrue(coordinator.pasteFxToClip(clip2Id, copied))
+        assertNull(coordinator.lastUndoRedoSelectedClipId, "a new edit resets the retention slot")
+        coordinator.undo()
+        // undo() clears the selection but captures it for the following redo.
+        assertNull(coordinator.selectedClipIdState.value)
+        assertEquals(clip2Id, coordinator.lastUndoRedoSelectedClipId)
+        coordinator.redo()
+        assertNull(coordinator.selectedClipIdState.value)
+        assertEquals(clip2Id, coordinator.lastUndoRedoSelectedClipId)
+        assertEquals(listOf<String?>(clip2Id, clip2Id), captured, "both callbacks restore Clip 2's FX")
     }
 
     // ---- NodeGraphCoordinator ----

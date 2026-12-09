@@ -16,7 +16,8 @@ if [ "${SM_M366B_LOCK_HELD:-0}" != "1" ]; then
   export SM_M366B_LOCK_HELD=1
   exec flock -w 900 /tmp/sm_m366b_adb.lock "$0" "$@"
 fi
-cd "/mnt/Storage/Projects/God level video editor/wt-007i"
+REPO_ROOT="${REPO_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+cd "$REPO_ROOT"
 LOG_DIR="${LOG_DIR:-/tmp/kinetix-007i-e-logs}"; mkdir -p "$LOG_DIR"
 PKG="com.kinetix3d.studio"; PHONE="RZCY61Z8TPD"
 FIXTURE_LOCAL="/tmp/kinetix_rc1_fixture_15s.mp4"
@@ -78,7 +79,7 @@ PY
   [ $? -eq 0 ] || { log_assert "ANIMATION_SCALE_FAIL $key"; exit 2; }
 done
 
-DEBUG_APK="app/build/outputs/apk/debug/app-debug.apk"; test -f "$DEBUG_APK"
+DEBUG_APK="${KINETIX_APK:-$REPO_ROOT/app/build/outputs/apk/debug/app-debug.apk}"; test -f "$DEBUG_APK"
 INSTALL_OUT=$(adb -s "$PHONE" install -r "$DEBUG_APK" 2>&1) || {
   if echo "$INSTALL_OUT" | grep -q "INSTALL_FAILED_UPDATE_INCOMPATIBLE"; then adb -s "$PHONE" uninstall com.kinetix3d.studio; INSTALL_OUT=$(adb -s "$PHONE" install "$DEBUG_APK" 2>&1); else echo "$INSTALL_OUT"; log_assert "install FAIL"; exit 1; fi
 }

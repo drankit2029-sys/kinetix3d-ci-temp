@@ -357,6 +357,8 @@ class MainActivity : ComponentActivity() {
         val seekUs = intent.getLongExtra("kinetix_seek_us", -1L)
         // TASK-008E P0-1: real SAF content:// import (exercises handleImportUri).
         val importUri = intent.getStringExtra("kinetix_import_uri")
+        // TASK-009A §3.4: "append" imports a second V1 clip instead of rebinding.
+        val importMode = intent.getStringExtra("kinetix_import_mode")
         val hasAny =
             importPath != null ||
                 autoPlay ||
@@ -377,7 +379,8 @@ class MainActivity : ComponentActivity() {
                 exportFormat != null ||
                 debugFx != null ||
                 seekUs >= 0L ||
-                importUri != null
+                importUri != null ||
+                importMode != null
         if (!hasAny) return null
         return DebugAutomationConfig(
             importPath = importPath,
@@ -400,6 +403,7 @@ class MainActivity : ComponentActivity() {
             debugFx = debugFx,
             seekUs = seekUs,
             importUri = importUri,
+            importMode = importMode,
             nonce = System.nanoTime(),
         )
     }

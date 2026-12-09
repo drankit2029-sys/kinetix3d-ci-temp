@@ -993,6 +993,9 @@ internal fun StudioRenderViewEffects(
     val currentActiveSourcePathProvider by rememberUpdatedState(activeSourcePathProvider)
     val currentOverlayClipProvider by rememberUpdatedState(overlayClipProvider)
     val currentOverlaySourcePathProvider by rememberUpdatedState(overlaySourcePathProvider)
+    // TASK-009A §2.2: pasted/restored composite NodeGraphs must activate the V2
+    // overlay push exactly like an explicit FX Rack composite selection does.
+    val currentEffectiveNodeGraph by rememberUpdatedState(effectiveNodeGraph)
 
     LaunchedEffect(renderView) {
         val view = renderView ?: return@LaunchedEffect
@@ -1032,7 +1035,9 @@ internal fun StudioRenderViewEffects(
         val view = renderView ?: return@LaunchedEffect
         snapshotFlow {
             OverlaySourcePushState(
-                compositeSelected = holder.nodeGraph.selectedEffectsState.value == listOf("composite"),
+                compositeSelected =
+                    holder.nodeGraph.selectedEffectsState.value == listOf("composite") ||
+                        currentEffectiveNodeGraph.nodes.values.any { it.schemaId == "kinetix.composite" },
                 hasOverlayClip = currentOverlayClipProvider() != null,
                 overlaySourcePath = currentOverlaySourcePathProvider(),
             )

@@ -12,11 +12,14 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import com.kinetix3d.model.AssetKind
 import com.kinetix3d.model.ClipNode
+import com.kinetix3d.model.CopiedFxStack
+import com.kinetix3d.model.ExtractedAudioProjectHelper
 import com.kinetix3d.model.KeyframeCurve
 import com.kinetix3d.model.MediaAssetDescriptor
 import com.kinetix3d.model.NodeGraph
 import com.kinetix3d.model.ProjectEditor
 import com.kinetix3d.model.ProjectState
+import com.kinetix3d.model.StudioClipboardHelper
 import com.kinetix3d.model.TrackType
 import com.kinetix3d.model.TransformBlock
 import com.kinetix3d.model.TransientOverrideMap
@@ -54,6 +57,14 @@ class TimelineEditCoordinator(
      */
     var onUndoRedo: (ProjectState) -> Unit = {}
 
+    /**
+     * TASK-009A §2.2: clip id captured at Undo/Redo time so an immediate
+     * Undo -> Redo keeps restoring the right clip's FX even though
+     * [selectedClipIdState] is cleared to null by [undo].
+     */
+    var lastUndoRedoSelectedClipId: String? = null
+        private set
+
     /** Clip-split persistence hook (ProjectStore.recordClipSplit). */
     var onClipSplit: (ProjectState, ClipNode, ClipNode) -> Unit = { _, _, _ -> }
 
@@ -70,6 +81,7 @@ class TimelineEditCoordinator(
     /** Records one edit with the 50-entry undo ceiling; no-op for identical state. */
     fun applyEdit(updated: ProjectState) {
         if (updated != demoState) {
+            lastUndoRedoSelectedClipId = null
             undoStack.add(demoState)
             if (undoStack.size > UNDO_LIMIT) undoStack.removeAt(0)
             redoStack.clear()
@@ -79,6 +91,7 @@ class TimelineEditCoordinator(
 
     /** Records an in-progress gesture (trim/move) before it commits. */
     fun pushUndo(before: ProjectState) {
+        lastUndoRedoSelectedClipId = null
         undoStack.add(before)
         if (undoStack.size > UNDO_LIMIT) undoStack.removeAt(0)
         redoStack.clear()
@@ -88,6 +101,7 @@ class TimelineEditCoordinator(
         val previous = undoStack.removeLastOrNull() ?: return
         redoStack.add(demoState)
         demoState = previous
+        selectedClipIdState.value?.let { lastUndoRedoSelectedClipId = it }
         selectedClipIdState.value = null
         onPersist(previous, "undo saved")
         onUndoRedo(previous)
@@ -97,6 +111,7 @@ class TimelineEditCoordinator(
         val next = redoStack.removeLastOrNull() ?: return
         undoStack.add(demoState)
         demoState = next
+        selectedClipIdState.value?.let { lastUndoRedoSelectedClipId = it }
         selectedClipIdState.value = null
         onPersist(next, "redo saved")
         onUndoRedo(next)
@@ -266,6 +281,42 @@ class TimelineEditCoordinator(
         if (updated == demoState) return
         applyEdit(updated)
         onPersist(updated, "audio detached")
+    }
+
+    /**
+     * TASK-009A §1.4: attaches a real extracted WAV as a linked audio clip in
+     * one undoable edit. Returns false (no edit) when the helper is a no-op.
+     */
+    fun attachExtractedAudio(
+        sourceClipId: String,
+        wavUri: String,
+        wavSizeBytes: Long,
+        extractedDurationUs: Long,
+    ): Boolean {
+        val updated =
+            ExtractedAudioProjectHelper.attachExtractedAudioClip(
+                state = demoState,
+                sourceClipId = sourceClipId,
+                wavUri = wavUri,
+                wavSizeBytes = wavSizeBytes,
+                extractedDurationUs = extractedDurationUs,
+            )
+        if (updated == demoState) return false
+        applyEdit(updated)
+        onPersist(updated, "Audio extracted")
+        return true
+    }
+
+    /** TASK-009A §2.2: pastes a copied FX/transform stack onto [targetClipId] in one undoable edit. */
+    fun pasteFxToClip(
+        targetClipId: String,
+        copied: CopiedFxStack,
+    ): Boolean {
+        val updated = StudioClipboardHelper.pasteFxToClip(demoState, targetClipId, copied)
+        if (updated == demoState) return false
+        applyEdit(updated)
+        onPersist(updated, "Pasted ${copied.summary}")
+        return true
     }
 
     fun deleteClip(

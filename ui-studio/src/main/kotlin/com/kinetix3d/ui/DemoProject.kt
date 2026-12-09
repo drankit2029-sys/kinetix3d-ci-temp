@@ -6,6 +6,7 @@
 
 package com.kinetix3d.ui
 
+import com.kinetix3d.model.AssetKind
 import com.kinetix3d.model.AudioClipPayload
 import com.kinetix3d.model.ClipNode
 import com.kinetix3d.model.CompSettings
@@ -250,4 +251,57 @@ internal fun rebindV1ClipForAsset(
             compositions = state.compositions.putting(composition.compositionId, updatedComposition),
         )
     return updatedState to targetPlayheadUs
+}
+
+/**
+ * TASK-009A §3.4: appends [asset] as a NEW clip at the end of V1 (never rebinding
+ * or replacing an existing clip). Ensures a real V1 video track exists, upserts
+ * the asset into the media pool and returns the updated state plus the new
+ * clip's timeline start. Pure: unit-testable on the JVM.
+ */
+internal fun appendV1ClipForAsset(
+    state: ProjectState,
+    asset: MediaAssetDescriptor,
+): Pair<ProjectState, Long> {
+    val composition = state.activeComposition()
+    val hasV1 = composition.tracks.any { it.trackId == "V1" && it.type == TrackType.VIDEO }
+    val withTrack =
+        if (hasV1) {
+            state
+        } else {
+            val tracks = composition.tracks.add(TrackNode("V1", TrackType.VIDEO))
+            state.copy(
+                compositions = state.compositions.putting(composition.compositionId, composition.copy(tracks = tracks)),
+            )
+        }
+    val comp = withTrack.activeComposition()
+    val v1Clips = comp.clips.values.filter { it.trackId == "V1" }
+    val startUs = maxOf(0L, v1Clips.maxOfOrNull { it.timelineOutUs } ?: 0L)
+    val duration =
+        if (asset.kind == AssetKind.IMAGE || asset.durationUs <= 0L) {
+            MIN_IMAGE_CLIP_US
+        } else {
+            asset.durationUs.coerceAtLeast(MIN_BOUND_CLIP_US)
+        }
+    val clipId =
+        generateSequence(1) { it + 1 }
+            .map { "v1-append-${asset.assetId}-$it" }
+            .first { it !in comp.clips }
+    val clip =
+        ClipNode(
+            clipId = clipId,
+            trackId = "V1",
+            timelineInUs = startUs,
+            timelineOutUs = startUs + duration,
+            sourceInUs = 0L,
+            sourceOutUs = duration,
+            assetId = asset.assetId,
+        )
+    val updatedComp = comp.copy(clips = comp.clips.putting(clipId, clip))
+    val updated =
+        withTrack.copy(
+            mediaPool = withTrack.mediaPool.putting(asset.assetId, asset),
+            compositions = withTrack.compositions.putting(comp.compositionId, updatedComp),
+        )
+    return updated to startUs
 }
