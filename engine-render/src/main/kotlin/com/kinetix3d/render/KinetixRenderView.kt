@@ -67,7 +67,9 @@ class KinetixRenderView
         val glslErrors: StateFlow<List<GlslError>> = glslErrorsMutable.asStateFlow()
 
         init {
-            renderThread.setSourcePath(findTestMedia(context))
+            if (allowTestFixtureAutoload) {
+                renderThread.setSourcePath(findTestMedia(context))
+            }
             renderThread.setStatsListener { stats -> post { onStats?.invoke(stats) } }
             renderThread.setSourceErrorListener { message -> post { onSourceError?.invoke(message) } }
             renderThread.setGlslErrorsListener { errors -> glslErrorsMutable.value = errors }
@@ -270,6 +272,14 @@ class KinetixRenderView
         }
 
         companion object {
+            /**
+             * TASK-008E P0-1: production/user launches must never auto-load leftover
+             * kinetix-test.mp4 / kinetix-test.png color bars. Debug automation opts in
+             * explicitly via the FLAG_DEBUGGABLE-gated kinetix_autoload_test_fixture extra.
+             */
+            @Volatile
+            var allowTestFixtureAutoload: Boolean = false
+
             /** Demo media lookup shared by the preview and the export session. */
             fun findTestMedia(context: Context): String? {
                 val directory = context.getExternalFilesDir(null) ?: return null

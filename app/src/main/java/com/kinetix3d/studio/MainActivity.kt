@@ -48,7 +48,8 @@ import com.kinetix3d.ui.PermissionGuideState
 import com.kinetix3d.ui.PermissionKind
 import com.kinetix3d.ui.PermissionSnapshot
 import com.kinetix3d.ui.demoMediaPath
-import com.kinetix3d.ui.demoProjectState
+import com.kinetix3d.ui.emptyProjectState
+import com.kinetix3d.ui.setTestFixtureAutoloadAllowed
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
@@ -69,6 +70,9 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         if (isDebuggable) {
+            // TASK-008E P0-1: reset on every intent so a stale true never leaks
+            // across warm relaunches into a clean-start launch.
+            setTestFixtureAutoloadAllowed(intent.getBooleanExtra("kinetix_autoload_test_fixture", false))
             debugAutomationState.value = parseDebugAutomation(intent)
         }
     }
@@ -94,6 +98,7 @@ class MainActivity : ComponentActivity() {
                 }
         }
         if (isDebuggable) {
+            setTestFixtureAutoloadAllowed(intent.getBooleanExtra("kinetix_autoload_test_fixture", false))
             debugAutomationState.value = parseDebugAutomation(intent)
         }
 
@@ -308,7 +313,7 @@ class MainActivity : ComponentActivity() {
                     ioScope.launch {
                         val listed =
                             withContext(Dispatchers.IO) {
-                                catalog.create(projectId, demoProjectState().copy(projectId = projectId))
+                                catalog.create(projectId, emptyProjectState(projectId = projectId))
                                 catalog.list()
                             }
                         projects = listed
@@ -350,6 +355,8 @@ class MainActivity : ComponentActivity() {
         // TASK-006F: deterministic paused-frame extras for the uncheatable FX gate.
         val debugFx = intent.getStringExtra("kinetix_debug_fx")
         val seekUs = intent.getLongExtra("kinetix_seek_us", -1L)
+        // TASK-008E P0-1: real SAF content:// import (exercises handleImportUri).
+        val importUri = intent.getStringExtra("kinetix_import_uri")
         val hasAny =
             importPath != null ||
                 autoPlay ||
@@ -369,7 +376,8 @@ class MainActivity : ComponentActivity() {
                 openGlslEditor ||
                 exportFormat != null ||
                 debugFx != null ||
-                seekUs >= 0L
+                seekUs >= 0L ||
+                importUri != null
         if (!hasAny) return null
         return DebugAutomationConfig(
             importPath = importPath,
@@ -391,6 +399,7 @@ class MainActivity : ComponentActivity() {
             exportFormat = exportFormat,
             debugFx = debugFx,
             seekUs = seekUs,
+            importUri = importUri,
             nonce = System.nanoTime(),
         )
     }

@@ -37,44 +37,55 @@ class AdaptiveViewportLayoutMathTest {
     }
 
     @Test
-    fun `phone landscape balanced gives preview at least half width and 45 percent timeline`() {
+    fun `phone landscape balanced is full-width preview with 58 percent timeline`() {
         val mode = classifyStudioLayout(780, 360)
         assertEquals(StudioLayoutMode.COMPACT_LANDSCAPE, mode)
         val weights = AdaptiveViewportLayoutMath.weightsFor(mode, StudioFocusMode.BALANCED)
-        assertTrue(weights.previewWidthWeight >= 0.50f)
-        assertEquals(0.56f, weights.previewWidthWeight, 0.0001f)
-        assertEquals(0.44f, weights.sidePanelWidthWeight, 0.0001f)
-        assertEquals(0.45f, weights.timelineHeightWeight, 0.0001f)
-        assertEquals(0.55f, weights.previewHeightWeight, 0.0001f)
+        assertEquals(1f, weights.previewWidthWeight, 0.0001f)
+        assertEquals(0f, weights.sidePanelWidthWeight, 0.0001f)
+        assertEquals(0.58f, weights.timelineHeightWeight, 0.0001f)
+        assertEquals(0.42f, weights.previewHeightWeight, 0.0001f)
         assertEquals(1f, weights.previewHeightWeight + weights.timelineHeightWeight, 0.0001f)
-        assertTrue(weights.topBarHeightDp > 0)
-        assertEquals(36, weights.topBarHeightDp)
-        // 360dp-tall landscape: 45% timeline (~162dp) minus 36dp unified bar +
-        // 28dp ruler leaves room for two 40dp tracks. The existing
-        // StudioWindowLayoutTest metric budget uses the same chrome heights.
-        val timelineHeightDp = 360f * weights.timelineHeightWeight
-        val tracksViewport = timelineHeightDp - weights.topBarHeightDp - 28f
-        assertTrue(tracksViewport >= 80f)
+        assertEquals(32, weights.topBarHeightDp)
     }
 
     @Test
-    fun `phone landscape focus modes keep calibrated splits`() {
+    fun `phone landscape focus modes keep calibrated splits and full-width preview`() {
         val mode = StudioLayoutMode.COMPACT_LANDSCAPE
         val timeline = AdaptiveViewportLayoutMath.weightsFor(mode, StudioFocusMode.FOCUS_TIMELINE)
         assertEquals(0.72f, timeline.timelineHeightWeight, 0.0001f)
         assertEquals(0.28f, timeline.previewHeightWeight, 0.0001f)
-        assertEquals(0.56f, timeline.previewWidthWeight, 0.0001f)
+        assertEquals(1f, timeline.previewWidthWeight, 0.0001f)
+        assertEquals(0f, timeline.sidePanelWidthWeight, 0.0001f)
         val deck = AdaptiveViewportLayoutMath.weightsFor(mode, StudioFocusMode.FOCUS_DECK)
         assertEquals(0.72f, deck.timelineHeightWeight, 0.0001f)
         assertEquals(0.28f, deck.previewHeightWeight, 0.0001f)
         val preview = AdaptiveViewportLayoutMath.weightsFor(mode, StudioFocusMode.FOCUS_PREVIEW)
-        assertEquals(0.28f, preview.timelineHeightWeight, 0.0001f)
-        assertEquals(0.72f, preview.previewHeightWeight, 0.0001f)
-        assertEquals(0.62f, preview.previewWidthWeight, 0.0001f)
+        assertEquals(0.36f, preview.timelineHeightWeight, 0.0001f)
+        assertEquals(0.64f, preview.previewHeightWeight, 0.0001f)
+        assertEquals(1f, preview.previewWidthWeight, 0.0001f)
         for (focus in StudioFocusMode.entries) {
             val w = AdaptiveViewportLayoutMath.weightsFor(mode, focus)
             assertEquals(1f, w.previewHeightWeight + w.timelineHeightWeight, 0.0001f)
-            assertTrue(w.previewWidthWeight >= 0.50f)
+            assertEquals(1f, w.previewWidthWeight, 0.0001f)
+            assertEquals(0f, w.sidePanelWidthWeight, 0.0001f)
+            assertEquals(32, w.topBarHeightDp)
+        }
+    }
+
+    @Test
+    fun `phone landscape track budget survives compact transport and 48dp ruler band`() {
+        val mode = StudioLayoutMode.COMPACT_LANDSCAPE
+        val compactTransportDp = 36f
+        // TASK-008E §3.1: 32.dp visual ruler inside a 48.dp touch band.
+        val compactRulerDp = 48f
+        val weights = AdaptiveViewportLayoutMath.weightsFor(mode, StudioFocusMode.BALANCED)
+        for (heightDp in listOf(360f, 384f)) {
+            val navBarDp = 24f
+            val usableH =
+                (heightDp - navBarDp - weights.topBarHeightDp - 2f) * weights.timelineHeightWeight -
+                    compactTransportDp - compactRulerDp
+            assertTrue("usableH=$usableH height=$heightDp", usableH >= 84f)
         }
     }
 

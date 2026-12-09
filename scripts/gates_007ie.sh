@@ -287,11 +287,17 @@ run_tail_clip() {
       adb -s "$PHONE" logcat -c >/dev/null 2>&1 || true
       if launch_app --es kinetix_import_path "$FIXTURE_REMOTE" --el kinetix_seek_us 1500000; then launched=1; poll_stats_latched 20 || log_assert "gate_d_${name}_latched_poll_timeout vd_alive=$(vd_alive && echo yes || echo no) attempt=$attempt"; fi
     else
-      if launch_app; then launched=1; sleep 4; fi
+      # TASK-008E clean start: t2 needs a real V1 clip to select; import the same
+      # fixture as t4 (t1/t3 stay on the plain empty launch).
+      if [ "$kind" = t2 ]; then
+        if launch_app --es kinetix_import_path "$FIXTURE_REMOTE" --el kinetix_seek_us 1500000; then launched=1; sleep 4; fi
+      elif launch_app; then
+        launched=1; sleep 4
+      fi
     fi
     if [ "$launched" != "1" ]; then log_assert "gate_d_${name}=FAIL attempt=$attempt launch"; stop_own_session; rm -f "$sess"; continue; fi
     if [ "$kind" = t1 ]; then tap_xy 362 62; sleep 2; capture_vd_png "$LOG_DIR/verify_pre_${name}.png" 1 || true; fi
-    if [ "$kind" = t2 ]; then tap_xy 400 1810; sleep 1; capture_vd_png "$LOG_DIR/verify_pre_${name}.png" 1 || true; fi
+    if [ "$kind" = t2 ]; then tap_xy 400 1700; sleep 1; capture_vd_png "$LOG_DIR/verify_pre_${name}.png" 1 || true; fi
     if [ "$kind" = t3 ]; then adb -s "$PHONE" shell input -d "$VD_ID" swipe 800 62 200 62 300; sleep 1; tap_xy 340 62; sleep 1; fi
     if ! vd_alive; then log_assert "gate_d_${name}=FAIL attempt=$attempt VD died before tap (infra)"; stop_own_session; rm -f "$sess"; continue; fi
     if ! vd_focus_pkg; then log_assert "gate_d_${name}=INFRA_FOCUS_LOST attempt=$attempt foreign-VD-race (focus not $PKG)"; stop_own_session; rm -f "$sess"; continue; fi
@@ -299,7 +305,7 @@ run_tail_clip() {
     if [ "$kind" = t4 ]; then adb -s "$PHONE" logcat -c >/dev/null 2>&1 || true; fi
     case "$kind" in
       t1) tap_xy 540 1137 ;;
-      t2) tap_xy 168 1665 ;;
+      t2) tap_xy 182 1625 ;;
       t3) tap_xy 610 62 ;;
       t4) adb -s "$PHONE" shell input -d "$VD_ID" keyevent KEYCODE_SPACE >/dev/null 2>&1 ;;
     esac
@@ -317,7 +323,7 @@ run_tail_clip() {
     # back to the full-height Timeline before the recording stops.
     if [ "$kind" = t2 ]; then
       capture_vd_png "$LOG_DIR/verify_t2_deck_open.png" 1 || true
-      tap_xy 967 1170; sleep 0.6
+      tap_xy 976 1193; sleep 0.6
       log_assert "gate_d_${name}_done_tapped attempt=$attempt"
     fi
     stop_own_session

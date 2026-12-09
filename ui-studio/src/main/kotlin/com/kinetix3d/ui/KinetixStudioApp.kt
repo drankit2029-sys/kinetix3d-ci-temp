@@ -15,6 +15,7 @@
 package com.kinetix3d.ui
 
 import android.content.Context
+import android.net.Uri
 import android.provider.OpenableColumns
 import android.util.Log
 import androidx.activity.compose.BackHandler
@@ -142,6 +143,8 @@ data class DebugAutomationConfig(
     // TASK-006F deterministic paused-frame extras (Gate B)
     val debugFx: String? = null,
     val seekUs: Long = -1L,
+    // TASK-008E P0-1/P0-4: real SAF content:// import path for Gate 2 (debuggable only).
+    val importUri: String? = null,
     val nonce: Long = System.nanoTime(),
 )
 
@@ -163,7 +166,16 @@ internal fun resolveEffectiveNodeGraph(
 ): NodeGraph = nodeStudioGraph ?: demoGraph
 
 /** Demo media lookup exposed to :app without leaking the engine-render dependency. */
-fun demoMediaPath(context: Context): String? = KinetixRenderView.findTestMedia(context)
+fun demoMediaPath(context: Context): String? =
+    if (KinetixRenderView.allowTestFixtureAutoload) KinetixRenderView.findTestMedia(context) else null
+
+/**
+ * TASK-008E P0-1: lets :app (which does not depend on :engine-render) opt the
+ * preview into leftover test-fixture autoload strictly for debuggable runs.
+ */
+fun setTestFixtureAutoloadAllowed(allowed: Boolean) {
+    KinetixRenderView.allowTestFixtureAutoload = allowed
+}
 
 @Composable
 fun KinetixStudioApp(
@@ -716,6 +728,14 @@ fun KinetixStudioApp(
         overlayClipProvider = overlayClipProvider,
         overlaySourcePathProvider = overlaySourcePathProvider,
     )
+
+    // TASK-008E P0-1/P0-4: real SAF content:// import hook for Gate 2. Exercises the
+    // exact contentResolver.openInputStream + OpenableColumns.DISPLAY_NAME + describeFile
+    // + MediaCodecSource pipeline (never the synthetic kinetix_import_path bypass).
+    LaunchedEffect(debugAutomation) {
+        val importUri = debugAutomation?.importUri ?: return@LaunchedEffect
+        media.handleImportUri(Uri.parse(importUri))
+    }
 
     StudioDebugAutomationEffect(
         holder = holder,

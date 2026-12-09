@@ -32,11 +32,11 @@ import com.kinetix3d.ui.SafeZonePreset
 import com.kinetix3d.ui.StudioFocusMode
 import com.kinetix3d.ui.StudioWorkspaceMode
 import com.kinetix3d.ui.ViewportOverlayMode
-import com.kinetix3d.ui.demoProjectState
+import com.kinetix3d.ui.emptyProjectState
 
 @Stable
 class StudioStateHolder(
-    initialProject: ProjectState = demoProjectState(),
+    initialProject: ProjectState = emptyProjectState(),
     initialMediaPath: String? = null,
 ) {
     // ---- Non-delegated hot state (NEVER read in the root composition body) ----

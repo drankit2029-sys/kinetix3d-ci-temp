@@ -372,7 +372,9 @@ class RenderThread(
         val decoderLeases = ensureDecoderPool()
         val source =
             if (isVideoPath(resolvedPath)) {
-                MediaCodecSource(resolvedPath, decoderLeases) { requestFrame() }
+                MediaCodecSource(resolvedPath, decoderLeases, { requestFrame() }) { msg ->
+                    sourceErrorListener?.invoke(msg)
+                }
             } else {
                 MediaSource(resolvedPath)
             }
@@ -384,7 +386,9 @@ class RenderThread(
                 }
 
                 isVideoPath(overlayPath) -> {
-                    MediaCodecSource(overlayPath, decoderLeases) { requestFrame() }
+                    MediaCodecSource(overlayPath, decoderLeases, { requestFrame() }) { msg ->
+                        sourceErrorListener?.invoke(msg)
+                    }
                 }
 
                 else -> {

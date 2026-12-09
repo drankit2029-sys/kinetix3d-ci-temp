@@ -6,28 +6,39 @@
 package com.kinetix3d.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
+import com.kinetix3d.ui.theme.KinetixCyan
 import com.kinetix3d.ui.theme.ObsidianCanvas
 import com.kinetix3d.ui.theme.ObsidianHairline
 import com.kinetix3d.ui.theme.ObsidianPanel
@@ -170,37 +181,75 @@ fun CompactLandscapeShell(
 ) {
     val weights =
         AdaptiveViewportLayoutMath.weightsFor(StudioLayoutMode.COMPACT_LANDSCAPE, focusMode)
-    Column(modifier = Modifier.fillMaxSize()) {
-        topBarSlot(
+    // TASK-008E §4.1: side panel becomes a dismissible overlay drawer, so
+    // Modifier.weight(0f) can NEVER execute in the main column.
+    var showLandscapeFxDrawer by rememberSaveable { mutableStateOf(false) }
+    Box(
+        modifier =
             Modifier
-                .fillMaxWidth()
-                .height(weights.topBarHeightDp.dp),
-        )
-        HDivider()
-        Row(
-            modifier =
+                .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .displayCutoutPadding(),
+    ) {
+        Column(modifier = Modifier.fillMaxSize()) {
+            topBarSlot(
                 Modifier
                     .fillMaxWidth()
-                    .weight(weights.previewHeightWeight),
-        ) {
-            previewSlot(
-                Modifier
-                    .weight(weights.previewWidthWeight)
-                    .fillMaxHeight(),
+                    .height(weights.topBarHeightDp.dp),
             )
-            VDivider()
-            sidePanelSlot(
+            HDivider()
+            Box(
+                modifier =
+                    Modifier
+                        .fillMaxWidth()
+                        .weight(weights.previewHeightWeight),
+            ) {
+                previewSlot(Modifier.fillMaxSize())
+                // >= 48.dp FX pill replaces the crushed side panel in the preview row.
+                Box(
+                    modifier =
+                        Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(6.dp)
+                            .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(ObsidianPanel, RoundedCornerShape(999.dp))
+                            .clickable { showLandscapeFxDrawer = true }
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text("FX", color = KinetixCyan)
+                }
+            }
+            HDivider()
+            timelineSlot(
                 Modifier
-                    .weight(weights.sidePanelWidthWeight)
-                    .fillMaxHeight(),
+                    .fillMaxWidth()
+                    .weight(weights.timelineHeightWeight),
             )
         }
-        HDivider()
-        timelineSlot(
-            Modifier
-                .fillMaxWidth()
-                .weight(weights.timelineHeightWeight),
-        )
+        if (showLandscapeFxDrawer) {
+            // Overlay scrim + drawer inside the root Box (zero DialogWindow ->
+            // KinetixRecomp == 0). Tapping the scrim dismisses.
+            Box(
+                modifier =
+                    Modifier
+                        .fillMaxSize()
+                        .background(Color(0x99000000))
+                        .clickable { showLandscapeFxDrawer = false },
+            )
+            Box(
+                modifier =
+                    Modifier
+                        .align(Alignment.CenterEnd)
+                        .widthIn(max = 320.dp)
+                        .fillMaxHeight()
+                        .background(ObsidianCanvas),
+            ) {
+                sidePanelSlot(Modifier.fillMaxSize())
+            }
+        }
     }
 }
 

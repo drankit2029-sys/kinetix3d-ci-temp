@@ -80,24 +80,27 @@ object AdaptiveViewportLayoutMath {
             }
 
             StudioLayoutMode.COMPACT_LANDSCAPE -> {
+                // TASK-008E §4.2: uniform phone-landscape weights across ALL focus
+                // modes: preview takes the full width (side panel is an overlay
+                // drawer), 32.dp top bar, 0.42/0.58 balanced split.
                 when (focusMode) {
                     StudioFocusMode.BALANCED -> {
                         AdaptiveShellWeights(
-                            previewHeightWeight = 0.55f,
-                            timelineHeightWeight = 0.45f,
-                            previewWidthWeight = 0.56f,
-                            sidePanelWidthWeight = 0.44f,
-                            topBarHeightDp = 36,
+                            previewHeightWeight = 0.42f,
+                            timelineHeightWeight = 0.58f,
+                            previewWidthWeight = 1f,
+                            sidePanelWidthWeight = 0f,
+                            topBarHeightDp = 32,
                         )
                     }
 
                     StudioFocusMode.FOCUS_PREVIEW -> {
                         AdaptiveShellWeights(
-                            previewHeightWeight = 0.72f,
-                            timelineHeightWeight = 0.28f,
-                            previewWidthWeight = 0.62f,
-                            sidePanelWidthWeight = 0.38f,
-                            topBarHeightDp = 36,
+                            previewHeightWeight = 0.64f,
+                            timelineHeightWeight = 0.36f,
+                            previewWidthWeight = 1f,
+                            sidePanelWidthWeight = 0f,
+                            topBarHeightDp = 32,
                         )
                     }
 
@@ -105,9 +108,9 @@ object AdaptiveViewportLayoutMath {
                         AdaptiveShellWeights(
                             previewHeightWeight = 0.28f,
                             timelineHeightWeight = 0.72f,
-                            previewWidthWeight = 0.56f,
-                            sidePanelWidthWeight = 0.44f,
-                            topBarHeightDp = 36,
+                            previewWidthWeight = 1f,
+                            sidePanelWidthWeight = 0f,
+                            topBarHeightDp = 32,
                         )
                     }
                 }

@@ -9,6 +9,7 @@ package com.kinetix3d.render
 
 import android.graphics.SurfaceTexture
 import android.media.MediaCodec
+import android.media.MediaCodecList
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.opengl.GLES11Ext
@@ -27,6 +28,7 @@ class MediaCodecSource(
     private val path: String,
     private val decoderPool: DecoderPool? = null,
     private val onFrameAvailable: (() -> Unit)? = null,
+    private val onSourceError: ((String) -> Unit)? = null,
 ) : SourceTexture {
     override var textureId = 0
         private set
@@ -275,11 +277,13 @@ class MediaCodecSource(
             latchedSourceWidth = displayWidth
             latchedSourceHeight = displayHeight
             val mime = format.getString(MediaFormat.KEY_MIME) ?: return
-            val decoder = MediaCodec.createDecoderByType(mime)
+            val videoSurface = surface
+            if (videoSurface == null) {
+                Log.w(TAG, "decode loop has no output surface for $path")
+                return
+            }
+            val decoder = configureDecoderWithFallback(mime, format, videoSurface) ?: return
             codec = decoder
-            configureSdrTransfer(format)
-            decoder.configure(format, surface, null, 0)
-            decoder.start()
             ready = true
             val state = DecodeState()
             val info = MediaCodec.BufferInfo()
@@ -339,16 +343,90 @@ class MediaCodecSource(
         }
     }
 
-    /** On API 31+ (S) request SDR video transfer so 10-bit HDR10/HLG never produce neon/magenta/green P010 corruption. */
-    private fun configureSdrTransfer(format: MediaFormat) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            applySdrTransferRequest(format)
+    /**
+     * TASK-008E P0-1: OEM HEVC 10-bit / HDR10+ resilient configure.
+     * Attempt 1: hardware decoder + SDR transfer request (API 31+).
+     * Attempt 2: hardware decoder without KEY_COLOR_TRANSFER_REQUEST (API 31+).
+     * Attempt 3: software c2.android.* / OMX.google.* decoder.
+     * Returns null after reporting a human-readable error (the decode thread never crashes).
+     */
+    private fun configureDecoderWithFallback(
+        mime: String,
+        format: MediaFormat,
+        surface: Surface,
+    ): MediaCodec? {
+        var lastFailure: Throwable? = null
+        for (attempt in DecoderFallbackPolicy.attemptSequence(Build.VERSION.SDK_INT)) {
+            var decoder: MediaCodec? = null
+            try {
+                decoder =
+                    when (attempt) {
+                        DecoderConfigureAttempt.HARDWARE_SDR_TRANSFER -> {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                                applySdrTransferRequest(format)
+                            }
+                            MediaCodec.createDecoderByType(mime)
+                        }
+
+                        DecoderConfigureAttempt.HARDWARE_PLAIN -> {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                                removeSdrTransferRequest(format)
+                            }
+                            MediaCodec.createDecoderByType(mime)
+                        }
+
+                        DecoderConfigureAttempt.SOFTWARE -> {
+                            val softwareName = findSoftwareDecoderName(mime)
+                            if (softwareName == null) {
+                                Log.w(TAG, "no software decoder available for $mime")
+                                null
+                            } else {
+                                MediaCodec.createByCodecName(softwareName)
+                            }
+                        }
+                    }
+                if (decoder == null) continue
+                decoder.configure(format, surface, null, 0)
+                decoder.start()
+                Log.d(TAG, "decoder configured attempt=$attempt mime=$mime codec=${decoder.name}")
+                return decoder
+            } catch (t: Throwable) {
+                lastFailure = t
+                Log.w(TAG, "decoder configure attempt=$attempt failed for $mime", t)
+                runCatching { decoder?.release() }
+            }
         }
+        Log.e(TAG, "all decoder configure attempts failed for $mime", lastFailure)
+        onSourceError?.invoke(DecoderFallbackPolicy.errorMessage(mime))
+        return null
     }
 
+    private fun findSoftwareDecoderName(mime: String): String? =
+        runCatching {
+            MediaCodecList(MediaCodecList.REGULAR_CODECS)
+                .codecInfos
+                .firstOrNull { info ->
+                    DecoderFallbackPolicy.isSoftwareCodecCandidate(
+                        codecName = info.name,
+                        isEncoder = info.isEncoder,
+                        supportedTypes = info.supportedTypes.toList(),
+                        mime = mime,
+                    )
+                }?.name
+        }.onFailure { t ->
+            Log.w(TAG, "software decoder search failed for $mime", t)
+        }.getOrNull()
+
+    /** On API 31+ (S) request SDR video transfer so 10-bit HDR10/HLG never produce neon/magenta/green P010 corruption. */
     @RequiresApi(Build.VERSION_CODES.S)
     private fun applySdrTransferRequest(format: MediaFormat) {
         format.setInteger(MediaFormat.KEY_COLOR_TRANSFER_REQUEST, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+    }
+
+    /** TASK-008E: drop the SDR transfer request for OEM decoders that reject it. */
+    @RequiresApi(Build.VERSION_CODES.S)
+    private fun removeSdrTransferRequest(format: MediaFormat) {
+        format.removeKey(MediaFormat.KEY_COLOR_TRANSFER_REQUEST)
     }
 
     private fun decodeNext(
@@ -525,4 +603,51 @@ class MediaCodecSource(
         private const val OPPORTUNISTIC_RENDER_WINDOW_NANOS = 150_000_000L
         private const val MAX_CONSECUTIVE_SEEK_FAILURES = 3
     }
+}
+
+/** One decoder configure strategy, tried in order until one succeeds. */
+internal enum class DecoderConfigureAttempt {
+    /** Hardware decoder with an SDR transfer request (API 31+ only). */
+    HARDWARE_SDR_TRANSFER,
+
+    /** Hardware decoder without KEY_COLOR_TRANSFER_REQUEST. */
+    HARDWARE_PLAIN,
+
+    /** Software c2.android.* / OMX.google.* decoder. */
+    SOFTWARE,
+}
+
+/**
+ * Pure, JVM-testable decoder fallback policy for TASK-008E P0-1.
+ * Keeps the OEM HEVC 10-bit / HDR10+ recovery order out of the Android-only
+ * MediaCodec wiring so it is unit-testable without a device.
+ */
+internal object DecoderFallbackPolicy {
+    const val SDR_TRANSFER_MIN_SDK: Int = 31
+
+    fun attemptSequence(sdkInt: Int): List<DecoderConfigureAttempt> =
+        if (sdkInt >= SDR_TRANSFER_MIN_SDK) {
+            listOf(
+                DecoderConfigureAttempt.HARDWARE_SDR_TRANSFER,
+                DecoderConfigureAttempt.HARDWARE_PLAIN,
+                DecoderConfigureAttempt.SOFTWARE,
+            )
+        } else {
+            listOf(DecoderConfigureAttempt.HARDWARE_PLAIN, DecoderConfigureAttempt.SOFTWARE)
+        }
+
+    fun isSoftwareCodecName(codecName: String): Boolean =
+        codecName.startsWith("c2.android.") || codecName.startsWith("OMX.google.")
+
+    fun isSoftwareCodecCandidate(
+        codecName: String,
+        isEncoder: Boolean,
+        supportedTypes: List<String>,
+        mime: String,
+    ): Boolean =
+        !isEncoder &&
+            supportedTypes.any { it.equals(mime, ignoreCase = true) } &&
+            isSoftwareCodecName(codecName)
+
+    fun errorMessage(mime: String): String = "Unable to decode $mime video on this device"
 }
