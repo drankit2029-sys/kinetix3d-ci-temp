@@ -4,8 +4,8 @@
 # BEFORE dumpsys framestats; t4 uses --allow-capture-duplicates (Option 1).
 # TASK-008A §3.3: t2 gesture is now select clip -> tap "Transform" (contextual
 # OmniTrackpadDeck + "Done") -> tap "Done" -> full-height Timeline. Measured
-# VD coords (1080x2340): select V1 clip (400,1810), Transform pill (168,1665),
-# Done button (967,1170). vd_focus_pkg pre-tap guard + SIGTERM stop preserved.
+# VD coords (1080x2340, recalibrated 2026-12-10): select V1 clip (400,2010),
+# Transform pill (182,1934), Done button (976,1193). vd_focus_pkg pre-tap guard + SIGTERM stop preserved.
 set -u
 # TASK-008C §5.2: re-entrant shared-device flock lock. The outer invocation
 # takes /tmp/sm_m366b_adb.lock (blocking up to 900s against concurrent
@@ -16,7 +16,8 @@ if [ "${SM_M366B_LOCK_HELD:-0}" != "1" ]; then
   export SM_M366B_LOCK_HELD=1
   exec flock -w 900 /tmp/sm_m366b_adb.lock "$0" "$@"
 fi
-cd "/mnt/Storage/Projects/God level video editor/wt-007i"
+REPO_ROOT="${REPO_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+cd "$REPO_ROOT"
 LOG_DIR="${LOG_DIR:-/tmp/kinetix-007i-e-logs}"; mkdir -p "$LOG_DIR"
 PKG="com.kinetix3d.studio"; PHONE="RZCY61Z8TPD"
 FIXTURE_LOCAL="/tmp/kinetix_rc1_fixture_15s.mp4"
@@ -78,7 +79,7 @@ PY
   [ $? -eq 0 ] || { log_assert "ANIMATION_SCALE_FAIL $key"; exit 2; }
 done
 
-DEBUG_APK="app/build/outputs/apk/debug/app-debug.apk"; test -f "$DEBUG_APK"
+DEBUG_APK="${KINETIX_APK:-$REPO_ROOT/app/build/outputs/apk/debug/app-debug.apk}"; test -f "$DEBUG_APK"
 INSTALL_OUT=$(adb -s "$PHONE" install -r "$DEBUG_APK" 2>&1) || {
   if echo "$INSTALL_OUT" | grep -q "INSTALL_FAILED_UPDATE_INCOMPATIBLE"; then adb -s "$PHONE" uninstall com.kinetix3d.studio; INSTALL_OUT=$(adb -s "$PHONE" install "$DEBUG_APK" 2>&1); else echo "$INSTALL_OUT"; log_assert "install FAIL"; exit 1; fi
 }
@@ -161,7 +162,7 @@ if start_session ""; then
     if poll_logcat "latched=true" 20; then log_assert "gate_a_latched=1"; else log_assert "gate_a_latched=0 vd_alive=$(vd_alive && echo yes || echo no)"; fi
     sleep 1; adb -s "$PHONE" shell input -d "$VD_ID" keyevent KEYCODE_SPACE >/dev/null 2>&1; PLAY_OK=0; sleep 0.5
     if frames_advancing; then PLAY_OK=1; log_assert "gate_a_play_method=KEYCODE_SPACE"; fi
-    if [ "$PLAY_OK" != "1" ]; then tap_xy 278 1440; log_assert "gate_a_play_method=FALLBACK_TAP_278_1440"; sleep 0.5; if frames_advancing; then PLAY_OK=1; fi; fi
+    if [ "$PLAY_OK" != "1" ]; then tap_xy 535 1433; log_assert "gate_a_play_method=FALLBACK_TAP_535_1433"; sleep 0.5; if frames_advancing; then PLAY_OK=1; fi; fi
     log_assert "gate_a_play_advancing=$PLAY_OK vd_alive=$(vd_alive && echo yes || echo no)"
     adb -s "$PHONE" logcat -c >/dev/null 2>&1; sleep 5.5; adb -s "$PHONE" logcat -d > "$LOG_DIR/gate_a_logcat.txt" 2>/dev/null
   else log_assert "gate_a launch FAILED"; adb -s "$PHONE" logcat -d > "$LOG_DIR/gate_a_logcat.txt" 2>/dev/null; fi
@@ -297,7 +298,7 @@ run_tail_clip() {
     fi
     if [ "$launched" != "1" ]; then log_assert "gate_d_${name}=FAIL attempt=$attempt launch"; stop_own_session; rm -f "$sess"; continue; fi
     if [ "$kind" = t1 ]; then tap_xy 362 62; sleep 2; capture_vd_png "$LOG_DIR/verify_pre_${name}.png" 1 || true; fi
-    if [ "$kind" = t2 ]; then tap_xy 400 1700; sleep 1; capture_vd_png "$LOG_DIR/verify_pre_${name}.png" 1 || true; fi
+    if [ "$kind" = t2 ]; then tap_xy 400 2010; sleep 1; capture_vd_png "$LOG_DIR/verify_pre_${name}.png" 1 || true; fi
     if [ "$kind" = t3 ]; then adb -s "$PHONE" shell input -d "$VD_ID" swipe 800 62 200 62 300; sleep 1; tap_xy 340 62; sleep 1; fi
     if ! vd_alive; then log_assert "gate_d_${name}=FAIL attempt=$attempt VD died before tap (infra)"; stop_own_session; rm -f "$sess"; continue; fi
     if ! vd_focus_pkg; then log_assert "gate_d_${name}=INFRA_FOCUS_LOST attempt=$attempt foreign-VD-race (focus not $PKG)"; stop_own_session; rm -f "$sess"; continue; fi
@@ -305,7 +306,7 @@ run_tail_clip() {
     if [ "$kind" = t4 ]; then adb -s "$PHONE" logcat -c >/dev/null 2>&1 || true; fi
     case "$kind" in
       t1) tap_xy 540 1137 ;;
-      t2) tap_xy 182 1625 ;;
+      t2) tap_xy 182 1934 ;;
       t3) tap_xy 610 62 ;;
       t4) adb -s "$PHONE" shell input -d "$VD_ID" keyevent KEYCODE_SPACE >/dev/null 2>&1 ;;
     esac
@@ -397,8 +398,8 @@ P4_SETTINGS_X=985; P4_SETTINGS_Y=62
 P4_HUB_X=540; P4_HUB_Y=1560
 P4_HUB_CLOSE_X=540; P4_HUB_CLOSE_Y=2180
 H1_UNDO_X=340; H1_UNDO_Y=62
-H1_SELECT_CLIP_X=400; H1_SELECT_CLIP_Y=1810
-H1_TRANSFORM_X=168; H1_TRANSFORM_Y=1665
+H1_SELECT_CLIP_X=400; H1_SELECT_CLIP_Y=2010
+H1_TRANSFORM_X=182; H1_TRANSFORM_Y=1934
 H1_DONE_X=967; H1_DONE_Y=1170
 H1_SETTINGS_X=985; H1_SETTINGS_Y=62
 H1_HUB_X=540; H1_HUB_Y=1560
@@ -658,11 +659,13 @@ echo "=== STAGE H1 ===" | tee -a "$ASSERT_LOG"
 H1_OK=1
 H1_SETTINGS_X=873; H1_SETTINGS_Y=62
 H1_NOTNOW_X=540; H1_NOTNOW_Y=2092
-H1_FRAME_STEP_X=731; H1_FRAME_STEP_Y=1278
+H1_FRAME_STEP_X=624; H1_FRAME_STEP_Y=1433
 h1_step() {
   local name="$1"; shift
   local before="$LOG_DIR/h1_${name}_before.png" after="$LOG_DIR/h1_${name}_after.png"
   capture_vd_png "$before" 2 || { log_assert "h1_${name}=FAIL capture_before"; H1_OK=0; return 1; }
+  local focus_try
+  for focus_try in 1 2 3; do vd_focus_pkg && break; sleep 1; done
   if ! vd_focus_pkg; then log_assert "h1_${name}=FAIL focus_lost"; H1_OK=0; return 1; fi
   "$@" || true
   sleep 1.2

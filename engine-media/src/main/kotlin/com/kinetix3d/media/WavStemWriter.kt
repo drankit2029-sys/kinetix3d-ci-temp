@@ -38,6 +38,11 @@ class WavStemWriter(
     private val tmpFile = File(target.absolutePath + ".tmp")
     private val blockAlign = channels * (bitsPerSample / 8)
 
+    // TASK-009A §1.1: dedicated 16 KB PCM payload buffer so streaming writes
+    // never issue one RandomAccessFile.writeByte syscall per sample byte.
+    private val pcmBuf = ByteArray(16 * 1024)
+    private var pcmBufPos = 0
+
     private var raf: RandomAccessFile? = null
     private var finished = false
     private var cancelled = false
@@ -96,11 +101,69 @@ class WavStemWriter(
         while (i + channels <= frameAlignedEnd) {
             var c = 0
             while (c < channels) {
-                writeShortLE(out, samples[i + c])
+                appendPcmShortLE(out, samples[i + c])
                 c++
             }
             i += channels
         }
+    }
+
+    /**
+     * TASK-009A §1.1: appends already-packed little-endian 16-bit PCM bytes.
+     * Frame-aligned like [writePcm16]; large chunks bypass the buffer after a
+     * flush so buffered bytes are never written out of order.
+     */
+    fun writePcm16Bytes(
+        bytes: ByteArray,
+        offset: Int = 0,
+        length: Int = bytes.size - offset,
+    ) {
+        check(!finished && !cancelled) { "WavStemWriter already closed" }
+        require(bitsPerSample == 16) { "writePcm16Bytes requires bitsPerSample=16" }
+        val out = raf ?: error("WavStemWriter not open")
+        val safeOffset = offset.coerceIn(0, bytes.size)
+        val safeLen = length.coerceIn(0, bytes.size - safeOffset)
+        val frameBytes = blockAlign
+        val alignedLen = (safeLen / frameBytes) * frameBytes
+        if (alignedLen <= 0) return
+        if (alignedLen >= pcmBuf.size) {
+            // Never let a direct write overtake previously buffered PCM.
+            flushPcmBuf(out)
+            out.write(bytes, safeOffset, alignedLen)
+            return
+        }
+        val end = safeOffset + alignedLen
+        var i = safeOffset
+        while (i < end) {
+            appendPcmByte(out, bytes[i].toInt())
+            i++
+        }
+    }
+
+    /** Flushes the buffered PCM payload to [out] in one write call. */
+    private fun flushPcmBuf(out: RandomAccessFile) {
+        if (pcmBufPos > 0) {
+            out.write(pcmBuf, 0, pcmBufPos)
+            pcmBufPos = 0
+        }
+    }
+
+    /** Appends one PCM byte, flushing the 16 KB buffer when full. */
+    private fun appendPcmByte(
+        out: RandomAccessFile,
+        b: Int,
+    ) {
+        if (pcmBufPos == pcmBuf.size) flushPcmBuf(out)
+        pcmBuf[pcmBufPos++] = b.toByte()
+    }
+
+    /** Appends one little-endian 16-bit PCM sample via the payload buffer. */
+    private fun appendPcmShortLE(
+        out: RandomAccessFile,
+        value: Short,
+    ) {
+        appendPcmByte(out, value.toInt() and 0xFF)
+        appendPcmByte(out, (value.toInt() ushr 8) and 0xFF)
     }
 
     /**
@@ -112,6 +175,8 @@ class WavStemWriter(
         if (finished) return target
         try {
             val out = raf ?: error("WavStemWriter not open")
+            // TASK-009A §1.1: buffered PCM must land before the header is patched.
+            flushPcmBuf(out)
             val totalData = out.length() - HEADER_BYTES
             // Rewrite sizes in header.
             out.seek(4L)
@@ -155,13 +220,13 @@ class WavStemWriter(
         val v = if (sample.isFinite()) sample else 0f
         if (bitsPerSample == 16) {
             val s = (max(-1f, min(1f, v)) * 32_767f).toInt().coerceIn(-32_768, 32_767)
-            writeShortLE(out, s.toShort())
+            appendPcmShortLE(out, s.toShort())
         } else {
             val s = (max(-1f, min(1f, v)) * 8_388_607f).toInt().coerceIn(-8_388_608, 8_388_607)
             // 24-bit little-endian, 3 bytes.
-            out.writeByte(s and 0xFF)
-            out.writeByte((s ushr 8) and 0xFF)
-            out.writeByte((s ushr 16) and 0xFF)
+            appendPcmByte(out, s and 0xFF)
+            appendPcmByte(out, (s ushr 8) and 0xFF)
+            appendPcmByte(out, (s ushr 16) and 0xFF)
         }
     }
 

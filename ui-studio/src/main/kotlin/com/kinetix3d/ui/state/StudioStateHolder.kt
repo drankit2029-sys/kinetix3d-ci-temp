@@ -22,6 +22,8 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.unit.IntRect
+import com.kinetix3d.model.CopiedCurve
+import com.kinetix3d.model.CopiedFxStack
 import com.kinetix3d.model.ProjectState
 import com.kinetix3d.render.KinetixRenderView
 import com.kinetix3d.render.RenderStats
@@ -33,6 +35,12 @@ import com.kinetix3d.ui.StudioFocusMode
 import com.kinetix3d.ui.StudioWorkspaceMode
 import com.kinetix3d.ui.ViewportOverlayMode
 import com.kinetix3d.ui.emptyProjectState
+
+/** TASK-009A §2.2: strictly monotonic transient banner event (repeats always re-trigger). */
+data class StatusBannerEvent(
+    val seq: Long,
+    val message: String,
+)
 
 @Stable
 class StudioStateHolder(
@@ -94,6 +102,29 @@ class StudioStateHolder(
 
     // ---- Persistence status ----
     val persistenceStatusState = mutableStateOf("in-memory demo")
+
+    // ---- TASK-009A §2.2: transient user-action status banner (decoupled from
+    // background persistenceStatusState) ----
+    private var statusBannerSeq: Long = 0L
+    val statusBannerEventState = mutableStateOf<StatusBannerEvent?>(null)
+
+    fun postStatusBanner(message: String) {
+        if (message.isBlank()) return
+        statusBannerSeq += 1L
+        statusBannerEventState.value = StatusBannerEvent(seq = statusBannerSeq, message = message)
+        // Safe in non-Android-mocked :ui-studio JVM unit tests (no unitTests.isReturnDefaultValues).
+        runCatching {
+            android.util.Log.i(
+                "KinetixWorkflow",
+                "event=status_banner seq=$statusBannerSeq message=$message",
+            )
+        }
+    }
+
+    // ---- TASK-009A §2.2: creator clipboard & extraction guard ----
+    val isExtractingAudioState = mutableStateOf(false)
+    val copiedFxStackState = mutableStateOf<CopiedFxStack?>(null)
+    val copiedCurveState = mutableStateOf<CopiedCurve?>(null)
 
     // ---- Viewport / preview ----
     val renderViewState = mutableStateOf<KinetixRenderView?>(null)

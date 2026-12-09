@@ -7,7 +7,9 @@
 
 package com.kinetix3d.ui
 
+import android.content.Context
 import android.os.Build
+import android.util.Log
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -64,6 +66,7 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.layout
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -75,11 +78,16 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import com.kinetix3d.evaluator.KeyframeEvaluator
+import com.kinetix3d.media.AudioTrackExtractor
+import com.kinetix3d.media.ExtractAudioResult
 import com.kinetix3d.media.ProxyDecisionPolicy
 import com.kinetix3d.media.ScheduledClip
+import com.kinetix3d.model.AudioClipPayload
 import com.kinetix3d.model.ClipNode
+import com.kinetix3d.model.CurveClipboardKind
 import com.kinetix3d.model.DeviceCapabilityProfile
 import com.kinetix3d.model.DirtyRenderLock
+import com.kinetix3d.model.ExtractedAudioProjectHelper
 import com.kinetix3d.model.GraphNode
 import com.kinetix3d.model.HardwareTier
 import com.kinetix3d.model.Keyframe
@@ -92,14 +100,19 @@ import com.kinetix3d.model.OverrideKey
 import com.kinetix3d.model.ProjectEditor
 import com.kinetix3d.model.ProjectState
 import com.kinetix3d.model.Stage3DAndSimSchemas
+import com.kinetix3d.model.StudioClipboardHelper
 import com.kinetix3d.model.TransformBlock
 import com.kinetix3d.model.TransientOverrideMap
+import com.kinetix3d.model.VideoClipPayload
 import com.kinetix3d.model.displayName
 import com.kinetix3d.platform.project.ProjectSummary
 import com.kinetix3d.render.KinetixRenderView
 import com.kinetix3d.render.LoupeSpec
 import com.kinetix3d.render.RenderStats
 import com.kinetix3d.render.demoClipGraph
+import com.kinetix3d.render.demoCompositeGraph
+import com.kinetix3d.render.demoEffectsGraph
+import com.kinetix3d.render.demoKernelGraph
 import com.kinetix3d.render.glsl.BuiltinGlslRecipes
 import com.kinetix3d.ui.state.NodeGraphCoordinator
 import com.kinetix3d.ui.state.StudioStateHolder
@@ -117,11 +130,13 @@ import com.kinetix3d.ui.theme.ObsidianPillBadge
 import com.kinetix3d.ui.theme.ObsidianSegmentedBar
 import com.kinetix3d.ui.theme.StudioIcons
 import kotlinx.collections.immutable.persistentMapOf
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import java.io.File
 import java.util.Locale
+import kotlin.math.roundToInt
 
 private fun probeRustAbi(): String =
     try {
@@ -390,6 +405,182 @@ internal val COMPOSITE_BLEND_MODES = listOf("Normal", "Screen", "Multiply", "Add
 internal val KERNEL_EFFECTS =
     listOf("warp", "glitch", "vectorify", "keyer", "oscillate", "optics", "style", "corner")
 
+// ---------------------------------------------------------------------------
+// TASK-009A §2.2: per-clip FX ownership helpers (shared by every FX authoring surface)
+// ---------------------------------------------------------------------------
+
+/** Resolves the real FX target: never an audio clip (an A1 selection falls back to the active video clip). */
+internal fun resolveFxTargetClipId(
+    state: ProjectState,
+    selectedClipId: String?,
+    activeClip: ScheduledClip?,
+): String? {
+    val clips = state.activeComposition().clips
+    val selected = selectedClipId?.let(clips::get)
+    if (selected != null && selected.payload !is AudioClipPayload) return selected.clipId
+    return activeClip
+        ?.clipId
+        ?.let(clips::get)
+        ?.takeIf { it.payload !is AudioClipPayload }
+        ?.clipId
+}
+
+/** Rebuilds the FX-Rack demo graph exactly as the old inline root `when` did. */
+internal fun buildFxRackGraph(
+    effects: List<String>,
+    compositeBlendMode: Int,
+): NodeGraph =
+    when {
+        effects.isEmpty() -> demoClipGraph()
+        effects == listOf("color") -> demoEffectsGraph()
+        effects == listOf("composite") -> demoCompositeGraph(compositeBlendMode.toFloat())
+        else -> demoKernelGraph(effects)
+    }
+
+/** Maps a clip NodeGraph back to FX-Rack chips (and composite blend mode when present). */
+internal fun extractFxRackSelection(graph: NodeGraph): Pair<List<String>, Int?> {
+    val effectNodes =
+        graph.nodes.values.filter {
+            it.schemaId != NodeSchemaIds.GROUP_INPUT && it.schemaId != NodeSchemaIds.GROUP_OUTPUT
+        }
+    if (effectNodes.any { it.schemaId == "kinetix.composite" }) {
+        val blendMode =
+            effectNodes
+                .firstOrNull { it.schemaId == "kinetix.composite" }
+                ?.params
+                ?.get("blendMode")
+                ?.value
+        return listOf("composite") to blendMode?.roundToInt()
+    }
+    if (graph.nodes.containsKey("color") &&
+        graph.nodes.containsKey("blur") &&
+        graph.nodes.containsKey("glow")
+    ) {
+        return listOf("color") to null
+    }
+    val keyBySchema =
+        mapOf(
+            "kinetix.warp" to "warp",
+            "kinetix.glitch" to "glitch",
+            "kinetix.vectorify" to "vectorify",
+            "kinetix.keyer" to "keyer",
+            "kinetix.oscillate" to "oscillate",
+            "kinetix.optics" to "optics",
+            "kinetix.layer-style" to "style",
+            "kinetix.corner-pin" to "corner",
+        )
+    val matchedKeys = effectNodes.mapNotNull { keyBySchema[it.schemaId] }
+    return if (matchedKeys.isNotEmpty() && matchedKeys.size == effectNodes.size) {
+        matchedKeys to null
+    } else {
+        // Custom Node Studio / GLSL / Stage3D graph: no FX-Rack representation.
+        emptyList<String>() to null
+    }
+}
+
+/** Syncs FX-Rack chips + Node Studio graph from a clip's graph (null/empty graph clears both). */
+internal fun syncNodeGraphFromClip(
+    nodeGraph: NodeGraphCoordinator,
+    clipGraph: NodeGraph?,
+) {
+    val activeGraph = clipGraph?.takeIf { StudioClipboardHelper.countEffects(it) > 0 }
+    val (fxIds, blendMode) = activeGraph?.let(::extractFxRackSelection) ?: (emptyList<String>() to null)
+    nodeGraph.selectedEffectsState.value = fxIds
+    if (blendMode != null) nodeGraph.compositeBlendModeState.intValue = blendMode
+    nodeGraph.nodeStudioGraphState.value = activeGraph
+}
+
+/**
+ * TASK-009A §1.4: one shared real-audio-extraction launcher for the Extract pill
+ * and the hardware Key.D shortcut. Must be handed the ROOT app scope so a
+ * workspace swap never cancels an in-flight extraction.
+ */
+@Suppress("LongMethod")
+internal fun launchAudioExtraction(
+    holder: StudioStateHolder,
+    context: Context,
+    scope: CoroutineScope,
+    clipId: String,
+) {
+    if (holder.isExtractingAudioState.value) return
+    val clipNode =
+        holder.timeline.demoState
+            .activeComposition()
+            .clips[clipId] ?: return
+    if (clipNode.payload !is VideoClipPayload) return
+    if (ExtractedAudioProjectHelper.hasExtractedAudio(holder.timeline.demoState, clipId)) {
+        holder.postStatusBanner("Audio already extracted")
+        return
+    }
+    val sourceUri =
+        clipNode.assetId?.let {
+            holder.timeline.demoState.mediaPool[it]
+                ?.uri
+        }
+            ?: holder.mediaImport.activeMediaPathState.value
+    if (sourceUri.isNullOrBlank()) {
+        holder.postStatusBanner("No media file to extract")
+        return
+    }
+    holder.isExtractingAudioState.value = true
+    scope.launch {
+        try {
+            val res =
+                AudioTrackExtractor.extractToWav(
+                    context = context,
+                    sourceUriOrPath = sourceUri,
+                    clipId = clipId,
+                    sourceInUs = clipNode.sourceInUs,
+                    durationUs = (clipNode.sourceOutUs - clipNode.sourceInUs).takeIf { it > 0L } ?: clipNode.durationUs,
+                )
+            when (res) {
+                is ExtractAudioResult.Success -> {
+                    val attached =
+                        holder.timeline.attachExtractedAudio(
+                            clipId,
+                            res.outputFile.absolutePath,
+                            res.outputFile.length(),
+                            res.durationUs,
+                        )
+                    if (!attached) {
+                        // Zero orphan WAVs.
+                        res.outputFile.delete()
+                        Log.w("KinetixAudio", "extract status=attach_failed clipId=$clipId wav=${res.outputFile.name}")
+                        Log.i("KinetixWorkflow", "event=audio_extract status=attach_failed clipId=$clipId")
+                        holder.postStatusBanner("Could not attach extracted audio")
+                    } else {
+                        Log.i(
+                            "KinetixAudio",
+                            "extract status=success clipId=$clipId wav=${res.outputFile.name} " +
+                                "bytes=${res.outputFile.length()} durationUs=${res.durationUs}",
+                        )
+                        Log.i(
+                            "KinetixWorkflow",
+                            "event=audio_extract status=success clipId=$clipId wav=${res.outputFile.name} " +
+                                "bytes=${res.outputFile.length()} durationUs=${res.durationUs}",
+                        )
+                        holder.postStatusBanner("Audio extracted")
+                    }
+                }
+
+                ExtractAudioResult.NoAudioTrack -> {
+                    Log.i("KinetixAudio", "extract status=no_audio clipId=$clipId")
+                    Log.i("KinetixWorkflow", "event=audio_extract status=no_audio clipId=$clipId")
+                    holder.postStatusBanner("No audio track in clip")
+                }
+
+                is ExtractAudioResult.Failure -> {
+                    Log.w("KinetixAudio", "extract status=error clipId=$clipId reason=${res.reason}")
+                    Log.i("KinetixWorkflow", "event=audio_extract status=error clipId=$clipId reason=${res.reason}")
+                    holder.postStatusBanner(res.reason)
+                }
+            }
+        } finally {
+            holder.isExtractingAudioState.value = false
+        }
+    }
+}
+
 @Composable
 internal fun StudioBottomSheetHost(
     holder: StudioStateHolder,
@@ -470,10 +661,52 @@ internal fun StudioSidePanel(
                         FxRackPanel(
                             selectedEffects = selectedEffects,
                             minTouchTarget = minTouchTarget,
-                            onSelectEffects = { effects -> nodeGraph.onSelectEffects(effects) },
-                            onClearFx = { nodeGraph.clearEffects() },
+                            onSelectEffects = { effects ->
+                                nodeGraph.onSelectEffects(effects)
+                                resolveFxTargetClipId(
+                                    holder.timeline.demoState,
+                                    holder.selectedClipIdState.value,
+                                    activeClipProvider(),
+                                )?.let { clipId ->
+                                    holder.timeline.updateClipNodeGraph(
+                                        clipId,
+                                        buildFxRackGraph(effects, nodeGraph.compositeBlendModeState.intValue),
+                                        "FX updated",
+                                    )
+                                }
+                            },
+                            onClearFx = {
+                                nodeGraph.clearEffects()
+                                resolveFxTargetClipId(
+                                    holder.timeline.demoState,
+                                    holder.selectedClipIdState.value,
+                                    activeClipProvider(),
+                                )?.let { clipId ->
+                                    holder.timeline.updateClipNodeGraph(clipId, demoClipGraph(), "FX cleared")
+                                }
+                            },
                             compositeBlendMode = nodeGraph.compositeBlendModeState.intValue,
-                            onSelectBlendMode = { nodeGraph.compositeBlendModeState.intValue = it },
+                            onSelectBlendMode = { mode ->
+                                nodeGraph.compositeBlendModeState.intValue = mode
+                                val isComposite =
+                                    nodeGraph.selectedEffectsState.value == listOf("composite") ||
+                                        effectiveNodeGraph.nodes.values.any { it.schemaId == "kinetix.composite" }
+                                if (isComposite) {
+                                    // Never overwrite a composite clip with demoClipGraph().
+                                    nodeGraph.onSelectEffects(listOf("composite"))
+                                    resolveFxTargetClipId(
+                                        holder.timeline.demoState,
+                                        holder.selectedClipIdState.value,
+                                        activeClipProvider(),
+                                    )?.let { clipId ->
+                                        holder.timeline.updateClipNodeGraph(
+                                            clipId,
+                                            buildFxRackGraph(listOf("composite"), mode),
+                                            "Composite blend updated",
+                                        )
+                                    }
+                                }
+                            },
                             kernelEffects = KERNEL_EFFECTS,
                             compositeBlendModes = COMPOSITE_BLEND_MODES,
                         )
@@ -518,9 +751,11 @@ internal fun StudioSidePanel(
                                         isTier3,
                                     )
                                 nodeGraph.mutateGraph(effectiveNodeGraph) { updated }
-                                val clipId =
-                                    holder.selectedClipIdState.value ?: activeClipProvider()?.clipId ?: ""
-                                if (clipId.isNotEmpty()) {
+                                resolveFxTargetClipId(
+                                    holder.timeline.demoState,
+                                    holder.selectedClipIdState.value,
+                                    activeClipProvider(),
+                                )?.let { clipId ->
                                     holder.timeline.updateClipNodeGraph(clipId, updated, "stage3d saved")
                                 }
                                 nodeGraph.transientMutationManager.clearAll()
@@ -572,9 +807,11 @@ internal fun StudioSidePanel(
                                         isTier3,
                                     )
                                 nodeGraph.mutateGraph(effectiveNodeGraph) { updated }
-                                val clipId =
-                                    holder.selectedClipIdState.value ?: activeClipProvider()?.clipId ?: ""
-                                if (clipId.isNotEmpty()) {
+                                resolveFxTargetClipId(
+                                    holder.timeline.demoState,
+                                    holder.selectedClipIdState.value,
+                                    activeClipProvider(),
+                                )?.let { clipId ->
                                     holder.timeline.updateClipNodeGraph(clipId, updated, "particles3d saved")
                                 }
                                 nodeGraph.transientMutationManager.clearAll()
@@ -815,22 +1052,32 @@ internal fun StudioCurveEditorHost(
             .activeComposition()
             .clips[clipId]
     val clipDurationUs = clip?.durationUs ?: 1_000_000L
+    // TASK-009A §2.2: a stale parameter (e.g. after Copy/Paste FX replaced the graph)
+    // must render the honest empty state instead of a flat dummy curve.
+    val validSelectedParam = selectedParam?.takeIf { effectiveNodeGraph.nodes.containsKey(it.nodeId) }
+    LaunchedEffect(effectiveNodeGraph, selectedParam) {
+        if (selectedParam != null && !effectiveNodeGraph.nodes.containsKey(selectedParam.nodeId)) {
+            holder.selectedCurveParamState.value = null
+        }
+    }
+    val currentKind =
+        if (mode == GraphEditorMode.VALUE) CurveClipboardKind.VALUE else CurveClipboardKind.VELOCITY
 
     // Live-drag drafts: VALUE mirrors the transient override preview, VELOCITY
     // holds edits locally so applyEdit never fires per Move frame.
-    var draftValueCurve by remember(selectedParam) { mutableStateOf<KeyframeCurve<Float>?>(null) }
+    var draftValueCurve by remember(validSelectedParam, clip?.clipId) { mutableStateOf<KeyframeCurve<Float>?>(null) }
     var draftSpeedCurve by remember(clip?.clipId, clip?.timeRemap) {
         mutableStateOf<KeyframeCurve<Float>?>(null)
     }
     // Live easing preview (spring XY drags): shapes the displayed curve only;
     // the graph/speed commit fires once on release via onEasingCommit below.
-    var draftEasing by remember(selectedParam, clip?.clipId) {
+    var draftEasing by remember(validSelectedParam, clip?.clipId) {
         mutableStateOf<com.kinetix3d.model.Easing?>(null)
     }
 
     val resolvedValueCurve =
-        if (selectedParam != null) {
-            CurveGraphBinding.resolveValueCurve(effectiveNodeGraph, selectedParam, clipDurationUs)
+        if (validSelectedParam != null) {
+            CurveGraphBinding.resolveValueCurve(effectiveNodeGraph, validSelectedParam, clipDurationUs)
         } else {
             KeyframeCurve(
                 listOf(
@@ -855,18 +1102,35 @@ internal fun StudioCurveEditorHost(
         }
     val previewCurve =
         draftEasing?.let { CurveGraphBinding.applyEasingToCurve(displayCurve, it) } ?: displayCurve
+    val canCopyCurve = clip != null && (mode == GraphEditorMode.VELOCITY || validSelectedParam != null)
+    val canPasteCurve = holder.copiedCurveState.value?.kind == currentKind && canCopyCurve
 
     DualModeGraphEditor(
         modifier = modifier,
         mode = mode,
-        onModeChange = { holder.graphEditorModeState.value = it },
+        onModeChange = { nextMode ->
+            holder.graphEditorModeState.value = nextMode
+            val nextKind =
+                if (nextMode == GraphEditorMode.VALUE) CurveClipboardKind.VALUE else CurveClipboardKind.VELOCITY
+            val nextCanCopy = clip != null && (nextMode == GraphEditorMode.VELOCITY || validSelectedParam != null)
+            val nextCanPaste = holder.copiedCurveState.value?.kind == nextKind && nextCanCopy
+            runCatching {
+                Log.i(
+                    "KinetixWorkflow",
+                    "event=curve_mode_change mode=$nextMode canPasteCurve=$nextCanPaste " +
+                        "clipboardMode=${holder.copiedCurveState.value
+                            ?.kind
+                            ?.name ?: "NONE"}",
+                )
+            }
+        },
         curve = previewCurve,
         onCurveChanged = { updated ->
             if (mode == GraphEditorMode.VELOCITY) {
                 draftSpeedCurve = updated
             } else {
                 draftValueCurve = updated
-                val param = holder.selectedCurveParamState.value
+                val param = validSelectedParam
                 if (param != null) {
                     val evaluated = KeyframeEvaluator.evaluateFloat(updated, holder.playheadUsState.longValue)
                     holder.nodeGraph.transientMutationManager.set(
@@ -887,10 +1151,16 @@ internal fun StudioCurveEditorHost(
                 }
                 draftSpeedCurve = null
             } else {
-                val param = holder.selectedCurveParamState.value
+                val param = validSelectedParam
                 if (param != null) {
-                    holder.nodeGraph.mutateGraph(effectiveNodeGraph) {
-                        CurveGraphBinding.commitValueCurve(it, param, finalCurve)
+                    val updatedGraph = CurveGraphBinding.commitValueCurve(effectiveNodeGraph, param, finalCurve)
+                    holder.nodeGraph.applyPreset(updatedGraph)
+                    resolveFxTargetClipId(
+                        holder.timeline.demoState,
+                        holder.selectedClipIdState.value,
+                        activeClipProvider(),
+                    )?.let { fxTargetId ->
+                        holder.timeline.updateClipNodeGraph(fxTargetId, updatedGraph, "Value curve saved")
                     }
                 }
                 draftValueCurve = null
@@ -915,12 +1185,18 @@ internal fun StudioCurveEditorHost(
                 }
                 draftSpeedCurve = null
             } else {
-                val param = holder.selectedCurveParamState.value
+                val param = validSelectedParam
                 if (param != null) {
                     val finalCurve =
                         CurveGraphBinding.applyEasingToCurve(draftValueCurve ?: resolvedValueCurve, easing)
-                    holder.nodeGraph.mutateGraph(effectiveNodeGraph) {
-                        CurveGraphBinding.commitValueCurve(it, param, finalCurve)
+                    val updatedGraph = CurveGraphBinding.commitValueCurve(effectiveNodeGraph, param, finalCurve)
+                    holder.nodeGraph.applyPreset(updatedGraph)
+                    resolveFxTargetClipId(
+                        holder.timeline.demoState,
+                        holder.selectedClipIdState.value,
+                        activeClipProvider(),
+                    )?.let { fxTargetId ->
+                        holder.timeline.updateClipNodeGraph(fxTargetId, updatedGraph, "Value curve saved")
                     }
                 }
                 draftValueCurve = null
@@ -930,8 +1206,74 @@ internal fun StudioCurveEditorHost(
             draftEasing = null
         },
         paramOptions = paramOptions,
-        selectedParam = selectedParam,
+        selectedParam = validSelectedParam,
         onSelectParam = { holder.selectedCurveParamState.value = it },
+        onCopyCurve = {
+            if (canCopyCurve) {
+                holder.copiedCurveState.value = StudioClipboardHelper.copyCurve(currentKind, previewCurve)
+                runCatching {
+                    Log.i(
+                        "KinetixWorkflow",
+                        "event=copy_curve kind=$currentKind clipId=${clip?.clipId ?: "none"} " +
+                            "keyCount=${previewCurve.keyframes.size} srcDurationUs=$clipDurationUs",
+                    )
+                }
+                holder.postStatusBanner("Copied ${if (mode == GraphEditorMode.VALUE) "value" else "speed"} curve")
+            }
+        },
+        onPasteCurve = {
+            val targetClipId =
+                if (mode == GraphEditorMode.VALUE) {
+                    resolveFxTargetClipId(
+                        holder.timeline.demoState,
+                        holder.selectedClipIdState.value,
+                        activeClipProvider(),
+                    )
+                } else {
+                    clip?.clipId
+                }
+            if (targetClipId != null) {
+                val targetDurationUs =
+                    holder.timeline.demoState
+                        .activeComposition()
+                        .clips[targetClipId]
+                        ?.durationUs
+                        ?: clipDurationUs
+                val pasted =
+                    StudioClipboardHelper.pasteCurve(holder.copiedCurveState.value, currentKind, targetDurationUs)
+                if (pasted != null) {
+                    // Clear every local draft/override so the graph refreshes next frame.
+                    draftValueCurve = null
+                    draftSpeedCurve = null
+                    draftEasing = null
+                    holder.nodeGraph.transientMutationManager.clearAll()
+                    holder.renderViewState.value?.setTransientOverrides(TransientOverrideMap.EMPTY)
+                    if (mode == GraphEditorMode.VELOCITY) {
+                        holder.timeline.updateClipSpeedCurve(targetClipId, pasted)
+                    } else {
+                        val param = validSelectedParam
+                        if (param != null) {
+                            val updatedGraph = CurveGraphBinding.commitValueCurve(effectiveNodeGraph, param, pasted)
+                            holder.nodeGraph.applyPreset(updatedGraph)
+                            holder.timeline.updateClipNodeGraph(targetClipId, updatedGraph, "Value curve pasted")
+                        }
+                    }
+                    val easings = pasted.keyframes.joinToString(",") { it.easing::class.simpleName.orEmpty() }
+                    runCatching {
+                        Log.i(
+                            "KinetixWorkflow",
+                            "event=paste_curve kind=$currentKind targetClipId=$targetClipId " +
+                                "targetDurationUs=$targetDurationUs keyCount=${pasted.keyframes.size} " +
+                                "minTimeUs=${pasted.keyframes.first().timeUs} maxTimeUs=${pasted.keyframes.last().timeUs} " +
+                                "easings=$easings",
+                        )
+                    }
+                    holder.postStatusBanner("Pasted curve")
+                }
+            }
+        },
+        canCopyCurve = canCopyCurve,
+        canPasteCurve = canPasteCurve,
         onResetSpeedToConstant =
             if (mode == GraphEditorMode.VELOCITY && clip != null) {
                 {
@@ -943,12 +1285,22 @@ internal fun StudioCurveEditorHost(
                 null
             },
         emptyMessage =
-            if (mode == GraphEditorMode.VALUE && selectedParam == null) {
-                "Select a parameter to edit its curve."
-            } else if (mode == GraphEditorMode.VELOCITY && clip == null) {
-                "Select a clip to edit its speed curve."
-            } else {
-                null
+            when {
+                mode == GraphEditorMode.VALUE && paramOptions.isEmpty() -> {
+                    "Add an FX to animate value curves."
+                }
+
+                mode == GraphEditorMode.VALUE && validSelectedParam == null -> {
+                    "Select a parameter to edit its curve."
+                }
+
+                mode == GraphEditorMode.VELOCITY && clip == null -> {
+                    "Select a clip to edit its speed curve."
+                }
+
+                else -> {
+                    null
+                }
             },
     )
 }
@@ -1155,6 +1507,14 @@ internal fun StudioTimelinePanel(
     audioPositionUsProvider: () -> Long?,
 ) {
     val timeline = holder.timeline
+    val context = LocalContext.current
+    val selectedNode =
+        holder.selectedClipIdState.value?.let {
+            timeline.demoState.activeComposition().clips[it]
+        }
+    val selectedSourceUri =
+        selectedNode?.assetId?.let { timeline.demoState.mediaPool[it]?.uri }
+            ?: holder.mediaImport.activeMediaPathState.value
     TimelinePanel(
         project = project,
         playheadUsProvider = playheadUsProvider,
@@ -1167,7 +1527,13 @@ internal fun StudioTimelinePanel(
         onMutedChange = { holder.playback.mutedState.value = it },
         audioPositionUs = audioPositionUsProvider,
         selectedClipId = holder.selectedClipIdState.value,
-        onSelectClip = { holder.selectedClipIdState.value = it },
+        onSelectClip = { id ->
+            holder.selectedClipIdState.value = id
+            if (id == null) {
+                // Deterministic deselection evidence (never fires on cold start).
+                runCatching { Log.i("KinetixWorkflow", "event=clip_select selectedClipId=null") }
+            }
+        },
         onTrimClip = { id, start, end ->
             val existing = timeline.demoState.activeComposition().clips[id]
             if (holder.rippleModeState.value && existing != null && start == existing.timelineInUs &&
@@ -1195,6 +1561,58 @@ internal fun StudioTimelinePanel(
             )
         },
         onDetachAudio = { id -> timeline.detachAudio(id) },
+        // TASK-009A §1.4: BOTH the pill and Key.D share the same real extraction
+        // launcher; the ROOT app scope (media.scope) survives workspace swaps.
+        onExtractAudio = { clipId ->
+            launchAudioExtraction(holder, context, holder.mediaImport.scope, clipId)
+        },
+        isExtractingAudio = holder.isExtractingAudioState.value,
+        canExtractAudio = selectedNode?.payload is VideoClipPayload && !selectedSourceUri.isNullOrBlank(),
+        hasExtractedAudioForSelection =
+            selectedNode != null &&
+                ExtractedAudioProjectHelper.hasExtractedAudio(timeline.demoState, selectedNode.clipId),
+        // TASK-009A §2.3: contextual per-clip FX clipboard.
+        canCopyFx =
+            selectedNode != null &&
+                StudioClipboardHelper.copyFxFromClip(timeline.demoState, selectedNode.clipId) != null,
+        copiedFxSummary = holder.copiedFxStackState.value?.summary,
+        onCopyFx = { id ->
+            val copied = StudioClipboardHelper.copyFxFromClip(timeline.demoState, id)
+            if (copied != null) {
+                holder.copiedFxStackState.value = copied
+                runCatching {
+                    Log.i(
+                        "KinetixWorkflow",
+                        "event=copy_fx clipId=$id " +
+                            "fxCount=${copied.nodeGraph?.let(StudioClipboardHelper::countEffects) ?: 0} " +
+                            "hasTransform=${copied.transform != null} summary=${copied.summary}",
+                    )
+                }
+                holder.postStatusBanner("Copied ${copied.summary}")
+            } else {
+                holder.postStatusBanner("No FX or transform to copy")
+            }
+        },
+        onPasteFx = { id ->
+            val copied = holder.copiedFxStackState.value
+            if (copied != null) {
+                val pasted = holder.timeline.pasteFxToClip(id, copied)
+                if (pasted) {
+                    if (id == holder.selectedClipIdState.value && copied.nodeGraph != null) {
+                        syncNodeGraphFromClip(holder.nodeGraph, copied.nodeGraph)
+                    }
+                    runCatching {
+                        Log.i(
+                            "KinetixWorkflow",
+                            "event=paste_fx targetClipId=$id " +
+                                "fxCount=${copied.nodeGraph?.let(StudioClipboardHelper::countEffects) ?: 0} " +
+                                "hasTransform=${copied.transform != null} summary=${copied.summary}",
+                        )
+                    }
+                    holder.postStatusBanner("Pasted ${copied.summary}")
+                }
+            }
+        },
         onMoveClipStart = { timeline.moveBefore = timeline.demoState },
         onMoveClip = { id, startUs ->
             timeline.demoState = ProjectEditor.moveClip(timeline.demoState, id, startUs)
@@ -1372,6 +1790,8 @@ internal fun StudioDialogHost(
     rangeDurationUs: Long,
     effectiveNodeGraph: NodeGraph,
     deviceProfile: DeviceCapabilityProfile?,
+    // TASK-009A §2.2: active playhead clip for FX target resolution (never read in composition).
+    activeClipProvider: () -> ScheduledClip? = { null },
     onShareDiagnostics: () -> Unit = {},
     // TASK-008C §4.1: defaulted permission plumbing (100% source-compatible).
     permissionGuideState: State<PermissionGuideState>? = null,
@@ -1413,7 +1833,7 @@ internal fun StudioDialogHost(
                             "Shift+S — split all tracks",
                             "Del / Backspace — delete clip (ripple if Ripple is on)",
                             "R — ripple trim out 0.5s",
-                            "D — detach audio",
+                            "D — extract audio",
                             ", / . — slip source −/+0.5s",
                             "; / ' — slide clip −/+0.5s",
                             "Shift+← / → — move clip 0.5s",
@@ -2073,7 +2493,16 @@ internal fun StudioDialogHost(
                     modifier = Modifier.fillMaxWidth().weight(1f),
                     builtInPresets = com.kinetix3d.model.BuiltInTransitions.all,
                     pendingImportBytes = nodeGraph.pendingKpresetImportBytesState.value,
-                    onApplyPreset = { bundle -> nodeGraph.applyPreset(bundle.graph) },
+                    onApplyPreset = { bundle ->
+                        nodeGraph.applyPreset(bundle.graph)
+                        resolveFxTargetClipId(
+                            holder.timeline.demoState,
+                            holder.selectedClipIdState.value,
+                            activeClipProvider(),
+                        )?.let { clipId ->
+                            holder.timeline.updateClipNodeGraph(clipId, bundle.graph, "Preset applied")
+                        }
+                    },
                     onExportPresetBytes = { bundle, bytes ->
                         nodeGraph.kpresetExportBytesState.value = bytes
                         nodeGraph.kpresetExportNameState.value = "${bundle.name}.kpreset"
@@ -2116,7 +2545,15 @@ internal fun StudioDialogHost(
         graph = effectiveNodeGraph,
         onDismiss = { holder.showPresetShareSheetState.value = false },
         onImportPayload = { payload ->
-            nodeGraph.applyPreset(PresetShareCardUiHelper.toNodeGraph(payload))
+            val importedGraph = PresetShareCardUiHelper.toNodeGraph(payload)
+            nodeGraph.applyPreset(importedGraph)
+            resolveFxTargetClipId(
+                holder.timeline.demoState,
+                holder.selectedClipIdState.value,
+                activeClipProvider(),
+            )?.let { clipId ->
+                holder.timeline.updateClipNodeGraph(clipId, importedGraph, "Preset applied")
+            }
             holder.showPresetShareSheetState.value = false
         },
         onTextInputOrModalActiveChange = { active ->
@@ -2141,6 +2578,7 @@ internal fun StudioDialogHost(
         rangeDurationUs = rangeDurationUs,
         effectiveNodeGraph = effectiveNodeGraph,
         deviceProfile = deviceProfile,
+        activeClipProvider = activeClipProvider,
     )
 }
 
@@ -2157,6 +2595,7 @@ internal fun StudioOverlaySheets(
     rangeDurationUs: Long,
     effectiveNodeGraph: NodeGraph,
     deviceProfile: DeviceCapabilityProfile?,
+    activeClipProvider: () -> ScheduledClip? = { null },
 ) {
     val timeline = holder.timeline
     val nodeGraph = holder.nodeGraph
@@ -2170,6 +2609,15 @@ internal fun StudioOverlaySheets(
         visible = holder.showOperatorSearchState.value,
         onInsertOperator = { schemaId, modeId ->
             nodeGraph.insertOperatorNode(effectiveNodeGraph, schemaId, modeId)
+            resolveFxTargetClipId(
+                holder.timeline.demoState,
+                holder.selectedClipIdState.value,
+                activeClipProvider(),
+            )?.let { id ->
+                nodeGraph.nodeStudioGraphState.value?.let { g ->
+                    timeline.updateClipNodeGraph(id, g, "Node graph saved")
+                }
+            }
             holder.showOperatorSearchState.value = false
         },
         onDismiss = { holder.showOperatorSearchState.value = false },
@@ -2207,7 +2655,18 @@ internal fun StudioOverlaySheets(
     LiveGlslEditorSheet(
         source = nodeGraph.glslDraftState.value,
         onSourceChange = { nodeGraph.glslDraftState.value = it },
-        onApply = { source -> nodeGraph.applyGlslSource(effectiveNodeGraph, source) },
+        onApply = { source ->
+            nodeGraph.applyGlslSource(effectiveNodeGraph, source)
+            resolveFxTargetClipId(
+                holder.timeline.demoState,
+                holder.selectedClipIdState.value,
+                activeClipProvider(),
+            )?.let { id ->
+                nodeGraph.nodeStudioGraphState.value?.let { g ->
+                    timeline.updateClipNodeGraph(id, g, "Node graph saved")
+                }
+            }
+        },
         onReset = { nodeGraph.glslDraftState.value = NodeGraphCoordinator.DEFAULT_GLSL_SNIPPET },
         onDismiss = { nodeGraph.showGlslEditorState.value = false },
         onTextInputOrModalActiveChange = { nodeGraph.glslEditorActiveState.value = it },
@@ -2418,6 +2877,9 @@ internal fun Modifier.studioKeyboardShortcuts(
     // TASK-008C §4.2: permission guide visibility without a root recomposition
     // (the .value read happens only inside the key-event lambda below).
     permissionGuideVisible: () -> Boolean = { false },
+    // TASK-009A §1.4: Key.D runs real audio extraction (legacy detach by default
+    // keeps every existing caller source-compatible).
+    onExtractAudio: (String) -> Unit = { holder.timeline.detachAudio(it) },
 ): Modifier {
     val timeline = holder.timeline
     return onPreviewKeyEvent { event ->
@@ -2527,7 +2989,7 @@ internal fun Modifier.studioKeyboardShortcuts(
             }
 
             Key.D -> {
-                holder.selectedClipIdState.value?.let { timeline.detachAudio(it) }
+                holder.selectedClipIdState.value?.let(onExtractAudio)
                 true
             }
 

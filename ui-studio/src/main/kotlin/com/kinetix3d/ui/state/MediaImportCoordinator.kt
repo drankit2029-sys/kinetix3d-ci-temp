@@ -491,7 +491,10 @@ class MediaImportCoordinator(
     }
 
     /** SAF import entry point used by the OpenDocument launcher (and debug automation). */
-    fun handleImportUri(uri: android.net.Uri) {
+    fun handleImportUri(
+        uri: android.net.Uri,
+        appendToV1: Boolean = false,
+    ) {
         proxyWorkerState.value?.cancel()
         proxyWorkerState.value = null
         proxyBuildingState.value = false
@@ -522,16 +525,31 @@ class MediaImportCoordinator(
                         destination
                     }
                 val asset = importTarget(target, displayName ?: target.name, mime)
-                selectAssetForPreview(asset, persistToPrefs = true, persistToStore = true)
-                importStatusState.value = "imported"
-                Log.d(
-                    "KinetixProxy",
-                    "import kind=${asset.kind} ${asset.width}x${asset.height} " +
-                        "rotation=${asset.rotationDegrees} durationUs=${asset.durationUs} " +
-                        "mime=${asset.mimeType} sourceFps=${importedSourceFpsState.intValue.coerceIn(1, 240)} " +
-                        "tier=${(deviceProfileProvider() ?: DeviceCapabilityProfile.tier2Default()).tier}",
-                )
-                startProxyPipeline(asset, persistOnComplete = true)
+                if (appendToV1) {
+                    // TASK-009A §3.4: append a NEW V1 clip (never rebind/replace).
+                    val (updated, clipStartUs) = com.kinetix3d.ui.appendV1ClipForAsset(projectStateProvider(), asset)
+                    applyEdit(updated)
+                    activeMediaPathState.value = asset.uri
+                    saveSourcePath(asset.uri)
+                    onPlayheadChange(clipStartUs)
+                    persistSnapshot(updated, "asset appended")
+                    importStatusState.value = "imported"
+                    Log.d(
+                        "KinetixProxy",
+                        "import kind=${asset.kind} mode=append clipCount=${updated.activeComposition().clips.size}",
+                    )
+                } else {
+                    selectAssetForPreview(asset, persistToPrefs = true, persistToStore = true)
+                    importStatusState.value = "imported"
+                    Log.d(
+                        "KinetixProxy",
+                        "import kind=${asset.kind} ${asset.width}x${asset.height} " +
+                            "rotation=${asset.rotationDegrees} durationUs=${asset.durationUs} " +
+                            "mime=${asset.mimeType} sourceFps=${importedSourceFpsState.intValue.coerceIn(1, 240)} " +
+                            "tier=${(deviceProfileProvider() ?: DeviceCapabilityProfile.tier2Default()).tier}",
+                    )
+                    startProxyPipeline(asset, persistOnComplete = true)
+                }
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {
