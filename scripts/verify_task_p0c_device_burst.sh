@@ -249,9 +249,12 @@ def dump_xml(display=None):
     return html.unescape(r.stdout)
 
 def find_center(xml, kind, needle):
-    # kind: text | desc ; needle substring match preferred exact first
+    # kind: text | desc ; prefer exact matches on clickable nodes (avoids
+    # matching the search-field query text when it equals the result name).
     attr = "text" if kind == "text" else "content-desc"
-    best = None
+    exact_clickable = None
+    exact_any = None
+    substring = None
     for m in re.finditer(r'<node[^>]*>', xml):
         tag = m.group(0)
         am = re.search(rf'{attr}="([^"]*)"', tag)
@@ -263,11 +266,14 @@ def find_center(xml, kind, needle):
             continue
         x1, y1, x2, y2 = map(int, bm.groups())
         center = ((x1 + x2) // 2, (y1 + y2) // 2, (x2 - x1, y2 - y1))
-        if val == needle:
-            return center
-        if best is None and needle in val:
-            best = center
-    return best
+        clickable = 'clickable="true"' in tag
+        if val == needle and clickable and exact_clickable is None:
+            exact_clickable = center
+        elif val == needle and exact_any is None:
+            exact_any = center
+        elif substring is None and needle in val:
+            substring = center
+    return exact_clickable or exact_any or substring
 
 def tap_at(display, x, y):
     if display is None:
