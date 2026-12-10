@@ -55,7 +55,12 @@ class P0BPointerGestureTest {
             DualModeGraphEditor(
                 curve = c,
                 clipDurationUs = 2_000_000L,
-                playheadUsProvider = { phState.value },        composeRule.onNodeWithText("+ Key").performClick()
+                playheadUsProvider = { phState.value },
+                onCurveChanged = { c = it },
+                onCurveCommit = { finalCurve, _ -> commitCount++; lastCurve = finalCurve; c = finalCurve },
+            )
+        }
+        composeRule.onNodeWithText("+ Key").performClick()
         composeRule.waitForIdle()
         assertEquals(3, curveState.keyframes.size)
         assertEquals(1, commitCount)
