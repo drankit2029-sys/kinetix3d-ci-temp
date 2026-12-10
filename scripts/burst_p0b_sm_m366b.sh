@@ -417,6 +417,7 @@ vd_focus_pkg() {
 
 
 capture_vd_form_factor() {
+  echo "VD_CAPTURE_START tag=$1 spec=$2"
   local tag="$1" spec="$2"
   local expected_w expected_h sf_before vd_id="" sf_vd_id="" sf out try focused=0
   expected_w=$(echo "$spec" | cut -dx -f1)
@@ -472,6 +473,7 @@ capture_vd_form_factor() {
   done
   stop_vd
   [ "$captured" = "1" ] || { echo "VD_CAPTURE_FAIL $tag sf=$sf_vd_id"; exit 1; }
+  echo "VD_CAPTURE_DONE tag=$tag"
 }
 
 
