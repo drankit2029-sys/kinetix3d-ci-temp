@@ -787,12 +787,18 @@ assert p95 - p5 > 40.0, "contrast range too low"
 PY
 
 open_keyer_sheet
+ui_scroll_until_text_soft "Composite" 5
+ui_tap_text "Composite"
+sleep 1
+dismiss_sheets
+capture_display0 "$OUT_DIR/tmp_keyer_composite.png"
+open_keyer_sheet
 ui_scroll_until_text_soft "Status" 5
 ui_tap_text "Status"
 sleep 1
 dismiss_sheets
 capture_display0 "$OUT_DIR/tmp_keyer_status.png"
-mad_gt "$OUT_DIR/tmp_keyer_status.png" "$OUT_DIR/p0c_03_keyer_matte.png" "$RECT" 2.0
+mad_gt "$OUT_DIR/tmp_keyer_status.png" "$OUT_DIR/tmp_keyer_composite.png" "$RECT" 2.0
 python3 - "$OUT_DIR/tmp_keyer_status.png" "$RECT" <<'PY' || fail "keyer status view non-monochrome assertion failed"
 import sys
 from PIL import Image
@@ -804,12 +810,6 @@ print(f"amber-ish fraction={hits / max(1, len(pixels)):.4f}")
 assert hits / max(1, len(pixels)) > 0.01, "no diagnostic amber pixels"
 PY
 
-open_keyer_sheet
-ui_scroll_until_text_soft "Composite" 5
-ui_tap_text "Composite"
-sleep 1
-dismiss_sheets
-capture_display0 "$OUT_DIR/tmp_keyer_composite.png"
 open_keyer_sheet
 ui_scroll_until_text_soft "Despill" 5
 ui_swipe_text_rel "Despill" 40 120 320 120 900
