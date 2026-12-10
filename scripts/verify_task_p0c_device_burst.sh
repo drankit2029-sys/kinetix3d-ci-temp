@@ -424,7 +424,7 @@ ui_insert_operator() {
     sleep 3
   fi
   if python3 "$UI_PY" "$PHONE" has-text "Add Operator" 2>/dev/null; then
-    python3 "$UI_PY" "$PHONE" tap-text-dy "$2" 320 || true
+    python3 "$UI_PY" "$PHONE" tap-text-dy "$2" 420 || true
     sleep 3
   fi
   if python3 "$UI_PY" "$PHONE" has-text "Add Operator" 2>/dev/null; then
