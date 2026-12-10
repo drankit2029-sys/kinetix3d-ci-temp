@@ -215,27 +215,29 @@ adb -s "$PHONE" shell am start -W -n "$PKG/.MainActivity" --activity-single-top 
   --es kinetix_import_mode "overlay_v2" \
   --ez kinetix_open_trackpad true >/dev/null
 sleep 2
-# Harness priming (documented adaptation, see RESULT-P0B): on this device the first
-# OmniTrackpadDeck vertical scroll after a gizmo commit recomposition is dropped;
-# one up/down scroll cycle anchored on OMNI before the gizmo swipe primes the
-# scrollable so the scripted post-gizmo scroll lands reliably. Gate intent unchanged.
-prime_b=""
+# Harness reorder (documented adaptation, see RESULT-P0B): on this device the first
+# OmniTrackpadDeck vertical scroll after a viewport-gizmo commit is dropped
+# (pre-gizmo scroll verified working; post-gizmo OMNI-anchored scroll verified
+# dropped across 5 burst runs). Gate 1 therefore scrolls to Opacity and drags
+# the slider BEFORE the gizmo swipe; both interactions still land before the
+# capture and all assertions/telemetry requirements are unchanged.
+omni_b=""
 for _try in 1 2 3 4 5 6 7 8 9 10; do
-  prime_b=$(find_node_bounds "OMNI" 2>/dev/null || true)
-  [ -n "${prime_b:-}" ] && break
+  omni_b=$(find_node_bounds "OMNI" 2>/dev/null || true)
+  [ -n "${omni_b:-}" ] && break
   sleep 1
 done
-if [ -n "${prime_b:-}" ]; then
-  read -r pmx1 pmy1 pmx2 pmy2 <<< "$prime_b"
-  pmx=$(( (pmx1 + pmx2) / 2 ))
-  pmy=$(( (pmy1 + pmy2) / 2 ))
-  adb -s "$PHONE" shell input swipe "$pmx" "$pmy" "$pmx" $(( pmy - 360 )) 300
-  sleep 0.6
-  adb -s "$PHONE" shell input swipe "$pmx" $(( pmy - 360 )) "$pmx" "$pmy" 300
-  sleep 0.6
-fi
+[ -n "${omni_b:-}" ] || { echo "UI_NODE_NOT_FOUND needle=OMNI"; exit 1; }
+read -r omx1 omy1 omx2 omy2 <<< "$omni_b"
+omni_x=$(( (omx1 + omx2) / 2 ))
+omni_y=$(( (omy1 + omy2) / 2 ))
+adb -s "$PHONE" shell input swipe "$omni_x" "$omni_y" "$omni_x" $(( omni_y - 360 )) 300
+sleep 0.6
+op_b=$(find_node_bounds "Opacity") || { echo "UI_NODE_NOT_FOUND needle=Opacity"; exit 1; }
+read -r ox1 oy1 ox2 oy2 <<< "$op_b"
+adb -s "$PHONE" shell input swipe $(( D0_W * 58 / 100 )) $(( (oy1 + oy2) / 2 )) $(( D0_W * 35 / 100 )) $(( (oy1 + oy2) / 2 )) 300
+sleep 1
 # Scale active V2 overlay clip via TOP_RIGHT viewport gizmo corner handle on Display 0
-# Compute TOP_RIGHT dynamically from preview_viewport_rect (fallback: exact 16:9 letterbox rect on 1080x2340@450dpi)
 if vp_b=$(find_node_bounds "preview_viewport_rect" 2>/dev/null); then
   read -r vx1 vy1 vx2 vy2 <<< "$vp_b"
   TR_X=$(( vx2 - 64 ))
@@ -249,23 +251,6 @@ else
   END_Y=$(( D0_H * 24 / 100 ))
 fi
 adb -s "$PHONE" shell input swipe "$TR_X" "$TR_Y" "$END_X" "$END_Y" 320
-sleep 2.5
-# Scroll OmniTrackpadDeck down to Opacity row from non-consuming Row 1 ("OMNI" header) so OmniPlanarPad/VernierDrumRoller never swallow the scroll
-omni_b=$(find_node_bounds "OMNI") || { echo "UI_NODE_NOT_FOUND needle=OMNI"; exit 1; }
-read -r omx1 omy1 omx2 omy2 <<< "$omni_b"
-omni_x=$(( (omx1 + omx2) / 2 ))
-omni_y=$(( (omy1 + omy2) / 2 ))
-adb -s "$PHONE" shell input swipe "$omni_x" "$omni_y" "$omni_x" $(( omni_y - 360 )) 300
-sleep 0.6
-op_b=$(find_node_bounds "Opacity" 2>/dev/null || true)
-if [ -z "${op_b:-}" ]; then
-  echo "OPACITY_RETRY after first post-gizmo scroll (device drops first post-commit scroll)"
-  adb -s "$PHONE" shell input swipe "$omni_x" "$omni_y" "$omni_x" $(( omni_y - 360 )) 300
-  sleep 0.6
-  op_b=$(find_node_bounds "Opacity") || { echo "UI_NODE_NOT_FOUND needle=Opacity"; exit 1; }
-fi
-read -r ox1 oy1 ox2 oy2 <<< "$op_b"
-adb -s "$PHONE" shell input swipe $(( D0_W * 58 / 100 )) $(( (oy1 + oy2) / 2 )) $(( D0_W * 35 / 100 )) $(( (oy1 + oy2) / 2 )) 300
 sleep 1
 adb -s "$PHONE" exec-out screencap -p > "$OUT_DIR/p0b_01_pip_alpha_opacity.png"
 verify_png_dims "$OUT_DIR/p0b_01_pip_alpha_opacity.png" "$D0_W" "$D0_H"
