@@ -57,7 +57,11 @@ class P0BPointerGestureTest {
                 clipDurationUs = 2_000_000L,
                 playheadUsProvider = { phState.value },
                 onCurveChanged = { c = it },
-                onCurveCommit = { finalCurve, _ -> commitCount++; lastCurve = finalCurve; c = finalCurve },
+                onCurveCommit = { finalCurve, _ ->
+                    commitCount++
+                    lastCurve = finalCurve
+                    c = finalCurve
+                },
             )
         }
         composeRule.onNodeWithText("+ Key").performClick()
