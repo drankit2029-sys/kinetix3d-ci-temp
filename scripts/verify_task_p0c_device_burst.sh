@@ -392,16 +392,17 @@ ui_insert_operator() {
   ui_tap_desc "Operator search field"
   sleep 1
   adb_phone shell "input text '$1'" >/dev/null 2>&1 || true
-  sleep 3
+  sleep 2
+  # Hide the IME first so sheet layout settles at dump coordinates (BACK with
+  # IME open hides the keyboard only; the sheet stays).
+  adb_phone shell input keyevent KEYCODE_BACK >/dev/null 2>&1 || true
+  sleep 1
   ui_tap_text "$2"
   sleep 2
-  for dy in 320 160 -160; do
-    if ! python3 "$UI_PY" "$PHONE" has-text "Add Operator" 2>/dev/null; then
-      break
-    fi
-    python3 "$UI_PY" "$PHONE" tap-text-dy "$2" "$dy" || true
+  if python3 "$UI_PY" "$PHONE" has-text "Add Operator" 2>/dev/null; then
+    ui_tap_text "$2"
     sleep 2
-  done
+  fi
   if python3 "$UI_PY" "$PHONE" has-text "Add Operator" 2>/dev/null; then
     fail "insert failed for $2 (search sheet still open)"
   fi
