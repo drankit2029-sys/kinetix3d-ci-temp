@@ -7,7 +7,6 @@
 
 package com.kinetix3d.model
 
-import kotlin.math.abs
 import kotlin.math.roundToLong
 
 data class CopiedFxStack(
@@ -27,25 +26,7 @@ object StudioClipboardHelper {
     fun isIdentityTransform(
         t: TransformBlock,
         eps: Float = 1e-4f,
-    ): Boolean {
-        val id = TransformBlock()
-        return abs(t.position.x - id.position.x) <= eps &&
-            abs(t.position.y - id.position.y) <= eps &&
-            abs(t.position.z - id.position.z) <= eps &&
-            abs(t.scale.x - id.scale.x) <= eps &&
-            abs(t.scale.y - id.scale.y) <= eps &&
-            abs(t.scale.z - id.scale.z) <= eps &&
-            abs(t.rotation.x - id.rotation.x) <= eps &&
-            abs(t.rotation.y - id.rotation.y) <= eps &&
-            abs(t.rotation.z - id.rotation.z) <= eps &&
-            abs(t.rotation.w - id.rotation.w) <= eps &&
-            abs(t.anchor.x - id.anchor.x) <= eps &&
-            abs(t.anchor.y - id.anchor.y) <= eps &&
-            abs(t.anchor.z - id.anchor.z) <= eps &&
-            abs(t.skewDegrees.x - id.skewDegrees.x) <= eps &&
-            abs(t.skewDegrees.y - id.skewDegrees.y) <= eps &&
-            abs(t.bend - id.bend) <= eps
-    }
+    ): Boolean = t.isIdentity(eps)
 
     fun countEffects(graph: NodeGraph): Int =
         graph.nodes.values.count {

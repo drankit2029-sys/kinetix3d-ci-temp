@@ -129,6 +129,8 @@ private const val EXPORT_DEMO_US = 3_000_000L
 /** Shared idle flow for previews / callers that do not export. */
 private val IdleExportStateFlow: StateFlow<ExportState> = MutableStateFlow(ExportState.Idle)
 
+private val EmptyDeepLinkFlow: StateFlow<String?> = MutableStateFlow(null)
+
 data class DebugAutomationConfig(
     val importPath: String? = null,
     val autoPlay: Boolean = false,
@@ -220,6 +222,8 @@ fun KinetixStudioApp(
     onOpenAppSettings: () -> Unit = {},
     onDismissPermissionGuide: (PermissionKind, Boolean) -> Unit = { _, _ -> },
     onRequestPermission: (PermissionKind) -> Unit = {},
+    pendingDeepLinkUri: StateFlow<String?> = EmptyDeepLinkFlow,
+    onConsumePendingDeepLink: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()

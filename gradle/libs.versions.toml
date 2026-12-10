@@ -16,13 +16,11 @@ activityCompose = "1.13.0"
 sqlite = "2.7.1"
 media3 = "1.11.1"
 filament = "1.80.1"
-litert = "2.3.2"
 
 [libraries]
 # Kotlin / coroutines
 kotlinx-coroutines-core = { group = "org.jetbrains.kotlinx", name = "kotlinx-coroutines-core", version.ref = "kotlinxCoroutines" }
 kotlinx-coroutines-android = { group = "org.jetbrains.kotlinx", name = "kotlinx-coroutines-android", version.ref = "kotlinxCoroutines" }
-kotlinx-coroutines-test = { group = "org.jetbrains.kotlinx", name = "kotlinx-coroutines-test", version.ref = "kotlinxCoroutines" }
 kotlinx-collections-immutable = { group = "org.jetbrains.kotlinx", name = "kotlinx-collections-immutable", version.ref = "kotlinxCollectionsImmutable" }
 kotlinx-serialization-protobuf = { group = "org.jetbrains.kotlinx", name = "kotlinx-serialization-protobuf", version.ref = "kotlinxSerializationProtobuf" }
 kotlin-test = { group = "org.jetbrains.kotlin", name = "kotlin-test", version.ref = "kotlin" }
@@ -53,11 +51,10 @@ androidx-sqlite-framework = { group = "androidx.sqlite", name = "sqlite-framewor
 # Media & native (Phase 3+: decoder pool, All-I proxy worker; native core is Rust)
 androidx-media3-extractor = { group = "androidx.media3", name = "media3-extractor", version.ref = "media3" }
 
-# 3D stage & offline AI (Phase 6+/7+; filament ships on Maven Central, litert on Google Maven)
+# 3D stage (Phase 6+; filament ships on Maven Central)
 filament-android = { group = "com.google.android.filament", name = "filament-android", version.ref = "filament" }
 gltfio-android = { group = "com.google.android.filament", name = "gltfio-android", version.ref = "filament" }
 filament-utils-android = { group = "com.google.android.filament", name = "filament-utils-android", version.ref = "filament" }
-litert = { group = "com.google.ai.edge.litert", name = "litert", version.ref = "litert" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }

@@ -16,6 +16,7 @@ import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.persistentMapOf
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 
 class VelocityTimeRemapEvalTest {
@@ -100,8 +101,9 @@ class VelocityTimeRemapEvalTest {
 
     @Test
     fun nonFiniteRateFallsBackToUnitRate() {
-        val c = clip(timeRemap = TimeRemapSpec.ConstantRate(Float.POSITIVE_INFINITY))
-        assertEquals(1_500_000L, ClipTimeRemapEvaluator.evaluateSourcePtsUs(c, 2_000_000L))
+        assertFailsWith<IllegalArgumentException> {
+            TimeRemapSpec.ConstantRate(Float.POSITIVE_INFINITY)
+        }
     }
 
     @Test

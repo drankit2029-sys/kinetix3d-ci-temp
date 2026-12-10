@@ -262,23 +262,29 @@ class MediaImportCoordinator(
                     }.getOrNull()
                 try {
                     val durationMs =
-                        probe?.durationUs?.let { it / 1000L }
-                            ?: retriever
-                                ?.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
-                                ?.toLongOrNull()
-                            ?: 0L
+                        (
+                            probe?.durationUs?.let { it / 1000L }
+                                ?: retriever
+                                    ?.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                                    ?.toLongOrNull()
+                                ?: 0L
+                        ).coerceAtLeast(0L)
                     val width =
-                        probe?.width?.takeIf { it > 0 }
-                            ?: retriever
-                                ?.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)
-                                ?.toIntOrNull()
-                            ?: 0
+                        (
+                            probe?.width?.takeIf { it > 0 }
+                                ?: retriever
+                                    ?.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)
+                                    ?.toIntOrNull()
+                                ?: 0
+                        ).coerceAtLeast(0)
                     val height =
-                        probe?.height?.takeIf { it > 0 }
-                            ?: retriever
-                                ?.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
-                                ?.toIntOrNull()
-                            ?: 0
+                        (
+                            probe?.height?.takeIf { it > 0 }
+                                ?: retriever
+                                    ?.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
+                                    ?.toIntOrNull()
+                                ?: 0
+                        ).coerceAtLeast(0)
                     // TASK-008E: METADATA_KEY_VIDEO_ROTATION (24) fallback keeps
                     // 90/270 Samsung/Pixel portrait videos correctly oriented.
                     val rotationDegrees =
@@ -311,7 +317,16 @@ class MediaImportCoordinator(
                                 kind = AssetKind.VIDEO,
                                 fastFingerprint =
                                     probe?.fastFingerprint ?: MediaImportProbe.computeFastFingerprint(file),
-                                durationUs = if (probe != null) probe.durationUs else durationMs * 1000L,
+                                durationUs =
+                                    (
+                                        if (probe !=
+                                            null
+                                        ) {
+                                            probe.durationUs
+                                        } else {
+                                            durationMs * 1000L
+                                        }
+                                    ).coerceAtLeast(0L),
                                 width = width,
                                 height = height,
                                 rotationDegrees = rotationDegrees,

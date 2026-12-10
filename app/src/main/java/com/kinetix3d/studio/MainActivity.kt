@@ -52,12 +52,28 @@ import com.kinetix3d.ui.emptyProjectState
 import com.kinetix3d.ui.setTestFixtureAutoloadAllowed
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 
 class MainActivity : ComponentActivity() {
     private val debugAutomationState = MutableStateFlow<DebugAutomationConfig?>(null)
+
+    private val _pendingDeepLinkUri = MutableStateFlow<String?>(null)
+    val pendingDeepLinkUri: StateFlow<String?> = _pendingDeepLinkUri
+
+    fun consumePendingDeepLink() {
+        _pendingDeepLinkUri.value = null
+    }
+
+    private fun captureDeepLink(intent: Intent?) {
+        if (intent == null || intent.action != Intent.ACTION_VIEW) return
+        val isFromHistory = (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0
+        val sanitized = DeepLinkUriSanitizer.sanitize(intent.dataString, isFromHistory) ?: return
+        _pendingDeepLinkUri.value = sanitized
+    }
+
     private val isDebuggable: Boolean
         get() = (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
 
@@ -69,6 +85,7 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        captureDeepLink(intent)
         if (isDebuggable) {
             // TASK-008E P0-1: reset on every intent so a stale true never leaks
             // across warm relaunches into a clean-start launch.
@@ -79,6 +96,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (savedInstanceState == null) captureDeepLink(intent)
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
@@ -327,6 +345,8 @@ class MainActivity : ComponentActivity() {
                 canStartProxy = kinetix.proxyPreemptionController::canStartProxy,
                 debugAutomation = debugAutomation,
                 quirks = quirks,
+                pendingDeepLinkUri = pendingDeepLinkUri,
+                onConsumePendingDeepLink = ::consumePendingDeepLink,
             )
         }
     }
