@@ -505,12 +505,20 @@ class StreamingMultiTrackMixer(
 private val ClipMixEntry.durationUs: Long get() = timelineOutUs - timelineInUs
 
 /** Android [ClipBlockReader]: MediaExtractor/MediaCodec forward streaming, or bounded reversed chunks. */
+/**
+ * Seeds the preview/export resampler from MediaExtractor's KEY_SAMPLE_RATE before
+ * the first decoded block; MediaCodec.INFO_OUTPUT_FORMAT_CHANGED still refreshes it.
+ */
+internal fun seedSourceSampleRate(extractorFormatRate: Int?): Int =
+    extractorFormatRate?.takeIf { it > 0 } ?: 48_000
+
 class MediaClipBlockReader(
     private val entry: ClipMixEntry,
 ) : ClipBlockReader {
     private var extractor: android.media.MediaExtractor? = null
     private var codec: android.media.MediaCodec? = null
     private var resampler: StreamingLinearResampler? = null
+    private var seededSourceRate: Int = 48_000
     private var pendingPosUs: Long = entry.sourceInUs
     private var exhausted = false
     private var reversedCursorUs: Long = entry.sourceOutUs
@@ -531,7 +539,7 @@ class MediaClipBlockReader(
         }
     }
 
-    private fun entrySourceRate(): Int = 48_000
+    private fun entrySourceRate(): Int = seededSourceRate
 
     override fun readStereo48k(
         out: FloatArray,
@@ -545,13 +553,24 @@ class MediaClipBlockReader(
         out: FloatArray,
         maxFrames: Int,
     ): Int {
+        val existing = resampler
+        if (existing != null) {
+            val drained = existing.drain(maxFrames)
+            if (drained.isNotEmpty()) {
+                System.arraycopy(drained, 0, out, 0, drained.size)
+                return drained.size / 2
+            }
+        }
+        if (!ensureDecoder()) return 0
+        // Create the resampler only after the decoder exposes the extractor's
+        // KEY_SAMPLE_RATE, so the very first block of a 44.1 kHz / 22.05 kHz clip
+        // is resampled at the correct rate (never assumed 48 kHz).
         val rs = resampler ?: StreamingLinearResampler(entrySourceRate(), 48_000, 2).also { resampler = it }
         var drained = rs.drain(maxFrames)
         if (drained.isNotEmpty()) {
             System.arraycopy(drained, 0, out, 0, drained.size)
             return drained.size / 2
         }
-        if (!ensureDecoder()) return 0
         val ex = extractor ?: return 0
         val dec = codec ?: return 0
         val info = android.media.MediaCodec.BufferInfo()
@@ -673,6 +692,10 @@ class MediaClipBlockReader(
                 return@runCatching false
             }
             ex.selectTrack(trackIdx)
+            seededSourceRate =
+                seedSourceSampleRate(
+                    runCatching { format.getInteger(android.media.MediaFormat.KEY_SAMPLE_RATE) }.getOrNull(),
+                )
             val mime = format.getString(android.media.MediaFormat.KEY_MIME) ?: return@runCatching false
             val dec = android.media.MediaCodec.createDecoderByType(mime)
             dec.configure(format, null, null, 0)

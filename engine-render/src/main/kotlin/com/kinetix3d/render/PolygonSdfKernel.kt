@@ -49,8 +49,8 @@ class PolygonSdfKernel {
         tileOffsetY: Float = 0f,
         tileScaleX: Float = 1f,
         tileScaleY: Float = 1f,
-    ) {
-        if (!ensureCreated()) return
+    ): Boolean {
+        if (!ensureCreated()) return false
         val effectiveFeather = (featherOverride ?: shape.feather).coerceAtLeast(0f)
         val (segments, feathers) = flatten(shape, effectiveFeather)
         val (segments2, feathers2) =
@@ -143,11 +143,9 @@ class PolygonSdfKernel {
         GLES20.glUniform2f(GLES20.glGetUniformLocation(quad.programId, "uTileScale"), tileScaleX, tileScaleY)
         val hasSource = sourceTexture != 0
         GLES20.glUniform1i(GLES20.glGetUniformLocation(quad.programId, "uHasSource"), if (hasSource) 1 else 0)
-        if (hasSource) {
-            GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
-            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, sourceTexture)
-            GLES20.glUniform1i(GLES20.glGetUniformLocation(quad.programId, "uSource"), 0)
-        }
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, if (hasSource) sourceTexture else 0)
+        GLES20.glUniform1i(GLES20.glGetUniformLocation(quad.programId, "uSource"), 0)
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, outputFramebuffer)
         GLES20.glViewport(0, 0, width, height)
         quad.draw()
@@ -155,6 +153,7 @@ class PolygonSdfKernel {
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
         GLES30.glBindBufferBase(GLES30.GL_UNIFORM_BUFFER, 0, 0)
         GLES30.glBindBuffer(GLES30.GL_UNIFORM_BUFFER, 0)
+        return true
     }
 
     fun release() {

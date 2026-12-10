@@ -26,6 +26,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -47,6 +49,7 @@ fun MaskInspectorDeck(
     currentInvert: Boolean = false,
     onPreset: (PolygonShape, String, Float, Boolean) -> Unit = { _, _, _, _ -> },
     onFeatherChange: (Float, Boolean) -> Unit = { _, _ -> },
+    onOpacityChange: (Float, Boolean) -> Unit = { _, _ -> },
     onInvertToggle: (Boolean) -> Unit = {},
     onModeChange: (String) -> Unit = {},
     onClearMask: () -> Unit = {},
@@ -54,6 +57,9 @@ fun MaskInspectorDeck(
 ) {
     var feather by remember(currentShape?.polygonId, currentShape?.feather) {
         mutableFloatStateOf(currentShape?.feather ?: 0f)
+    }
+    var opacity by remember(currentShape?.polygonId, currentShape?.opacity) {
+        mutableFloatStateOf(currentShape?.opacity ?: 1f)
     }
     var invert by remember(currentShape?.polygonId) { mutableStateOf(currentInvert) }
     var mode by remember(currentShape?.polygonId) { mutableStateOf(currentMode) }
@@ -120,9 +126,44 @@ fun MaskInspectorDeck(
                     },
                     onValueChangeFinished = { onFeatherChange(feather, true) },
                     valueRange = 0f..0.12f,
+                    modifier =
+                        Modifier.semantics {
+                            contentDescription = "Mask Feather Slider"
+                        },
                 )
             }
             Text(text = "%.2f".format(feather), color = InkPrimary, maxLines = 1, softWrap = false, fontSize = 11.sp)
+        }
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text(text = "Opacity", color = InkSecondary, maxLines = 1, softWrap = false, fontSize = 11.sp)
+            Box(Modifier.weight(1f)) {
+                var sliderOpacity by remember { mutableFloatStateOf(opacity) }
+                Slider(
+                    value = sliderOpacity,
+                    onValueChange = {
+                        sliderOpacity = it
+                        opacity = it
+                        onOpacityChange(it, false)
+                    },
+                    onValueChangeFinished = { onOpacityChange(opacity, true) },
+                    valueRange = 0f..1f,
+                    modifier =
+                        Modifier.semantics {
+                            contentDescription = "Mask Opacity Slider"
+                        },
+                )
+            }
+            Text(
+                text = "%.0f%%".format(opacity * 100f),
+                color = InkPrimary,
+                maxLines = 1,
+                softWrap = false,
+                fontSize = 11.sp,
+            )
         }
         Row(
             horizontalArrangement = Arrangement.spacedBy(6.dp),

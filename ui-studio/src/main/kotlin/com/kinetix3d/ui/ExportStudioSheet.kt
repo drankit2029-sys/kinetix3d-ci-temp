@@ -322,6 +322,7 @@ fun ExportStudioSheet(
                         onSelect = { resolutionIndex = it },
                         modifier = Modifier.fillMaxWidth(),
                         minTouchTarget = touchTarget,
+                        equalWeight = true,
                     )
                     ObsidianSegmentedBar(
                         items = ExportFpsPresets.map { "$it fps" },

@@ -123,6 +123,7 @@ class OffscreenDagFrameReader(
     fun readFrame(
         ptsUs: Long,
         recycle: Bitmap? = null,
+        alphaFormat: OffscreenAlphaFormat = OffscreenAlphaFormat.NONE,
     ): Bitmap? {
         if (!ensureInitialized()) return null
         val core = egl ?: return null
@@ -142,9 +143,9 @@ class OffscreenDagFrameReader(
             )
         val active = MultiClipExportTimeline.activeSegmentsAt(plan, ptsUs)
         if (active.isEmpty()) return null
-        val primary = active.first()
+        val primary = active.firstOrNull { it.trackId.equals("V1", ignoreCase = true) } ?: active[0]
         if (!seq.request(0, primary.sourcePath)) return null
-        val secondary = active.getOrNull(1)
+        val secondary = active.firstOrNull { it.clipId != primary.clipId }
         if (secondary != null) {
             seq.request(1, secondary.sourcePath)
         } else {
@@ -171,6 +172,19 @@ class OffscreenDagFrameReader(
                 }
         val target = fboPool.acquire(width, height) ?: return null
         try {
+            // C3/A5: absolute timeline position (plan starts at 0 here) drives the
+            // pure-JVM render params and the transparent-background clear policy.
+            val timelineUs = ptsUs
+            val renderParams =
+                resolveExportRenderParams(
+                    composition = comp,
+                    primaryClip = comp.clips[primary.clipId],
+                    timelineUs = timelineUs,
+                    overlayFallbackPtsUs =
+                        secondary?.let { MultiClipExportTimeline.sourcePtsUsAt(it, ptsUs) }
+                            ?: MultiClipExportTimeline.sourcePtsUsAt(primary, ptsUs),
+                )
+            val transparentBackground = resolveTransparentBackground(alphaFormat, comp, timelineUs)
             val ok =
                 dag.render(
                     plan = renderPlan,
@@ -183,7 +197,15 @@ class OffscreenDagFrameReader(
                         secondary?.let { MultiClipExportTimeline.sourcePtsUsAt(it, ptsUs) }
                             ?: MultiClipExportTimeline.sourcePtsUsAt(primary, ptsUs),
                     targetFboId = target.framebufferId,
+                    polygons = renderParams.polygons,
                     export = true,
+                    clipTransform = renderParams.clipTransform,
+                    activeClipId = renderParams.activeClipId,
+                    clipLocalPtsUs = renderParams.clipLocalPtsUs,
+                    overlayClipTransform = renderParams.overlayClipTransform,
+                    overlayClipId = renderParams.overlayClipId,
+                    overlayClipLocalPtsUs = renderParams.overlayClipLocalPtsUs,
+                    transparentBackground = transparentBackground,
                 )
             if (!ok) return null
             GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, target.framebufferId)

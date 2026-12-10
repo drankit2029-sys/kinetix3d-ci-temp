@@ -215,6 +215,7 @@ class DagRenderExecutor(
         overlayClipTransform: TransformBlock = TransformBlock(),
         overlayClipId: String = "",
         overlayClipLocalPtsUs: Long = overlayPtsUs,
+        transparentBackground: Boolean = false,
     ): Boolean {
         source.setPlaying(playing)
         source.update(ptsUs)
@@ -233,7 +234,7 @@ class DagRenderExecutor(
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, targetFboId)
         GLES20.glDisable(GLES20.GL_SCISSOR_TEST)
         GLES20.glViewport(0, 0, windowWidth, windowHeight)
-        GLES20.glClearColor(0f, 0f, 0f, 1f)
+        GLES20.glClearColor(0f, 0f, 0f, if (transparentBackground) 0f else 1f)
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
         // A/B split capture target (never FBO 0)
         val abCompare = compareNodeId
@@ -1586,36 +1587,41 @@ class DagRenderExecutor(
         GLES20.glViewport(0, 0, ctx.roiWidth, ctx.roiHeight)
         GLES20.glClearColor(0f, 0f, 0f, 0f)
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
-        if (target != null) {
-            val secondId = (node?.inputs?.get("booleanOtherPolygonId") as? NodeInput.Literal)?.value
-            val second = secondId?.let { ctx.polygons[it] }
-            val mode =
-                when (node?.modeId) {
-                    "mask" -> 1
-                    "stroke" -> 2
-                    else -> 0
-                }
-            val invert = ctx.param(ctx.pass.nodeId, "invert", 0f) >= 0.5f
-            val feather = ctx.param(ctx.pass.nodeId, "feather", target.feather)
-            val strokeWidth = ctx.param(ctx.pass.nodeId, "strokeWidth", 0.01f)
-            polygonSdf.draw(
-                shape = target,
-                second = second,
-                width = ctx.roiWidth,
-                height = ctx.roiHeight,
-                outputFramebuffer = out.framebufferId,
-                sourceTexture = ctx.currentTexture,
-                mode = mode,
-                invert = invert,
-                featherOverride = feather,
-                strokeWidth = strokeWidth,
-                tileOffsetX = ctx.offsetX,
-                tileOffsetY = ctx.offsetY,
-                tileScaleX = if (ctx.scaleX > 0f) ctx.scaleX else 1f,
-                tileScaleY = if (ctx.scaleY > 0f) ctx.scaleY else 1f,
-            )
-        } else {
-            // no polygon: pass through input
+        val drewMask =
+            if (target != null && ctx.currentTexture != 0) {
+                val secondId = (node?.inputs?.get("booleanOtherPolygonId") as? NodeInput.Literal)?.value
+                val second = secondId?.let { ctx.polygons[it] }
+                val mode =
+                    when (node?.modeId) {
+                        "mask" -> 1
+                        "stroke" -> 2
+                        else -> 0
+                    }
+                val invert = ctx.param(ctx.pass.nodeId, "invert", 0f) >= 0.5f
+                val feather = ctx.param(ctx.pass.nodeId, "feather", target.feather)
+                val strokeWidth = ctx.param(ctx.pass.nodeId, "strokeWidth", 0.01f)
+                polygonSdf.draw(
+                    shape = target,
+                    second = second,
+                    width = ctx.roiWidth,
+                    height = ctx.roiHeight,
+                    outputFramebuffer = out.framebufferId,
+                    sourceTexture = ctx.currentTexture,
+                    mode = mode,
+                    invert = invert,
+                    featherOverride = feather,
+                    strokeWidth = strokeWidth,
+                    tileOffsetX = ctx.offsetX,
+                    tileOffsetY = ctx.offsetY,
+                    tileScaleX = if (ctx.scaleX > 0f) ctx.scaleX else 1f,
+                    tileScaleY = if (ctx.scaleY > 0f) ctx.scaleY else 1f,
+                )
+            } else {
+                false
+            }
+        if (!drewMask) {
+            // Fail-open: never adopt a cleared (black) buffer when the SDF kernel or
+            // the source texture is unavailable - pass the input through unchanged.
             passThrough.render(
                 inputTexture = ctx.currentTexture,
                 outputFramebuffer = out.framebufferId,

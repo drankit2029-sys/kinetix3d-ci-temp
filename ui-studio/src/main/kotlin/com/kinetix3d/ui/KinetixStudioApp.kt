@@ -82,11 +82,12 @@ import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.kinetix3d.media.AllIntraProxyWorker
-import com.kinetix3d.media.AudioPlayback
 import com.kinetix3d.media.DecoderPoolManager
+import com.kinetix3d.media.MasterDspConfig
 import com.kinetix3d.media.MediaSourcePathValidator
 import com.kinetix3d.media.MediaSourceValidation
 import com.kinetix3d.media.ScheduledClip
+import com.kinetix3d.media.TimelineAudioMixPlan
 import com.kinetix3d.model.AudioClipPayload
 import com.kinetix3d.model.ClipNode
 import com.kinetix3d.model.DeviceCapabilityProfile
@@ -292,7 +293,6 @@ fun KinetixStudioApp(
     var eqLowDb by holder.eqLowDbState
     var eqMidDb by holder.eqMidDbState
     var eqHighDb by holder.eqHighDbState
-    var audioPlayback by playback.audioPlaybackState
     var renderView by holder.renderViewState
     var activeMediaPath by media.activeMediaPathState
 
@@ -368,7 +368,7 @@ fun KinetixStudioApp(
         }
     val playheadUsProvider: () -> Long = { playheadUsState.longValue }
     val audioPositionUsProvider: () -> Long? = {
-        playback.audioPositionUs(audioPlayback)
+        playback.timelineAudioState.value?.positionUsOrNull()
     }
     val currentPlayheadUsProvider by rememberUpdatedState(playheadUsProvider)
     val currentAudioPositionUsProvider by rememberUpdatedState(audioPositionUsProvider)
@@ -550,7 +550,7 @@ fun KinetixStudioApp(
         }
     val importLauncher =
         rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
-            if (uris.isNotEmpty()) media.handleImportUris(uris)
+            if (uris.isNotEmpty()) media.handleImportUris(uris, appendToTimeline = true)
         }
 
     // ---- Coordinator wiring (idempotent; refreshes captured composition values) ----
@@ -730,16 +730,20 @@ fun KinetixStudioApp(
             if (worker != null) onUnregisterProxyWorker(worker)
         }
     }
-    // Audio always comes from the original clip; the proxy is video-only.
+    // Live multi-track preview audio (TASK-010 A3): TimelineAudioPlayback mirrors the
+    // export mixer 1:1 (gain/pan/mute/solo/EQ/master DSP). The legacy 1-clip
+    // AudioPlayback path is retired here.
     // TASK-007I-C §1.2: snapshotFlow collector (zero root-body state reads).
     LaunchedEffect(Unit) {
         try {
-            snapshotFlow { originalSourcePathState.value }.distinctUntilChanged().collect { path ->
-                playback.closeAudioSource()
-                playback.openAudioSource(path)?.setEq(eqLowDb, eqMidDb, eqHighDb)
+            snapshotFlow { demoState }.distinctUntilChanged().collect { state ->
+                val timelineAudio =
+                    playback.timelineAudioState.value ?: playback.openTimelineAudio(state)
+                timelineAudio.updateMixPlan(TimelineAudioMixPlan.fromProjectState(state))
+                timelineAudio.updateMasterDsp(MasterDspConfig.fromBus(state.activeComposition().masterAudio))
             }
         } finally {
-            playback.closeAudioSource()
+            playback.closeTimelineAudio()
         }
     }
     // Proxy workers outlive source swaps; only cancel on teardown or explicit replacement.
@@ -749,14 +753,34 @@ fun KinetixStudioApp(
             proxyWorker = null
         }
     }
-    LaunchedEffect(eqLowDb, eqMidDb, eqHighDb, audioPlayback) {
-        playback.applyEq(eqLowDb, eqMidDb, eqHighDb)
+    LaunchedEffect(eqLowDb, eqMidDb, eqHighDb, muted) {
+        playback.timelineAudioState.value?.let { timelineAudio ->
+            val master = holder.timeline.demoState.activeComposition().masterAudio
+            timelineAudio.updateMasterDsp(
+                MasterDspConfig
+                    .fromBus(master)
+                    .copy(
+                        masterGain = if (muted) 0f else MasterDspConfig.fromBus(master).masterGain,
+                        lowDb = eqLowDb,
+                        midDb = eqMidDb,
+                        highDb = eqHighDb,
+                    ),
+            )
+        }
     }
-    LaunchedEffect(isPlaying, audioPlayback) {
-        playback.syncAudioTransport(isPlaying, muted, playheadUsState.longValue)
+    LaunchedEffect(isPlaying) {
+        val timelineAudio = playback.timelineAudioState.value ?: return@LaunchedEffect
+        if (isPlaying) timelineAudio.start(playheadUsState.longValue) else timelineAudio.pause()
     }
-    LaunchedEffect(muted, audioPlayback) {
-        audioPlayback?.setVolume(if (muted) 0f else 1f)
+    LaunchedEffect(muted) {
+        playback.timelineAudioState.value?.setVolume(if (muted) 0f else 1f)
+    }
+    // Scrubbing while paused re-seeks the preview mixer (never during playback:
+    // the audio thread owns the clock then).
+    LaunchedEffect(Unit) {
+        snapshotFlow { playheadUsState.longValue to isPlaying }.collect { (pts, playing) ->
+            if (!playing) playback.timelineAudioState.value?.seekToUs(pts)
+        }
     }
     LaunchedEffect(proxyBySource) {
         media.verifyProxies()

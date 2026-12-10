@@ -35,6 +35,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -147,6 +148,8 @@ fun OmniTrackpadDeck(
     onFlipH: (() -> Unit)? = null,
     onFlipV: (() -> Unit)? = null,
     onCycleEdge: (() -> Unit)? = null,
+    /** Hoisted for warm-pane regression tests (first post-switch scroll must not drop). */
+    scrollState: androidx.compose.foundation.ScrollState = rememberScrollState(),
 ) {
     var mode by remember { mutableStateOf(OmniTrackpadMode.MOVE) }
     var twoFinger by remember { mutableStateOf(false) }
@@ -296,8 +299,9 @@ fun OmniTrackpadDeck(
                 .fillMaxWidth()
                 .background(Color(0xFF1A202C), RoundedCornerShape(12.dp))
                 .border(1.dp, Color(0xFF2E3A4E), RoundedCornerShape(12.dp))
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 8.dp, vertical = 6.dp),
+                .verticalScroll(scrollState)
+                .padding(horizontal = 8.dp, vertical = 6.dp)
+                .testTag("omni_trackpad_scroll"),
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         // Row1: OMNI title + keyframe strip + lock + vernier badge (horizontally scrollable)

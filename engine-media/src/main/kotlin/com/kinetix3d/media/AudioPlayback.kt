@@ -374,6 +374,7 @@ class TimelineAudioPlayback(
 
     private var audioTrack: android.media.AudioTrack? = null
     private var thread: Thread? = null
+    @Volatile
     private var currentPosUs = 0L
 
     private val _vuSnapshot =
@@ -426,6 +427,14 @@ class TimelineAudioPlayback(
     override fun close() = stop()
 
     fun isActive(): Boolean = running && audioTrack?.playState == android.media.AudioTrack.PLAYSTATE_PLAYING
+
+    /** Current mixed timeline position for the transport clock (null when stopped). */
+    fun positionUsOrNull(): Long? = if (running) currentPosUs else null
+
+    /** Live-preview volume (mute); idempotent and safe before the AudioTrack exists. */
+    fun setVolume(volume: Float) {
+        runCatching { audioTrack?.setVolume(volume.coerceIn(0f, 1f)) }
+    }
 
     private fun renderLoop() {
         val out = FloatArray(StreamingMultiTrackMixer.BLOCK_FRAMES * 2)

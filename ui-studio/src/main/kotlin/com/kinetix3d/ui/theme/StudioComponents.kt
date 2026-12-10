@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -70,6 +71,8 @@ fun ObsidianSegmentedBar(
     onSelect: (Int) -> Unit,
     modifier: Modifier = Modifier,
     minTouchTarget: Dp = 44.dp,
+    /** Equal-weight, non-scrolling cells so every label stays on-screen (Display 0 export). */
+    equalWeight: Boolean = false,
 ) {
     val verticalPadding = if (minTouchTarget < 40.dp) 4.dp else 8.dp
     Row(
@@ -78,7 +81,7 @@ fun ObsidianSegmentedBar(
                 .background(Color(0xFF0D1016), RoundedCornerShape(8.dp))
                 .border(1.dp, ObsidianHairline, RoundedCornerShape(8.dp))
                 .padding(3.dp)
-                .horizontalScroll(rememberScrollState()),
+                .then(if (equalWeight) Modifier else Modifier.horizontalScroll(rememberScrollState())),
         horizontalArrangement = Arrangement.spacedBy(4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -89,11 +92,13 @@ fun ObsidianSegmentedBar(
             Box(
                 modifier =
                     Modifier
-                        .defaultMinSize(minHeight = minTouchTarget)
+                        .then(if (equalWeight) Modifier.weight(1f) else Modifier)
+                        .widthIn(min = minTouchTarget)
+                        .defaultMinSize(minWidth = minTouchTarget, minHeight = minTouchTarget)
                         .clip(RoundedCornerShape(6.dp))
                         .background(bg)
                         .clickable(role = Role.Tab) { onSelect(index) }
-                        .padding(horizontal = 12.dp, vertical = verticalPadding),
+                        .padding(horizontal = if (equalWeight) 2.dp else 12.dp, vertical = verticalPadding),
                 contentAlignment = Alignment.Center,
             ) {
                 Text(

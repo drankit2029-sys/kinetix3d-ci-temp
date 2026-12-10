@@ -31,6 +31,7 @@ import com.kinetix3d.model.NodeGraph
 import com.kinetix3d.model.ProjectState
 import com.kinetix3d.model.Stage3DAndSimSchemas
 import com.kinetix3d.model.TrackType
+import com.kinetix3d.model.TransformBlock
 import com.kinetix3d.model.VideoClipPayload
 import com.kinetix3d.render.DagRenderExecutor
 import com.kinetix3d.render.EglCore
@@ -191,6 +192,22 @@ class HardwareExportSession(
                 val relativePtsUs = ExportRangePolicy.relativePtsUs(frameIndex, fps)
                 val sourcePtsUs = startUs.coerceAtLeast(0L) + relativePtsUs
                 videoSource.update(sourcePtsUs)
+                val composition = projectState?.activeComposition()
+                val timelineUs = startUs.coerceAtLeast(0L) + relativePtsUs
+                val primaryClipNode =
+                    composition?.clips?.values?.firstOrNull { clip ->
+                        clip.trackId == "V1" &&
+                            timelineUs in clip.timelineInUs until (clip.timelineInUs + clip.durationUs.coerceAtLeast(0L))
+                    } ?: composition?.clips?.values?.firstOrNull { it.trackId == "V1" }
+                val renderParams =
+                    composition?.let {
+                        resolveExportRenderParams(
+                            composition = it,
+                            primaryClip = primaryClipNode,
+                            timelineUs = timelineUs,
+                            overlayFallbackPtsUs = sourcePtsUs + overlayPtsOffsetUs,
+                        )
+                    }
                 check(
                     dag.render(
                         plan = plan,
@@ -200,6 +217,15 @@ class HardwareExportSession(
                         ptsUs = sourcePtsUs,
                         playing = false,
                         overlayPtsUs = sourcePtsUs + overlayPtsOffsetUs,
+                        polygons = renderParams?.polygons ?: emptyMap(),
+                        export = true,
+                        clipTransform = renderParams?.clipTransform ?: TransformBlock(),
+                        activeClipId = renderParams?.activeClipId ?: "",
+                        clipLocalPtsUs = renderParams?.clipLocalPtsUs ?: sourcePtsUs,
+                        overlayClipTransform = renderParams?.overlayClipTransform ?: TransformBlock(),
+                        overlayClipId = renderParams?.overlayClipId ?: "",
+                        overlayClipLocalPtsUs =
+                            renderParams?.overlayClipLocalPtsUs ?: (sourcePtsUs + overlayPtsOffsetUs),
                     ),
                 ) {
                     "DAG render failed at frame $frameIndex"
@@ -358,24 +384,55 @@ class HardwareExportSession(
                     continue
                 }
                 val transition = plan.transitions.any { outputUs in it.outputStartUs until it.outputEndUs }
-                sequential.setMaxForTier(profile.tier, transition)
-                val primary = active[0]
-                val secondary = if (transition) active.getOrNull(1) else null
+                val primary = active.firstOrNull { it.trackId.equals("V1", ignoreCase = true) } ?: active[0]
+                val composition = projectState?.activeComposition()
+                val primaryClipNode = composition?.clips?.get(primary.clipId)
+                val timelineUs = plan.startUs + outputUs
+                val primarySourcePtsUs = MultiClipExportTimeline.sourcePtsUsAt(primary, outputUs)
+                val prelimParams =
+                    composition?.let {
+                        resolveExportRenderParams(
+                            composition = it,
+                            primaryClip = primaryClipNode,
+                            timelineUs = timelineUs,
+                            overlayFallbackPtsUs = primarySourcePtsUs,
+                        )
+                    }
+                val secondary: VideoSegment? =
+                    if (transition) {
+                        active.firstOrNull { it.clipId != primary.clipId }
+                    } else {
+                        prelimParams?.overlayClipId
+                            ?.takeIf { it.isNotEmpty() }
+                            ?.let { ovId -> active.firstOrNull { it.clipId == ovId && it.clipId != primary.clipId } }
+                    }
+                val allowSecondarySlot = profile.tier != HardwareTier.TIER_3
+                val activeSecondary = if (allowSecondarySlot) secondary else null
+                val needsSecondarySlot = transition || activeSecondary != null
+                sequential.setMaxForTier(profile.tier, needsSecondarySlot)
 
                 // Sequential handoff: outgoing decoders released before opening.
                 check(sequential.request(0, primary.sourcePath)) {
                     "Failed to open primary export decoder for ${primary.clipId}"
                 }
-                if (secondary != null) {
-                    check(sequential.request(1, secondary.sourcePath)) {
-                        "Failed to open transition export decoder for ${secondary.clipId}"
+                if (activeSecondary != null) {
+                    check(sequential.request(1, activeSecondary.sourcePath)) {
+                        "Failed to open secondary export decoder for ${activeSecondary.clipId}"
                     }
                 } else {
                     sequential.request(1, null)
                 }
 
-                val primarySourcePtsUs = MultiClipExportTimeline.sourcePtsUsAt(primary, outputUs)
-                val secondarySourcePtsUs = secondary?.let { MultiClipExportTimeline.sourcePtsUsAt(it, outputUs) }
+                val secondarySourcePtsUs = activeSecondary?.let { MultiClipExportTimeline.sourcePtsUsAt(it, outputUs) }
+                val renderParams =
+                    composition?.let {
+                        resolveExportRenderParams(
+                            composition = it,
+                            primaryClip = primaryClipNode,
+                            timelineUs = timelineUs,
+                            overlayFallbackPtsUs = secondarySourcePtsUs ?: primarySourcePtsUs,
+                        )
+                    }
                 val frameGraph =
                     projectState
                         ?.activeComposition()
@@ -391,6 +448,15 @@ class HardwareExportSession(
                         ptsUs = primarySourcePtsUs,
                         playing = false,
                         overlayPtsUs = secondarySourcePtsUs ?: primarySourcePtsUs,
+                        polygons = renderParams?.polygons ?: emptyMap(),
+                        export = true,
+                        clipTransform = renderParams?.clipTransform ?: TransformBlock(),
+                        activeClipId = renderParams?.activeClipId ?: primary.clipId,
+                        clipLocalPtsUs = renderParams?.clipLocalPtsUs ?: primarySourcePtsUs,
+                        overlayClipTransform = renderParams?.overlayClipTransform ?: TransformBlock(),
+                        overlayClipId = renderParams?.overlayClipId ?: "",
+                        overlayClipLocalPtsUs =
+                            renderParams?.overlayClipLocalPtsUs ?: (secondarySourcePtsUs ?: primarySourcePtsUs),
                     ),
                 ) {
                     "DAG render failed at frame $frameIndex"

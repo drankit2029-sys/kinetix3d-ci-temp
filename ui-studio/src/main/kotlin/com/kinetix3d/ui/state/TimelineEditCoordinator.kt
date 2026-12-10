@@ -370,8 +370,7 @@ class TimelineEditCoordinator(
                 newNodes.putting(
                     output.nodeId,
                     output.copy(
-                        inputs =
-                            persistentMapOf("clipSource" to NodeInput.FromNode(upstream)),
+                        inputs = output.inputs.putting("clipSource", NodeInput.FromNode(upstream)),
                     ),
                 )
         }
@@ -416,17 +415,15 @@ class TimelineEditCoordinator(
                 nodeId = effectiveNodeId,
                 schemaId = "kinetix.polygon",
                 inputs =
-                    persistentMapOf(
-                        "clipSource" to NodeInput.FromNode(upstream),
-                        "targetPolygonId" to NodeInput.Literal(shape.polygonId),
-                    ),
+                    (existingPolygonNode?.inputs ?: persistentMapOf())
+                        .putting("clipSource", NodeInput.FromNode(upstream))
+                        .putting("targetPolygonId", NodeInput.Literal(shape.polygonId)),
                 modeId = modeId,
                 params =
-                    persistentMapOf(
-                        "feather" to ParamChannel.constant(shape.feather.coerceAtLeast(0f)),
-                        "invert" to ParamChannel.constant(if (invert) 1f else 0f),
-                        "strokeWidth" to ParamChannel.constant(0.01f),
-                    ),
+                    (existingPolygonNode?.params ?: persistentMapOf())
+                        .putting("feather", ParamChannel.constant(shape.feather.coerceAtLeast(0f)))
+                        .putting("invert", ParamChannel.constant(if (invert) 1f else 0f))
+                        .putting("strokeWidth", ParamChannel.constant(0.01f)),
             )
         var newNodes = clip.nodeGraph.nodes.putting(effectiveNodeId, polygonNode)
         val output = clip.nodeGraph.nodes[NodeSchemaIds.GROUP_OUTPUT]
@@ -435,8 +432,7 @@ class TimelineEditCoordinator(
                 newNodes.putting(
                     output.nodeId,
                     output.copy(
-                        inputs =
-                            persistentMapOf("clipSource" to NodeInput.FromNode(effectiveNodeId)),
+                        inputs = output.inputs.putting("clipSource", NodeInput.FromNode(effectiveNodeId)),
                     ),
                 )
         }

@@ -52,6 +52,7 @@ import com.kinetix3d.render.export.GifExporter
 import com.kinetix3d.render.export.HardwareExportSession
 import com.kinetix3d.render.export.ImageSequenceExporter
 import com.kinetix3d.render.export.ImageSequenceFormat
+import com.kinetix3d.render.export.OffscreenAlphaFormat
 import com.kinetix3d.render.export.OffscreenDagFrameReader
 import com.kinetix3d.ui.ExportFormat
 import com.kinetix3d.ui.ExportRequest
@@ -485,7 +486,15 @@ class ExportForegroundService : Service() {
                                     request.startUs +
                                         (index * 1_000_000L / request.fps.coerceAtLeast(1.0)).toLong()
                                 if (reader != null) {
-                                    reader.readFrame(ptsUs)
+                                    reader.readFrame(
+                                        ptsUs,
+                                        alphaFormat =
+                                            if (request.format == ExportFormat.IMAGE_SEQUENCE_WEBP) {
+                                                OffscreenAlphaFormat.IMAGE_SEQUENCE_WEBP
+                                            } else {
+                                                OffscreenAlphaFormat.IMAGE_SEQUENCE_PNG
+                                            },
+                                    )
                                 } else {
                                     retriever?.getFrameAtTime(
                                         ptsUs,

@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -728,7 +729,7 @@ internal fun StudioBottomSheetHost(
     PortraitBottomSheetHost(
         show = holder.showPortraitSheetState.value,
         onDismiss = { holder.showPortraitSheetState.value = false },
-        title = "Inspector / FX / Media / Export / Device",
+        title = "Inspector / FX / Media / Export / Device / Audio",
         content = content,
     )
 }
@@ -976,6 +977,25 @@ internal fun MaskInspectorHost(
                 } else {
                     holder.renderViewState.value?.setPolygons(
                         mapOf(current.polygonId to current.copy(feather = feather.coerceAtLeast(0f))),
+                    )
+                }
+            }
+        },
+        onOpacityChange = { opacity, commit ->
+            val current = shape
+            if (current != null && clipId.isNotEmpty()) {
+                if (commit) {
+                    holder.timeline.applyClipMaskPreset(
+                        clipId,
+                        current.copy(opacity = opacity.coerceIn(0f, 1f)),
+                        mode,
+                        current.feather,
+                        invert,
+                    )
+                    afterMaskCommit()
+                } else {
+                    holder.renderViewState.value?.setPolygons(
+                        mapOf(current.polygonId to current.copy(opacity = opacity.coerceIn(0f, 1f))),
                     )
                 }
             }
@@ -2015,8 +2035,7 @@ internal fun StudioTimelineDeck(
                     layout(p.width, p.height) {
                         p.placeRelative(0, if (trackpadActive) 0 else 100_000)
                     }
-                }.background(ObsidianCanvas)
-                .warmPaneTouchBlock(trackpadActive),
+                }.background(ObsidianCanvas),
         ) {
             Column(Modifier.fillMaxSize()) {
                 LowerDeckContextualHeader(
@@ -2052,8 +2071,7 @@ internal fun StudioTimelineDeck(
                     layout(p.width, p.height) {
                         p.placeRelative(0, if (curveActive) 0 else 100_000)
                     }
-                }.background(ObsidianCanvas)
-                .warmPaneTouchBlock(curveActive),
+                }.background(ObsidianCanvas),
         ) {
             Column(Modifier.fillMaxSize()) {
                 LowerDeckContextualHeader(
@@ -2079,8 +2097,7 @@ internal fun StudioTimelineDeck(
                     layout(pp.width, pp.height) {
                         pp.placeRelative(0, if (maskActive) 0 else 100_000)
                     }
-                }.background(ObsidianCanvas)
-                .warmPaneTouchBlock(maskActive),
+                }.background(ObsidianCanvas),
         ) {
             Column(Modifier.fillMaxSize()) {
                 LowerDeckContextualHeader(
@@ -3329,7 +3346,7 @@ internal fun StudioDialogHost(
                     .fillMaxSize()
                     .background(ObsidianPanel),
         ) {
-            Column(modifier = Modifier.fillMaxSize().padding(12.dp)) {
+            Column(modifier = Modifier.fillMaxSize().navigationBarsPadding().padding(12.dp)) {
                 PresetPackageManager(
                     modifier = Modifier.fillMaxWidth().weight(1f),
                     builtInPresets = com.kinetix3d.model.BuiltInTransitions.all,
