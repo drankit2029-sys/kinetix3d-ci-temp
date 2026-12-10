@@ -25,6 +25,7 @@ MEDIA_DIR="/sdcard/Android/data/com.kinetix3d.studio/files/KinetixP0B"
 SCRCPY_PID=""
 CLEANED_UP=0
 mkdir -p "$OUT_DIR" "$FIXTURE_DIR"
+rm -f "$OUT_DIR"/p0b_*.png "$OUT_DIR"/scrcpy_*.log "$OUT_DIR"/display0_logcat.txt "$OUT_DIR"/steady_playback_logcat.txt "$OUT_DIR"/thermal_status.txt
 
 
 stop_vd() {
@@ -228,12 +229,14 @@ for _try in 1 2 3 4 5 6 7 8 9 10; do
   sleep 1
 done
 [ -n "${omni_b:-}" ] || { echo "UI_NODE_NOT_FOUND needle=OMNI"; exit 1; }
-read -r omx1 omy1 omx2 omy2 <<< "$omni_b"
-omni_x=$(( (omx1 + omx2) / 2 ))
-omni_y=$(( (omy1 + omy2) / 2 ))
+sleep 2
 op_b=""
-for _try in 1 2 3; do
-  adb -s "$PHONE" shell input swipe "$omni_x" "$omni_y" "$omni_x" $(( omni_y - 360 )) 300
+for _try in 1 2 3 4 5; do
+  omni_b=$(find_node_bounds "OMNI" 2>/dev/null || omni_b)
+  read -r omx1 omy1 omx2 omy2 <<< "$omni_b"
+  omni_x=$(( (omx1 + omx2) / 2 ))
+  omni_y=$(( (omy1 + omy2) / 2 ))
+  adb -s "$PHONE" shell input swipe "$omni_x" "$omni_y" "$omni_x" $(( omni_y - 500 )) 400
   sleep 0.8
   op_b=$(find_node_bounds "Opacity" 2>/dev/null || true)
   [ -n "${op_b:-}" ] && break
