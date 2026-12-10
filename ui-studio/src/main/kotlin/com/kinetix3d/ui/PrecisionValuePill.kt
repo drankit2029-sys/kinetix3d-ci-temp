@@ -126,6 +126,7 @@ fun PrecisionValuePill(
                 )
             }
         }
+
         PrecisionPillLayoutMode.COMPACT_STACKED -> {
             Column(
                 modifier = pillModifier,
@@ -150,6 +151,7 @@ fun PrecisionValuePill(
                 )
             }
         }
+
         PrecisionPillLayoutMode.INLINE_LABELED -> {
             Row(
                 modifier = pillModifier,

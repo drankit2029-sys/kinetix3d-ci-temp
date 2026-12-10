@@ -441,8 +441,7 @@ internal fun resolveEffectiveSidePanelTab(
     return selectedIndex to spec.tabIds[selectedIndex]
 }
 
-internal fun usesOuterSidePanelScroll(effectiveTab: Int): Boolean =
-    effectiveTab <= 3 || effectiveTab == AUDIO_TAB
+internal fun usesOuterSidePanelScroll(effectiveTab: Int): Boolean = effectiveTab <= 3 || effectiveTab == AUDIO_TAB
 
 internal const val KEY_SEEK_STEP_US = 500_000L
 
@@ -3693,7 +3692,10 @@ internal fun StudioDebugAutomationEffect(
                     if (!shouldAdoptImportedAspect(cfg.importMode)) {
                         // P0-B: V2 overlay PiP composite - never replaces V1 or mutates canvas aspect ratio
                         val priorEffects = nodeGraph.selectedEffectsState.value
-                        val beforeIds = timeline.demoState.activeComposition().clips.keys
+                        val beforeIds =
+                            timeline.demoState
+                                .activeComposition()
+                                .clips.keys
                         timeline.addOverlay(
                             playheadUs = holder.playheadUsState.longValue,
                             activeMediaPath = asset.uri,
@@ -3701,11 +3703,13 @@ internal fun StudioDebugAutomationEffect(
                         val afterComp = timeline.demoState.activeComposition()
                         val newV2Id =
                             (afterComp.clips.keys - beforeIds).firstOrNull()
-                                ?: afterComp.clips.values.lastOrNull {
-                                    it.trackId != "V1" && (it.payload is VideoClipPayload || it.assetId != null)
-                                }?.clipId
+                                ?: afterComp.clips.values
+                                    .lastOrNull {
+                                        it.trackId != "V1" && (it.payload is VideoClipPayload || it.assetId != null)
+                                    }?.clipId
                         if (newV2Id != null) {
-                            val compositeGraph = demoCompositeGraph(nodeGraph.compositeBlendModeState.intValue.toFloat())
+                            val compositeGraph =
+                                demoCompositeGraph(nodeGraph.compositeBlendModeState.intValue.toFloat())
                             timeline.updateClipNodeGraph(
                                 newV2Id,
                                 compositeGraph,
@@ -3898,7 +3902,12 @@ internal fun StudioDebugAutomationEffect(
                     }
                 val selectedClipId = timeline.selectedClipIdState.value
                 val existingClipGraph =
-                    selectedClipId?.let { timeline.demoState.activeComposition().clips[it]?.nodeGraph }
+                    selectedClipId?.let {
+                        timeline.demoState
+                            .activeComposition()
+                            .clips[it]
+                            ?.nodeGraph
+                    }
                 if (
                     selectedClipId != null &&
                     existingClipGraph != null &&

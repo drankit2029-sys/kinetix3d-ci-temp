@@ -14,6 +14,7 @@ import com.kinetix3d.model.ParametricPolygons
 import com.kinetix3d.model.ProjectState
 import com.kinetix3d.model.TopoSortResult
 import com.kinetix3d.model.TransientOverrideMap
+import com.kinetix3d.render.ClipTransformMath
 import com.kinetix3d.ui.state.TimelineEditCoordinator
 import kotlinx.collections.immutable.persistentMapOf
 import kotlin.test.Test
@@ -83,7 +84,10 @@ class WaveP0IntegrationInvariantsTest {
     fun c2SplicePreservesCompositeAndPolygon() {
         val graph = graphWithCompositeAndPolygon()
         val updated = spliceDebugEffectsIntoClipGraph(graph, listOf("color"))
-        val schemaIds = updated.nodes.values.map { it.schemaId }.toSet()
+        val schemaIds =
+            updated.nodes.values
+                .map { it.schemaId }
+                .toSet()
         assertTrue("kinetix.composite" in schemaIds, "composite preserved: $schemaIds")
         assertTrue("kinetix.polygon" in schemaIds, "polygon preserved: $schemaIds")
         assertTrue("kinetix.color-suite" in schemaIds, "color-suite spliced: $schemaIds")
@@ -120,7 +124,8 @@ class WaveP0IntegrationInvariantsTest {
 
     @Test
     fun c6TimelineClipUiDefaults() {
-        val clip = TimelineClipUi(id = "c1", label = "Clip 1", startUs = 0L, durationUs = 2_000_000L, color = Color.Gray)
+        val clip =
+            TimelineClipUi(id = "c1", label = "Clip 1", startUs = 0L, durationUs = 2_000_000L, color = Color.Gray)
         assertEquals(0L, clip.sourceOutUs)
         assertEquals(0L, clip.assetDurationUs)
     }
@@ -163,7 +168,7 @@ class WaveP0IntegrationInvariantsTest {
         u = undoAfter()
         coordinator.updateClipTransform(
             clipId,
-            TransientOverrideMap.of(mapOf(OverrideKey(clipId, "posX") to 0.25f)),
+            TransientOverrideMap.of(mapOf(OverrideKey(clipId, ClipTransformMath.PROP_POS_X) to 0.25f)),
             clipLocalTimeUs = 500_000L,
         )
         assertEquals(u + 1, undoAfter(), "updateClipTransform must add exactly 1 undo step")
@@ -183,14 +188,24 @@ class WaveP0IntegrationInvariantsTest {
     fun c8ImportPlacementNeverMutatesOnMediaPoolOnlyAndAppendsOnV1() {
         val initial = demoProjectState()
         val v1Before =
-            initial.activeComposition().clips.values
+            initial
+                .activeComposition()
+                .clips.values
                 .filter { it.trackId == "V1" }
                 .sortedBy { it.timelineInUs }
 
         // appendToTimeline = false: the coordinator only selects a preview asset and
         // never touches the composition (pure equivalent of handleImportUris's early return).
         val mediaPoolOnly = initial.copy(mediaPool = initial.mediaPool.putting("pool-only", asset("pool-only")))
-        assertEquals(v1Before, mediaPoolOnly.activeComposition().clips.values.filter { it.trackId == "V1" }.sortedBy { it.timelineInUs })
+        assertEquals(
+            v1Before,
+            mediaPoolOnly
+                .activeComposition()
+                .clips.values
+                .filter {
+                    it.trackId == "V1"
+                }.sortedBy { it.timelineInUs },
+        )
 
         // appendToTimeline = true: sequential non-overlapping appends onto V1.
         var appended: ProjectState = initial
@@ -198,14 +213,18 @@ class WaveP0IntegrationInvariantsTest {
             appended = appendClipNonOverlappingForAsset(appended, asset("append-$i")).first
         }
         val v1After =
-            appended.activeComposition().clips.values
+            appended
+                .activeComposition()
+                .clips.values
                 .filter { it.trackId == "V1" }
                 .sortedBy { it.timelineInUs }
         assertEquals(v1Before.size + 2, v1After.size)
         for (i in 1 until v1After.size) {
             assertTrue(
                 v1After[i].timelineInUs >= v1After[i - 1].timelineOutUs,
-                "V1 clips must remain sequential/non-overlapping: ${v1After.map { it.clipId to (it.timelineInUs to it.timelineOutUs) }}",
+                "V1 clips must remain sequential/non-overlapping: ${v1After.map {
+                    it.clipId to (it.timelineInUs to it.timelineOutUs)
+                }}",
             )
         }
     }
@@ -236,7 +255,12 @@ class WaveP0IntegrationInvariantsTest {
             feather = 0.03f,
             invert = true,
         )
-        val graph = coordinator.demoState.activeComposition().clips.getValue(clipId).nodeGraph
+        val graph =
+            coordinator.demoState
+                .activeComposition()
+                .clips
+                .getValue(clipId)
+                .nodeGraph
         val composite = graph.nodes.values.firstOrNull { it.schemaId == "kinetix.composite" }
         val polygon = graph.nodes.values.firstOrNull { it.schemaId == "kinetix.polygon" }
         assertTrue(composite != null, "composite node must survive mask preset")

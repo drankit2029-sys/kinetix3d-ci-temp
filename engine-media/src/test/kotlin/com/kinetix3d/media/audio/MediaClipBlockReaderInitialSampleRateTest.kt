@@ -46,6 +46,6 @@ class MediaClipBlockReaderInitialSampleRateTest {
             if ((out[(i - 1) * 2] >= 0f) != (out[i * 2] >= 0f)) crossings++
         }
         val measuredHz = crossings / 2.0 / (frames / 48_000.0)
-        assertTrue(abs(measuredHz - 440.0) < 5.0, "pitch continuity lost: measured ${measuredHz} Hz")
+        assertTrue(abs(measuredHz - 440.0) < 5.0, "pitch continuity lost: measured $measuredHz Hz")
     }
 }

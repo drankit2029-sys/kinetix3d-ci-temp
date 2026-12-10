@@ -374,6 +374,7 @@ class TimelineAudioPlayback(
 
     private var audioTrack: android.media.AudioTrack? = null
     private var thread: Thread? = null
+
     @Volatile
     private var currentPosUs = 0L
 

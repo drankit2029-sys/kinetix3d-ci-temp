@@ -504,14 +504,13 @@ class StreamingMultiTrackMixer(
 
 private val ClipMixEntry.durationUs: Long get() = timelineOutUs - timelineInUs
 
-/** Android [ClipBlockReader]: MediaExtractor/MediaCodec forward streaming, or bounded reversed chunks. */
 /**
  * Seeds the preview/export resampler from MediaExtractor's KEY_SAMPLE_RATE before
  * the first decoded block; MediaCodec.INFO_OUTPUT_FORMAT_CHANGED still refreshes it.
  */
-internal fun seedSourceSampleRate(extractorFormatRate: Int?): Int =
-    extractorFormatRate?.takeIf { it > 0 } ?: 48_000
+internal fun seedSourceSampleRate(extractorFormatRate: Int?): Int = extractorFormatRate?.takeIf { it > 0 } ?: 48_000
 
+/** Android [ClipBlockReader]: MediaExtractor/MediaCodec forward streaming, or bounded reversed chunks. */
 class MediaClipBlockReader(
     private val entry: ClipMixEntry,
 ) : ClipBlockReader {

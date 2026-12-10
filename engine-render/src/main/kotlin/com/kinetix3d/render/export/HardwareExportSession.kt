@@ -197,7 +197,8 @@ class HardwareExportSession(
                 val primaryClipNode =
                     composition?.clips?.values?.firstOrNull { clip ->
                         clip.trackId == "V1" &&
-                            timelineUs in clip.timelineInUs until (clip.timelineInUs + clip.durationUs.coerceAtLeast(0L))
+                            timelineUs in
+                            clip.timelineInUs until (clip.timelineInUs + clip.durationUs.coerceAtLeast(0L))
                     } ?: composition?.clips?.values?.firstOrNull { it.trackId == "V1" }
                 val renderParams =
                     composition?.let {
@@ -402,7 +403,8 @@ class HardwareExportSession(
                     if (transition) {
                         active.firstOrNull { it.clipId != primary.clipId }
                     } else {
-                        prelimParams?.overlayClipId
+                        prelimParams
+                            ?.overlayClipId
                             ?.takeIf { it.isNotEmpty() }
                             ?.let { ovId -> active.firstOrNull { it.clipId == ovId && it.clipId != primary.clipId } }
                     }

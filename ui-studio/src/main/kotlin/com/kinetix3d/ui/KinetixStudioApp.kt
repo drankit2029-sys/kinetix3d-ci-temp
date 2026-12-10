@@ -755,7 +755,10 @@ fun KinetixStudioApp(
     }
     LaunchedEffect(eqLowDb, eqMidDb, eqHighDb, muted) {
         playback.timelineAudioState.value?.let { timelineAudio ->
-            val master = holder.timeline.demoState.activeComposition().masterAudio
+            val master =
+                holder.timeline.demoState
+                    .activeComposition()
+                    .masterAudio
             timelineAudio.updateMasterDsp(
                 MasterDspConfig
                     .fromBus(master)
