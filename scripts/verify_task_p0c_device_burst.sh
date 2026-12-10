@@ -340,6 +340,17 @@ def main():
             sys.exit(2)
         print(found[0], found[1])
         return
+    if mode == "swipe-text-rel":
+        # swipe-text-rel <text> <x1> <y1> <x2> <y2> <durMs>
+        xml = dump_xml(display)
+        found = find_center(xml, "text", args[0])
+        if not found:
+            print(f"NOT_FOUND swipe-text-rel {args[0]!r}", file=sys.stderr)
+            sys.exit(2)
+        cx, cy, _ = found
+        x1, y1, x2, y2, dur = int(args[1]), int(args[2]), int(args[3]), int(args[4]), int(args[5])
+        swipe(display, cx + x1, cy + y1, cx + x2, cy + y2, dur)
+        return
     if mode == "swipe-text":
         # swipe-text <text> <dx> <dy> <durMs> [display=]
         xml = dump_xml(display)
@@ -384,6 +395,14 @@ ui_tap_desc() {
 
 ui_swipe_text() {
   python3 "$UI_PY" "$PHONE" swipe-text "$1" "$2" "$3" "$4" || fail "swipe-text not found: $1"
+}
+
+ui_swipe_text_rel() {
+  python3 "$UI_PY" "$PHONE" swipe-text-rel "$1" "$2" "$3" "$4" "$5" "$6" || fail "swipe-text-rel not found: $1"
+}
+
+ui_swipe_text_rel_soft() {
+  python3 "$UI_PY" "$PHONE" swipe-text-rel "$1" "$2" "$3" "$4" "$5" "$6" >/dev/null 2>&1
 }
 
 ui_tap_text_soft() {
@@ -554,7 +573,7 @@ ui_tap_text "+ Add Effect"
 sleep 1
 ui_insert_operator "Color" "ColorSuite"
 # Drag the inline CDL wheel (below the Lift/Gamma/Gain segmented bar).
-ui_swipe_text "Lift" 560 180 900
+ui_swipe_text_rel "Lift" 260 243 510 143 900
 dismiss_sheets
 capture_display0 "$OUT_DIR/tmp_cdl.png"
 mad_gt "$OUT_DIR/tmp_cdl.png" "$OUT_DIR/p0c_01_clean.png" "$RECT" 4.0
@@ -564,7 +583,7 @@ ui_tap_text "3D LUT (.cube)"
 sleep 1
 ui_tap_text "Teal & Orange"
 sleep 1
-ui_swipe_text "LUT Intensity" 260 0 900
+ui_swipe_text_rel "LUT Intensity" 40 120 320 120 900
 dismiss_sheets
 capture_display0 "$OUT_DIR/p0c_02_color_lut.png"
 mad_gt "$OUT_DIR/p0c_02_color_lut.png" "$OUT_DIR/p0c_01_clean.png" "$RECT" 12.0
@@ -589,7 +608,7 @@ adb_phone shell input keyevent KEYCODE_MEDIA_PAUSE >/dev/null 2>&1 || true
 # Window 1B: slow inspector drag, scope=KinetixStudioApp recomp <= 1.
 open_fx_sheet
 adb_phone logcat -c >/dev/null 2>&1 || true
-ui_swipe_text "LUT Intensity" 220 0 1400
+ui_swipe_text_rel "LUT Intensity" 40 120 320 120 1400
 sleep 1
 RECOMP_APP="$(adb_phone logcat -d -s KinetixRecomp:V 2>/dev/null | grep -c 'scope=KinetixStudioApp' || true)"
 echo "Window1B recomp_app=$RECOMP_APP"
@@ -606,7 +625,7 @@ sleep 1
 ui_insert_operator "Keyer" "Keyer"
 ui_tap_text "Alpha Matte (B&W)"
 sleep 1
-ui_swipe_text "Tolerance" 220 0 900
+ui_swipe_text_rel "Tolerance" 40 120 320 120 900
 dismiss_sheets
 capture_display0 "$OUT_DIR/p0c_03_keyer_matte.png"
 python3 - "$OUT_DIR/p0c_03_keyer_matte.png" "$RECT" <<'PY' || fail "keyer matte monochrome/contrast assertion failed"
@@ -651,7 +670,7 @@ sleep 1
 dismiss_sheets
 capture_display0 "$OUT_DIR/tmp_keyer_composite.png"
 open_fx_sheet
-ui_swipe_text "Despill" 220 0 900
+ui_swipe_text_rel "Despill" 40 120 320 120 900
 dismiss_sheets
 capture_display0 "$OUT_DIR/tmp_keyer_despill.png"
 mad_gt "$OUT_DIR/tmp_keyer_despill.png" "$OUT_DIR/tmp_keyer_composite.png" "$RECT" 2.0
@@ -669,7 +688,7 @@ adb_phone shell input text "KINETIX%s3D" >/dev/null 2>&1 || true
 sleep 2
 ui_tap_text_soft "Word"
 sleep 1
-ui_swipe_text_soft "Stroke Width" 220 0 900
+ui_swipe_text_rel_soft "Stroke Width" 40 120 320 120 900
 ui_tap_text_soft "Off"
 sleep 2
 dismiss_sheets
@@ -746,7 +765,7 @@ capture_display0 "$OUT_DIR/tmp_glsl_base.png"
 open_fx_sheet
 ui_tap_text "GLSL Code"
 sleep 2
-ui_swipe_text_soft "uGain" 220 0 1200
+ui_swipe_text_rel_soft "uGain" 150 0 420 0 1200
 dismiss_sheets
 capture_display0 "$OUT_DIR/tmp_glsl_gain.png"
 mad_gt "$OUT_DIR/tmp_glsl_gain.png" "$OUT_DIR/tmp_glsl_base.png" "$RECT" 1.0
