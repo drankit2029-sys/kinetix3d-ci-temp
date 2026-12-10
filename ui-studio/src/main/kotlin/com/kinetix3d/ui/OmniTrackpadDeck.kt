@@ -150,6 +150,7 @@ fun OmniTrackpadDeck(
     onCycleEdge: (() -> Unit)? = null,
     /** Hoisted for warm-pane regression tests (first post-switch scroll must not drop). */
     scrollState: androidx.compose.foundation.ScrollState = rememberScrollState(),
+    scrollTestTag: String = "omni_trackpad_scroll",
 ) {
     var mode by remember { mutableStateOf(OmniTrackpadMode.MOVE) }
     var twoFinger by remember { mutableStateOf(false) }
@@ -301,7 +302,7 @@ fun OmniTrackpadDeck(
                 .border(1.dp, Color(0xFF2E3A4E), RoundedCornerShape(12.dp))
                 .verticalScroll(scrollState)
                 .padding(horizontal = 8.dp, vertical = 6.dp)
-                .testTag("omni_trackpad_scroll"),
+                .testTag(scrollTestTag),
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         // Row1: OMNI title + keyframe strip + lock + vernier badge (horizontally scrollable)

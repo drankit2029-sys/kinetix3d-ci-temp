@@ -7,11 +7,11 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performTouchInput
-import androidx.compose.ui.test.swipeUp
 import androidx.compose.ui.unit.dp
 import com.kinetix3d.ui.state.StudioStateHolder
 import org.junit.Assert.assertTrue
@@ -70,6 +70,7 @@ class WaveP0IntegrationComposeSignatureTest {
                 OmniTrackpadDeck(
                     modifier = Modifier.height(220.dp).width(400.dp),
                     scrollState = scrollState,
+                    scrollTestTag = "standalone_omni_scroll",
                 )
             }
         }
@@ -82,7 +83,17 @@ class WaveP0IntegrationComposeSignatureTest {
         composeRule.waitForIdle()
 
         // First touch gesture after the warm switch must advance the deck scroll.
-        composeRule.onNodeWithTag("omni_trackpad_scroll").performTouchInput { swipeUp() }
+        // Start near the top edge (title/keyframe rows, not the transform pad which
+        // legitimately consumes drags) so the vertical scroll parent owns the gesture.
+        composeRule.onNodeWithTag("standalone_omni_scroll").performTouchInput {
+            val x = center.x
+            down(Offset(x, height * 0.06f))
+            repeat(6) {
+                moveBy(Offset(0f, -height * 0.05f))
+                advanceEventTime(16L)
+            }
+            up()
+        }
         composeRule.waitForIdle()
         assertTrue("first post-switch swipe must not be dropped (scroll=${scrollState.value})", scrollState.value > 0)
     }
