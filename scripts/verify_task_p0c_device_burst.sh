@@ -380,9 +380,35 @@ ui_insert_operator() {
   ui_tap_desc "Operator search field"
   sleep 1
   adb_phone shell "input text '$1'" >/dev/null 2>&1 || true
-  sleep 2
+  sleep 3
   ui_tap_text "$2"
   sleep 2
+  if python3 "$UI_PY" "$PHONE" has-text "Add Operator" 2>/dev/null; then
+    ui_tap_text "$2"
+    sleep 2
+  fi
+  if python3 "$UI_PY" "$PHONE" has-text "Add Operator" 2>/dev/null; then
+    fail "insert failed for $2 (search sheet still open)"
+  fi
+}
+
+ui_scroll_until_text() {
+  # ui_scroll_until_text <text> [maxTries] -- swipe the sheet up until text is in the dump.
+  local tries=0
+  local max="${2:-5}"
+  while [ "$tries" -lt "$max" ]; do
+    if python3 "$UI_PY" "$PHONE" has-text "$1" 2>/dev/null; then
+      return 0
+    fi
+    adb_phone shell input swipe 540 1800 540 900 400 >/dev/null 2>&1 || true
+    sleep 1
+    tries=$((tries + 1))
+  done
+  python3 "$UI_PY" "$PHONE" has-text "$1" 2>/dev/null
+}
+
+ui_scroll_until_text_soft() {
+  ui_scroll_until_text "$1" "${2:-5}" >/dev/null 2>&1 || true
 }
 
 ui_tap_edit_text() {
@@ -632,9 +658,10 @@ open_fx_sheet
 ui_tap_text "+ Add Effect"
 sleep 1
 ui_insert_operator "Keyer" "Keyer"
+ui_swipe_text_rel "Tolerance" 40 120 320 120 900
+ui_scroll_until_text "Alpha Matte (B&W)" 5 || fail "matte segment not reached after scrolling"
 ui_tap_text "Alpha Matte (B&W)"
 sleep 1
-ui_swipe_text_rel "Tolerance" 40 120 320 120 900
 dismiss_sheets
 capture_display0 "$OUT_DIR/p0c_03_keyer_matte.png"
 python3 - "$OUT_DIR/p0c_03_keyer_matte.png" "$RECT" <<'PY' || fail "keyer matte monochrome/contrast assertion failed"
@@ -657,6 +684,7 @@ assert p95 - p5 > 40.0, "contrast range too low"
 PY
 
 open_fx_sheet
+ui_scroll_until_text_soft "Status" 5
 ui_tap_text "Status"
 sleep 1
 dismiss_sheets
@@ -674,11 +702,13 @@ assert hits / max(1, len(pixels)) > 0.01, "no diagnostic amber pixels"
 PY
 
 open_fx_sheet
+ui_scroll_until_text_soft "Composite" 5
 ui_tap_text "Composite"
 sleep 1
 dismiss_sheets
 capture_display0 "$OUT_DIR/tmp_keyer_composite.png"
 open_fx_sheet
+ui_scroll_until_text_soft "Despill" 5
 ui_swipe_text_rel "Despill" 40 120 320 120 900
 dismiss_sheets
 capture_display0 "$OUT_DIR/tmp_keyer_despill.png"
@@ -695,9 +725,11 @@ sleep 2
 ui_tap_edit_text "Title"
 adb_phone shell input text "KINETIX%s3D" >/dev/null 2>&1 || true
 sleep 2
+ui_scroll_until_text_soft "Word" 6
 ui_tap_text_soft "Word"
 sleep 1
 ui_swipe_text_rel_soft "Stroke Width" 40 120 320 120 900
+ui_scroll_until_text_soft "Background" 6
 ui_tap_text_soft "Off"
 sleep 2
 dismiss_sheets
@@ -774,6 +806,7 @@ capture_display0 "$OUT_DIR/tmp_glsl_base.png"
 open_fx_sheet
 ui_tap_text "GLSL Code"
 sleep 2
+ui_scroll_until_text_soft "uGain" 6
 ui_swipe_text_rel_soft "uGain" 150 0 420 0 1200
 dismiss_sheets
 capture_display0 "$OUT_DIR/tmp_glsl_gain.png"
