@@ -328,6 +328,12 @@ adb -s "$PHONE" shell am force-stop "$PKG" >/dev/null 2>&1
 sleep 1
 adb -s "$PHONE" shell am start -W -n "$PKG/.MainActivity" \
   --es kinetix_import_path "$MEDIA_DIR/v1_base.mp4" \
+  --es kinetix_debug_fx "composite" \
+  --el kinetix_seek_us 2000000 >/dev/null
+sleep 3
+adb -s "$PHONE" shell am start -W -n "$PKG/.MainActivity" --activity-single-top \
+  --es kinetix_import_path "$MEDIA_DIR/v2_overlay.mp4" \
+  --es kinetix_import_mode "overlay_v2" \
   --ez kinetix_open_graph_editor true \
   --el kinetix_seek_us 3000000 >/dev/null
 sleep 4
