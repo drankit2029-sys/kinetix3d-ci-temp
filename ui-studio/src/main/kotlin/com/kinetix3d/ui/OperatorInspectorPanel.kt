@@ -1025,7 +1025,7 @@ private fun ColorWheelsSection(
         InspectorParamSlider(
             pointerKey = node.nodeId to "$wheelKey.master",
             tagKey = "$wheelKey.master",
-            label = "$wheelKey Master",
+            label = "${wheelKey.replaceFirstChar { it.uppercase() }} Master",
             valueText = OperatorInspectorModel.formatParamValue(curG, null),
             min = defaults.second - range,
             max = defaults.second + range,

@@ -283,6 +283,26 @@ def swipe(display, x1, y1, x2, y2, dur_ms):
         subprocess.run(["adb", "-s", PHONE, "shell", "input", "-d", str(display), "swipe", str(x1), str(y1), str(x2), str(y2), str(dur_ms)], timeout=60)
     time.sleep(0.5)
 
+def find_edit_text(xml, needle):
+    best = None
+    for m in re.finditer(r'<node[^>]*>', xml):
+        tag = m.group(0)
+        if 'EditText' not in tag and 'android.widget.EditText' not in tag:
+            # Compose BasicTextField exposes class android.view.View with text; fall back to any node whose text matches exactly.
+            pass
+        am = re.search(r'text="([^"]*)"', tag)
+        bm = re.search(r'bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', tag)
+        if not am or not bm:
+            continue
+        val = am.group(1)
+        x1, y1, x2, y2 = map(int, bm.groups())
+        center = ((x1 + x2) // 2, (y1 + y2) // 2, (x2 - x1, y2 - y1))
+        if val == needle:
+            return center
+        if best is None and needle in val:
+            best = center
+    return best
+
 def main():
     mode = sys.argv[2]
     display = None
@@ -290,6 +310,16 @@ def main():
     if args and args[0].startswith("display="):
         display = int(args[0].split("=")[1])
         args = args[1:]
+    if mode == "tap-edit-text":
+        xml = dump_xml(display)
+        found = find_edit_text(xml, args[0])
+        if not found:
+            print(f"NOT_FOUND tap-edit-text {args[0]!r}", file=sys.stderr)
+            sys.exit(2)
+        x, y, _ = found
+        print(f"TAP(edit) {args[0]!r} at {x},{y}")
+        tap_at(display, x, y)
+        return
     if mode == "tap-text" or mode == "tap-desc":
         kind = "text" if mode == "tap-text" else "desc"
         xml = dump_xml(display)
@@ -332,6 +362,22 @@ PY
 
 ui_tap_text() {
   python3 "$UI_PY" "$PHONE" tap-text "$1" || fail "tap-text not found: $1"
+}
+
+ui_insert_operator() {
+  # ui_insert_operator <query> <resultText>
+  ui_tap_desc "Operator search field"
+  sleep 1
+  adb_phone shell "input text '$1'" >/dev/null 2>&1 || true
+  sleep 2
+  ui_tap_text "$2"
+  sleep 2
+  adb_phone shell input keyevent KEYCODE_BACK >/dev/null 2>&1 || true
+  sleep 1
+}
+
+ui_tap_edit_text() {
+  python3 "$UI_PY" "$PHONE" tap-edit-text "$1" || fail "tap-edit-text not found: $1"
 }
 
 ui_tap_desc() {
@@ -493,10 +539,9 @@ capture_display0 "$OUT_DIR/p0c_01_clean.png"
 open_fx_sheet
 ui_tap_text "+ Add Effect"
 sleep 1
-ui_tap_text "ColorSuite"
-sleep 2
+ui_insert_operator "Color" "ColorSuite"
 # Drag the inline CDL wheel (below the Lift/Gamma/Gain segmented bar).
-ui_swipe_text "Lift" 160 300 700
+ui_swipe_text "Lift" 200 340 700
 dismiss_sheets
 capture_display0 "$OUT_DIR/tmp_cdl.png"
 mad_gt "$OUT_DIR/tmp_cdl.png" "$OUT_DIR/p0c_01_clean.png" "$RECT" 4.0
@@ -545,8 +590,7 @@ dismiss_sheets
 open_fx_sheet
 ui_tap_text "+ Add Effect"
 sleep 1
-ui_tap_text "Keyer"
-sleep 2
+ui_insert_operator "Keyer" "Keyer"
 ui_tap_text "Alpha Matte (B&W)"
 sleep 1
 ui_swipe_text "Tolerance" 220 0 900
@@ -607,7 +651,7 @@ open_fx_sheet
 ui_tap_text "+ Text"
 sleep 2
 # Focus the title field (EditText bounds via the seeded "Title" text), type, commit.
-ui_tap_text_soft "Title"
+ui_tap_edit_text "Title"
 adb_phone shell input text "KINETIX%s3D" >/dev/null 2>&1 || true
 sleep 2
 ui_tap_text_soft "Word"
@@ -677,8 +721,7 @@ type_shader() {
 open_fx_sheet
 ui_tap_text "+ Add Effect"
 sleep 1
-ui_tap_text "Live GLSL Sandbox"
-sleep 2
+ui_insert_operator "Live" "Live GLSL Sandbox"
 ui_tap_text "GLSL Code"
 sleep 2
 type_shader valid
@@ -717,7 +760,7 @@ sleep 1
 dismiss_sheets
 
 # QR share card: open via Presets -> Share / Import Card when present.
-open_fx_sheet
+dismiss_sheets
 ui_tap_desc_soft "Presets"; ui_tap_text_soft "Presets"
 sleep 1
 ui_tap_text "Share / Import Card" || fail "Share / Import Card entry not found"
@@ -890,6 +933,10 @@ for spec in \
         sleep 1
         ui_tap_text_d_soft "$LOGICAL_ID" "+ Add Effect"
         sleep 1
+        ui_tap_text_d_soft "$LOGICAL_ID" "Operator search field"
+        sleep 1
+        adb_phone shell input -d "$LOGICAL_ID" text 'Live' >/dev/null 2>&1 || true
+        sleep 2
         ui_tap_text_d_soft "$LOGICAL_ID" "Live GLSL Sandbox"
         sleep 2
         ui_tap_text_d_soft "$LOGICAL_ID" "GLSL Code"
@@ -900,6 +947,10 @@ for spec in \
         sleep 1
         ui_tap_text_d_soft "$LOGICAL_ID" "+ Add Effect"
         sleep 1
+        ui_tap_text_d_soft "$LOGICAL_ID" "Operator search field"
+        sleep 1
+        adb_phone shell input -d "$LOGICAL_ID" text 'Color' >/dev/null 2>&1 || true
+        sleep 2
         ui_tap_text_d_soft "$LOGICAL_ID" "ColorSuite"
         sleep 2
         ui_tap_text_d_soft "$LOGICAL_ID" "Duotone"
