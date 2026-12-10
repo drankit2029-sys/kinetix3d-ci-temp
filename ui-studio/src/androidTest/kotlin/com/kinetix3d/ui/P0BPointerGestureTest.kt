@@ -48,22 +48,14 @@ class P0BPointerGestureTest {
         var commitCount = 0
         var lastCurve: KeyframeCurve<Float>? = null
         var curveState = KeyframeCurve(listOf(Keyframe(0L, 0f), Keyframe(2_000_000L, 1f)))
+        val phState = mutableStateOf(1_000_000L)
         composeRule.setContent {
             var c by remember { mutableStateOf(curveState) }
             curveState = c
             DualModeGraphEditor(
                 curve = c,
                 clipDurationUs = 2_000_000L,
-                playheadUsProvider = { 1_000_000L },
-                onCurveChanged = { c = it },
-                onCurveCommit = { finalCurve, _ ->
-                    commitCount++
-                    lastCurve = finalCurve
-                    c = finalCurve
-                },
-            )
-        }
-        composeRule.onNodeWithText("+ Key").performClick()
+                playheadUsProvider = { phState.value },        composeRule.onNodeWithText("+ Key").performClick()
         composeRule.waitForIdle()
         assertEquals(3, curveState.keyframes.size)
         assertEquals(1, commitCount)
@@ -80,6 +72,8 @@ class P0BPointerGestureTest {
         composeRule.waitForIdle()
         assertEquals(2, commitCount)
         assertTrue(lastCurve != null && lastCurve!!.keyframes.size >= 2)
+        phState.value = lastCurve!!.keyframes[1].timeUs
+        composeRule.waitForIdle()
         composeRule.onNodeWithText("− Key").performClick()
         composeRule.waitForIdle()
         assertEquals(2, curveState.keyframes.size)
