@@ -550,7 +550,7 @@ adb_phone shell pm grant "$PACKAGE" android.permission.POST_NOTIFICATIONS >/dev/
 FIXTURE="$OUT_DIR/p0c_fixture.mp4"
 if [ ! -f "$FIXTURE" ]; then
   command -v ffmpeg >/dev/null 2>&1 || fail "ffmpeg required to generate p0c fixture video"
-  ffmpeg -y -f lavfi -i "testsrc2=size=720x1280:rate=30:duration=6" -vf "eq=brightness=0.22:saturation=1.5,format=yuv420p" -c:v libx264 -movflags +faststart "$FIXTURE" >/dev/null 2>&1     || fail "fixture generation failed"
+  ffmpeg -y -f lavfi -i "testsrc2=size=720x1280:rate=30:duration=6" -vf "eq=brightness=0.25:saturation=2.0,format=yuv420p" -c:v libx264 -movflags +faststart "$FIXTURE" >/dev/null 2>&1     || fail "fixture generation failed"
 fi
 FIXTURE_DEVICE="/sdcard/Android/data/$PACKAGE/files/p0c_fixture.mp4"
 adb -s "$PHONE" push "$FIXTURE" "$FIXTURE_DEVICE" >/dev/null || fail "fixture push failed"
