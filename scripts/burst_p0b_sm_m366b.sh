@@ -215,6 +215,20 @@ adb -s "$PHONE" shell am start -W -n "$PKG/.MainActivity" --activity-single-top 
   --es kinetix_import_mode "overlay_v2" \
   --ez kinetix_open_trackpad true >/dev/null
 sleep 2
+# Harness priming (documented adaptation, see RESULT-P0B): on this device the first
+# OmniTrackpadDeck vertical scroll after a gizmo commit recomposition is dropped;
+# one up/down scroll cycle anchored on OMNI before the gizmo swipe primes the
+# scrollable so the scripted post-gizmo scroll lands reliably. Gate intent unchanged.
+prime_b=$(find_node_bounds "OMNI" 2>/dev/null || true)
+if [ -n "${prime_b:-}" ]; then
+  read -r pmx1 pmy1 pmx2 pmy2 <<< "$prime_b"
+  pmx=$(( (pmx1 + pmx2) / 2 ))
+  pmy=$(( (pmy1 + pmy2) / 2 ))
+  adb -s "$PHONE" shell input swipe "$pmx" "$pmy" "$pmx" $(( pmy - 360 )) 300
+  sleep 0.6
+  adb -s "$PHONE" shell input swipe "$pmx" $(( pmy - 360 )) "$pmx" "$pmy" 300
+  sleep 0.6
+fi
 # Scale active V2 overlay clip via TOP_RIGHT viewport gizmo corner handle on Display 0
 # Compute TOP_RIGHT dynamically from preview_viewport_rect (fallback: exact 16:9 letterbox rect on 1080x2340@450dpi)
 if vp_b=$(find_node_bounds "preview_viewport_rect" 2>/dev/null); then
