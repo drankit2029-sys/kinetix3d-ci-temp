@@ -338,6 +338,40 @@ def main():
         print(f"TAP(edit) {args[0]!r} at {x},{y}")
         tap_at(display, x, y)
         return
+    if mode == "tap-result-row":
+        # Screenshot-guided: scan the card's right padding column (x = w-80) so
+        # result text glyphs never split the band. Tap the first tall card band
+        # below the filter chips.
+        shot = subprocess.run(["adb", "-s", PHONE, "exec-out", "screencap", "-p"], capture_output=True, timeout=60)
+        png = shot.stdout
+        if not png:
+            print("screencap empty", file=sys.stderr); sys.exit(2)
+        import io
+        from PIL import Image
+        im = Image.open(io.BytesIO(png)).convert("RGB")
+        w, h = im.size
+        x = w - 80
+        def close(px, target, tol=9):
+            return all(abs(px[i] - target[i]) <= tol for i in range(3))
+        card = (26, 31, 40)
+        bands = []
+        y = 900
+        while y < h:
+            if close(im.getpixel((x, y)), card):
+                top = y
+                while y < h and close(im.getpixel((x, y)), card):
+                    y += 1
+                if y - top >= 100:
+                    bands.append((top, y))
+            else:
+                y += 1
+        if not bands:
+            print(f"result row band not found (x={x}, bands<100px discarded)", file=sys.stderr); sys.exit(2)
+        top, bottom = bands[0]
+        ty = (top + bottom) // 2
+        print(f"TAP(result-row) at {w // 2},{ty} band {top}-{bottom}")
+        tap_at(display, w // 2, ty)
+        return
     if mode == "tap-text-dy":
         # tap-text-dy <text> <dy> -- tap dump center offset in y (IME layout shifts).
         xml = dump_xml(display)
@@ -407,22 +441,23 @@ ui_tap_text() {
 
 ui_insert_operator() {
   # ui_insert_operator <query> <resultText>
-  # Staged taps with sheet-closure verification between stages (IME layout shifts
-  # make any single coordinate convention unreliable):
-  #  1) dump-center tap with IME open
-  #  2) hide IME (BACK), settle, fresh dump-center tap
-  #  3) dump-center +320 visual offset tap
+  # Staged insert with sheet-closure verification between stages (IME layout
+  # shifts make any single coordinate convention unreliable):
+  #  1) screenshot-guided result-row tap
+  #  2) dump-center +340 visual offset tap
+  #  3) y-grid taps as last resort
   ui_tap_desc "Operator search field"
   sleep 1
   adb_phone shell "input text '$1'" >/dev/null 2>&1 || true
   sleep 3
-  ui_tap_text "$2"
-  sleep 3
+  # 1) Screenshot-guided row tap (card padding column, past any text).
   if python3 "$UI_PY" "$PHONE" has-text "Add Operator" 2>/dev/null; then
-    adb_phone shell input keyevent KEYCODE_BACK >/dev/null 2>&1 || true
-    sleep 3
-    ui_tap_text "$2"
-    sleep 3
+    if python3 "$UI_PY" "$PHONE" tap-result-row >/dev/null 2>&1; then
+      sleep 3
+    else
+      ui_tap_text "$2"
+      sleep 3
+    fi
   fi
   if python3 "$UI_PY" "$PHONE" has-text "Add Operator" 2>/dev/null; then
     python3 "$UI_PY" "$PHONE" tap-text-dy "$2" 340 || true
