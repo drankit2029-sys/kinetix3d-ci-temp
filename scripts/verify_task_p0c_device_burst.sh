@@ -659,6 +659,7 @@ channel_shift_gt "$OUT_DIR/p0c_02_color_lut.png" "$OUT_DIR/p0c_01_clean.png" "$R
 assert_zero_gl_errors
 
 # Window 1A: playback + scrub, KinetixRecomp == 0 across all scopes.
+sleep 3
 FRAMES_START="$(adb_phone logcat -d -s KinetixRenderStats:V 2>/dev/null | grep -Eo 'frames=[0-9]+' | tail -n 1 | grep -Eo '[0-9]+' || echo 0)"
 adb_phone logcat -c >/dev/null 2>&1 || true
 sleep 1
