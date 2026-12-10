@@ -554,7 +554,7 @@ ui_tap_text "+ Add Effect"
 sleep 1
 ui_insert_operator "Color" "ColorSuite"
 # Drag the inline CDL wheel (below the Lift/Gamma/Gain segmented bar).
-ui_swipe_text "Lift" 200 340 700
+ui_swipe_text "Lift" 560 180 900
 dismiss_sheets
 capture_display0 "$OUT_DIR/tmp_cdl.png"
 mad_gt "$OUT_DIR/tmp_cdl.png" "$OUT_DIR/p0c_01_clean.png" "$RECT" 4.0
