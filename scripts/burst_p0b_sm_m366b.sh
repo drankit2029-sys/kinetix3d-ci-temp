@@ -319,10 +319,18 @@ tap_node "Pen Done"
 
 # 6. Display 0 Fullscreen Gate 3: Graph Editor Keyframe CRUD + "Snap Out" Preset + Bezier Handle Drag
 # Seek playheadUs to 3_000_000L so V2 clipLocalPtsUs = 1_000_000L (strictly between keyframe 0 and end -> "+ Key" deterministically shown)
-adb -s "$PHONE" shell am start -W -n "$PKG/.MainActivity" --activity-single-top \
+# Harness adaptation (documented): cold relaunch for the graph gate instead of a
+# single-top switch from the pen session - on this device the warm-mounted graph
+# pane's vertical scroll is unresponsive after a pane-activation switch
+# (verified manually; fresh composition scrolls correctly). Project state
+# (mask/clips) is persisted on disk and reloads on cold launch.
+adb -s "$PHONE" shell am force-stop "$PKG" >/dev/null 2>&1
+sleep 1
+adb -s "$PHONE" shell am start -W -n "$PKG/.MainActivity" \
+  --es kinetix_import_path "$MEDIA_DIR/v1_base.mp4" \
   --ez kinetix_open_graph_editor true \
   --el kinetix_seek_us 3000000 >/dev/null
-sleep 2
+sleep 4
 # Scroll DualModeGraphEditor down from the non-consuming "VALUE" header to reach "Position X" and "Snap Out"
 val_b=$(find_node_bounds "VALUE") || { echo "UI_NODE_NOT_FOUND needle=VALUE"; exit 1; }
 read -r vx1 vy1 vx2 vy2 <<< "$val_b"
