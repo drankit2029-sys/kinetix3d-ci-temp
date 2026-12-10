@@ -245,8 +245,15 @@ def dump_xml(display=None):
     else:
         subprocess.run(["adb", "-s", PHONE, "shell", "uiautomator", "dump", path],
                        capture_output=True, text=True, timeout=60)
-    r = subprocess.run(["adb", "-s", PHONE, "exec-out", "cat", path], capture_output=True, text=True, timeout=60)
-    return html.unescape(r.stdout)
+    for _attempt in range(3):
+        r = subprocess.run(["adb", "-s", PHONE, "exec-out", "cat", path], capture_output=True, text=True, timeout=60)
+        xml = html.unescape(r.stdout or "")
+        if "<node" in xml:
+            return xml
+        time.sleep(1)
+        subprocess.run(["adb", "-s", PHONE, "shell", "uiautomator", "dump", path],
+                       capture_output=True, text=True, timeout=60)
+    return xml
 
 def find_center(xml, kind, needle):
     # kind: text | desc ; prefer exact matches on clickable nodes (avoids
