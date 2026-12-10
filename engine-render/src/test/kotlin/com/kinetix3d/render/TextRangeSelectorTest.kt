@@ -147,6 +147,98 @@ class TextRangeSelectorTest {
         assertEquals(3, w.size)
     }
 
+    @Test
+    fun `character word line modes produce distinct per-unit weights`() {
+        val text = "alpha beta\ngamma delta"
+        val narrow = 0.3f to 0.7f
+        val charW =
+            TextRangeSelector.weights(
+                text,
+                TextRangeMode.CHARACTER,
+                narrow.first,
+                narrow.second,
+                0f,
+                TextRangeSelector.STAGGER_FORWARD,
+            )
+        val wordW =
+            TextRangeSelector.weights(
+                text,
+                TextRangeMode.WORD,
+                narrow.first,
+                narrow.second,
+                0f,
+                TextRangeSelector.STAGGER_FORWARD,
+            )
+        val lineW =
+            TextRangeSelector.weights(
+                text,
+                TextRangeMode.LINE,
+                narrow.first,
+                narrow.second,
+                0f,
+                TextRangeSelector.STAGGER_FORWARD,
+            )
+        assertEquals(22, charW.size)
+        assertEquals(4, wordW.size)
+        assertEquals(2, lineW.size)
+        // Narrow range [0.3, 0.7]: FORWARD positions 0, .33, .67, 1 -> the two
+        // middle words sit inside (weight 1); the edge words are fully outside (0).
+        assertEquals(0f, wordW[0])
+        assertEquals(1f, wordW[1])
+        assertEquals(1f, wordW[2])
+        assertEquals(0f, wordW[3])
+        // LINE units at positions 0 and 1 both fall outside [0.3, 0.7].
+        assertEquals(listOf(0f, 0f), lineW)
+        // A [0, 0.5] range weights the first line only.
+        val firstLine =
+            TextRangeSelector.weights(
+                text,
+                TextRangeMode.LINE,
+                0f,
+                0.5f,
+                0f,
+                TextRangeSelector.STAGGER_FORWARD,
+            )
+        assertEquals(listOf(1f, 0f), firstLine)
+        // Full range weights everything to 1 in every mode.
+        for (mode in TextRangeMode.values()) {
+            val full =
+                TextRangeSelector.weights(
+                    text,
+                    mode,
+                    0f,
+                    1f,
+                    0f,
+                    TextRangeSelector.STAGGER_FORWARD,
+                )
+            assertTrue(full.all { it == 1f }, "mode $mode full range not all 1: $full")
+        }
+        // charTransforms inherits unit weights in WORD and LINE modes.
+        val wordTransforms =
+            TextRangeSelector.charTransforms(
+                text = "one two",
+                mode = TextRangeMode.WORD,
+                selectorStart = 0f,
+                selectorEnd = 0.5f,
+                selectorOffset = 0f,
+                staggerMode = TextRangeSelector.STAGGER_FORWARD,
+                opacityTarget = 0f,
+            )
+        assertEquals(0f, wordTransforms.first().opacity)
+        assertTrue(wordTransforms.last().opacity > 0f)
+        val lineTransforms =
+            TextRangeSelector.charTransforms(
+                text = "one\ntwo",
+                mode = TextRangeMode.LINE,
+                selectorStart = 0f,
+                selectorEnd = 0.5f,
+                selectorOffset = 0f,
+                staggerMode = TextRangeSelector.STAGGER_FORWARD,
+                opacityTarget = 0f,
+            )
+        assertEquals(0f, lineTransforms.first().opacity)
+    }
+
     // ---- empty string safety ----
 
     @Test

@@ -1,13 +1,10 @@
 /*
  * Kinetix3D Studio — :ui-studio
- * Obsidian live GLSL editor sheet with a DECOUPLED compile-error UI model
- * ([GlslCompileErrorUi]) so :ui-studio never imports :engine-render's error
- * type.
- *
- * In portrait the bottom-sheet drag gestures are disabled
- * (sheetGesturesEnabled = false) so scrolling code never fights the sheet, and
- * Modifier.onFocusChanged is forwarded through
- * onTextInputOrModalActiveChange for 6D's IME / keyboard guard.
+ * Obsidian live GLSL editor sheet, DECOUPLED from :engine-render: validation
+ * and @param extraction arrive through the host-supplied [validateGlsl]
+ * callback returning pure-UI models. Pinned header/footer, scrollable body,
+ * synchronized line-number gutter, horizontal code scroll, symbol bar and
+ * auto-generated @param controls.
  */
 
 package com.kinetix3d.ui
@@ -15,20 +12,23 @@ package com.kinetix3d.ui
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -44,10 +44,13 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -62,8 +65,10 @@ import com.kinetix3d.ui.theme.ObsidianBottomSheet
 import com.kinetix3d.ui.theme.ObsidianCanvas
 import com.kinetix3d.ui.theme.ObsidianElevated
 import com.kinetix3d.ui.theme.ObsidianHairline
+import com.kinetix3d.ui.theme.ObsidianIconButton
 import com.kinetix3d.ui.theme.ObsidianPanel
 import com.kinetix3d.ui.theme.ObsidianPillBadge
+import com.kinetix3d.ui.theme.StudioIcons
 
 /**
  * Pure-UI compile error: line number + message. Defined inside :ui-studio so
@@ -74,9 +79,26 @@ data class GlslCompileErrorUi(
     val message: String,
 )
 
-/** Portrait sheets disable drag gestures so code scrolling stays authoritative. */
-fun liveGlslSheetGesturesEnabled(layoutMode: StudioLayoutMode): Boolean =
-    layoutMode != StudioLayoutMode.COMPACT_PORTRAIT
+/** Pure-UI @param descriptor fed to auto-generated sliders. */
+data class GlslParamUi(
+    val name: String,
+    val glslType: String,
+    val defaultValue: List<Float>,
+    val min: Float = 0f,
+    val max: Float = 1f,
+)
+
+/** Decoupled validation result supplied by the host via `validateGlsl`. */
+data class GlslValidationUi(
+    val error: GlslCompileErrorUi?,
+    val params: List<GlslParamUi>,
+)
+
+/** Portrait/compact-height sheets disable drag gestures so code scrolling stays authoritative. */
+fun liveGlslSheetGesturesEnabled(
+    layoutMode: StudioLayoutMode,
+    screenHeightDp: Int = Int.MAX_VALUE,
+): Boolean = layoutMode != StudioLayoutMode.COMPACT_PORTRAIT && screenHeightDp >= 500
 
 /** Minimum touch target for the Reset / Apply actions. */
 val GLSL_ACTION_MIN_TARGET = 44.dp
@@ -91,16 +113,14 @@ data class GlslRecipeUi(
     val source: String,
 )
 
+private val GLSL_SYMBOLS = listOf("vec2", "vec3", "float", "uTime", "uTexture", "@param", ";", "{}")
+
 /**
  * Obsidian live GLSL editor, hostable in [ObsidianBottomSheet] or a side panel.
  *
- * @param source current shader text (initial draft value)
- * @param onSourceChange called on every edit
- * @param onApply apply the draft
- * @param onReset reset the draft to [source]
- * @param onTextInputOrModalActiveChange true while sheet/field active, false on dismiss/dispose
- * @param compileError optional decoupled compile error
- * @param layoutMode portrait disables bottom-sheet drag gestures
+ * @param validateGlsl decoupled validator (host bridges :engine-render here)
+ * @param onParamPreview transient @param slider preview (name -> components)
+ * @param onParamCommit 1-Undo @param commit on slider release
  */
 @Composable
 fun LiveGlslEditorSheet(
@@ -117,13 +137,26 @@ fun LiveGlslEditorSheet(
     layoutMode: StudioLayoutMode = StudioLayoutMode.COMPACT_PORTRAIT,
     title: String = "Live GLSL",
     recipes: List<GlslRecipeUi> = emptyList(),
+    validateGlsl: (String) -> GlslValidationUi = { GlslValidationUi(null, emptyList()) },
+    onParamPreview: (String, FloatArray) -> Unit = { _, _ -> },
+    onParamCommit: (String, FloatArray) -> Unit = { _, _ -> },
 ) {
     val touchTarget = Stage3DViewportMath.touchTarget(layoutMode, 0)
     val actionTarget = maxOf(GLSL_ACTION_MIN_TARGET, touchTarget)
-    var draft by remember(source) { mutableStateOf(source) }
+    var draftValue by remember { mutableStateOf(TextFieldValue(source)) }
     var fieldFocused by remember { mutableStateOf(false) }
     val activeChangeState = rememberUpdatedState(onTextInputOrModalActiveChange)
-    val gesturesEnabled = liveGlslSheetGesturesEnabled(layoutMode)
+    val configuration = LocalConfiguration.current
+    val screenHeightDp = configuration.screenHeightDp
+    val screenWidthDp = configuration.screenWidthDp
+    val gesturesEnabled = liveGlslSheetGesturesEnabled(layoutMode, screenHeightDp)
+
+    // External source changes (recipe/reset/host) resync the draft.
+    LaunchedEffect(source) {
+        if (draftValue.text != source) {
+            draftValue = TextFieldValue(source, selection = TextRange(source.length))
+        }
+    }
 
     LaunchedEffect(visible, fieldFocused) {
         activeChangeState.value(visible || fieldFocused)
@@ -137,92 +170,239 @@ fun LiveGlslEditorSheet(
         onDismiss()
     }
 
-    val content: @Composable () -> Unit = {
-        Column(
-            modifier = Modifier.fillMaxWidth(),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                ObsidianPillBadge(text = "GLSL ES 3.00", statusColor = KinetixCyan)
-                Spacer(Modifier.weight(1f))
-                ObsidianPillBadge(
-                    text = if (gesturesEnabled) "SHEET DRAG" else "SCROLL LOCKED",
-                    statusColor = if (gesturesEnabled) InkMuted else KinetixCyan,
-                )
-            }
+    val draft = draftValue.text
+    val validateState = rememberUpdatedState(validateGlsl)
+    val validation = remember(draft) { validateState.value(draft) }
+    val activeError = compileError ?: validation.error
+    var paramValues by remember(validation.params) {
+        mutableStateOf(validation.params.associate { it.name to it.defaultValue.toFloatArray() })
+    }
+    val previewState = rememberUpdatedState(onParamPreview)
+    val commitState = rememberUpdatedState(onParamCommit)
 
-            // 1-tap horizontal recipe strip above the code editor.
-            if (recipes.isNotEmpty()) {
-                LazyRow(
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
+    fun insertSymbol(symbol: String) {
+        val sel = draftValue.selection
+        val inserted =
+            when (symbol) {
+                "{}" -> "{}"
+                else -> symbol
+            }
+        val newText =
+            draftValue.text.substring(0, sel.start) + inserted + draftValue.text.substring(sel.end)
+        val cursor = sel.start + inserted.length
+        val newValue =
+            TextFieldValue(
+                text = newText,
+                selection = if (symbol == "{}") TextRange(sel.start + 1) else TextRange(cursor),
+            )
+        draftValue = newValue
+        onSourceChange(newText)
+    }
+
+    val content: @Composable () -> Unit = {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            // Pinned header.
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (!gesturesEnabled) {
+                    ObsidianIconButton(
+                        icon = StudioIcons.Close,
+                        contentDescription = "Close",
+                        onClick = ::dismiss,
+                        minTouchTarget = 44.dp,
+                    )
+                }
+                Row(
+                    modifier = Modifier.weight(1f, fill = false),
+                    verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    items(recipes, key = { it.id }) { recipe ->
-                        GlslRecipeChip(
-                            label = recipe.name,
-                            onClick = {
-                                draft = recipe.source
-                                onSourceChange(recipe.source)
-                                onApply(recipe.source)
-                            },
+                    ObsidianPillBadge(text = "GLSL ES 3.00", statusColor = KinetixCyan)
+                    if (screenWidthDp >= 360) {
+                        ObsidianPillBadge(
+                            text = if (gesturesEnabled) "SHEET DRAG" else "SCROLL LOCKED",
+                            statusColor = if (gesturesEnabled) InkMuted else KinetixCyan,
                         )
                     }
                 }
             }
 
-            Box(
+            // Scrollable body.
+            Column(
                 modifier =
                     Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 180.dp, max = 320.dp)
-                        .background(ObsidianCanvas, RoundedCornerShape(8.dp))
-                        .border(
-                            1.dp,
-                            if (compileError != null) KinetixDanger else ObsidianHairline,
-                            RoundedCornerShape(8.dp),
-                        ).padding(10.dp),
+                        .weight(1f, fill = false)
+                        .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                if (draft.isEmpty()) {
-                    Text(
-                        text = "// fragment shader source…",
-                        color = InkMuted,
-                        fontSize = 12.sp,
-                        fontFamily = FontFamily.Monospace,
-                    )
+                // 1-tap horizontal recipe strip above the code editor.
+                if (recipes.isNotEmpty()) {
+                    LazyRow(
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        items(recipes, key = { it.id }) { recipe ->
+                            GlslRecipeChip(
+                                label = recipe.name,
+                                onClick = {
+                                    draftValue =
+                                        TextFieldValue(recipe.source, selection = TextRange(recipe.source.length))
+                                    onSourceChange(recipe.source)
+                                    onApply(recipe.source)
+                                },
+                            )
+                        }
+                    }
                 }
-                BasicTextField(
-                    value = draft,
-                    onValueChange = {
-                        draft = it
-                        onSourceChange(it)
-                    },
-                    textStyle =
-                        TextStyle(
-                            color = InkPrimary,
-                            fontSize = 12.sp,
-                            lineHeight = 17.sp,
-                            fontFamily = FontFamily.Monospace,
-                        ),
-                    cursorBrush = SolidColor(KinetixCyan),
+
+                // Quick-symbol accessory row.
+                LazyRow(
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    items(GLSL_SYMBOLS) { symbol ->
+                        GlslRecipeChip(label = symbol, onClick = { insertSymbol(symbol) })
+                    }
+                }
+
+                // Code editor: shared vertical scroll (gutter + field), field scrolls horizontally.
+                val codeMinMax =
+                    if (screenHeightDp < 500) {
+                        120.dp to 160.dp
+                    } else {
+                        180.dp to 280.dp
+                    }
+                Box(
                     modifier =
                         Modifier
-                            .fillMaxSize()
-                            .onFocusChanged { focus ->
-                                fieldFocused = focus.isFocused
-                                activeChangeState.value(visible || focus.isFocused)
+                            .fillMaxWidth()
+                            .heightIn(min = codeMinMax.first, max = codeMinMax.second)
+                            .background(ObsidianCanvas, RoundedCornerShape(8.dp))
+                            .border(
+                                1.dp,
+                                if (activeError != null) KinetixDanger else ObsidianHairline,
+                                RoundedCornerShape(8.dp),
+                            ),
+                ) {
+                    Row(
+                        modifier =
+                            Modifier
+                                .matchParentSize()
+                                .verticalScroll(rememberScrollState())
+                                .padding(10.dp),
+                    ) {
+                        Column(modifier = Modifier.width(34.dp)) {
+                            val lineCount = maxOf(1, draft.lines().size)
+                            for (idx in 1..lineCount) {
+                                val isError = activeError?.lineNumber == idx
+                                Box(
+                                    modifier =
+                                        Modifier
+                                            .fillMaxWidth()
+                                            .background(
+                                                if (isError) Color(0x33EF4444) else Color.Transparent,
+                                            ),
+                                ) {
+                                    Text(
+                                        text = idx.toString(),
+                                        color = if (isError) KinetixDanger else InkMuted,
+                                        style =
+                                            TextStyle(
+                                                fontFamily = FontFamily.Monospace,
+                                                fontSize = 12.sp,
+                                                lineHeight = 17.sp,
+                                                fontFeatureSettings = "tnum",
+                                            ),
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                        }
+                        BasicTextField(
+                            value = draftValue,
+                            onValueChange = { newValue ->
+                                draftValue = newValue
+                                onSourceChange(newValue.text)
                             },
-                )
+                            textStyle =
+                                TextStyle(
+                                    color = InkPrimary,
+                                    fontSize = 12.sp,
+                                    lineHeight = 17.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontFeatureSettings = "tnum",
+                                ),
+                            cursorBrush = SolidColor(KinetixCyan),
+                            modifier =
+                                Modifier
+                                    .weight(1f)
+                                    .horizontalScroll(rememberScrollState())
+                                    .onFocusChanged { focus ->
+                                        fieldFocused = focus.isFocused
+                                        activeChangeState.value(visible || focus.isFocused)
+                                    },
+                        )
+                    }
+                }
+
+                if (activeError != null) {
+                    GlslErrorBanner(error = activeError, draft = draft)
+                }
+
+                // Auto-generated @param controls.
+                if (validation.params.isNotEmpty()) {
+                    Text(
+                        text = "Parameters",
+                        color = InkPrimary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                    )
+                    for (param in validation.params) {
+                        val values = paramValues[param.name] ?: param.defaultValue.toFloatArray()
+                        val components = maxOf(1, values.size)
+                        for (ci in 0 until components) {
+                            val compLabel =
+                                if (components == 1) param.name else "${param.name}.${"xyzw".getOrElse(ci) { 'x' }}"
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    text = compLabel,
+                                    color = InkSecondary,
+                                    fontSize = 12.sp,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.width(110.dp),
+                                )
+                                Slider(
+                                    value = values.getOrElse(ci) { 0f }.coerceIn(param.min, param.max),
+                                    onValueChange = { newVal ->
+                                        val updated = values.copyOf()
+                                        updated[ci] = newVal
+                                        paramValues = paramValues + (param.name to updated)
+                                        previewState.value(param.name, updated)
+                                    },
+                                    onValueChangeFinished = {
+                                        val latest = paramValues[param.name] ?: values
+                                        commitState.value(param.name, latest.copyOf())
+                                    },
+                                    valueRange = param.min..param.max,
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                        }
+                    }
+                }
             }
 
-            if (compileError != null) {
-                GlslErrorBanner(error = compileError, draft = draft)
-            }
-
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            // Pinned footer.
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
                 GlslActionButton(
                     label = "Reset",
                     onClick = {
-                        draft = source
+                        draftValue = TextFieldValue(source, selection = TextRange(source.length))
                         onReset()
                     },
                     modifier = Modifier.weight(1f),
@@ -356,6 +536,8 @@ private fun GlslActionButton(
             color = if (accent) KinetixOnCyan else InkPrimary,
             fontSize = 12.sp,
             fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            softWrap = false,
         )
     }
 }

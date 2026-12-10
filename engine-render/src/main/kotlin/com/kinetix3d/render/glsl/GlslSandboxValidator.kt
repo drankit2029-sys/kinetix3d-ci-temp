@@ -19,11 +19,17 @@
 
 package com.kinetix3d.render.glsl
 
-/** Custom sandbox param kind parsed from `@slider` / `@color` / `@point2d`. */
+/** Custom sandbox param kind parsed from `@slider` / `@color` / `@point2d` / `// @param`. */
 enum class GlslParamType {
     SLIDER,
     COLOR,
     POINT2D,
+    FLOAT,
+    INT,
+    BOOL,
+    VEC2,
+    VEC3,
+    VEC4,
 }
 
 /** One parsed custom parameter; materialized downstream into `GraphNode.params`. */
@@ -46,6 +52,36 @@ data class GlslError(
     val source: String = "",
 )
 
+/**
+ * Wrapped shader plus its exact wrapped-line -> user-line map.
+ * [wrappedToUserLine] is indexed by `wrappedLine - 1` (1-based wrapped lines).
+ */
+data class WrappedGlsl(
+    val source: String,
+    val headerLineCount: Int,
+    val wrappedToUserLine: IntArray,
+) {
+    fun mapWrappedLineToUserLine(wrappedLine: Int): Int {
+        if (wrappedToUserLine.isEmpty()) return maxOf(1, wrappedLine - headerLineCount)
+        if (wrappedLine < 1) return 1
+        if (wrappedLine > wrappedToUserLine.size) return wrappedToUserLine.last()
+        return wrappedToUserLine[wrappedLine - 1]
+    }
+
+    override fun equals(other: Any?): Boolean =
+        other is WrappedGlsl &&
+            source == other.source &&
+            headerLineCount == other.headerLineCount &&
+            wrappedToUserLine.contentEquals(other.wrappedToUserLine)
+
+    override fun hashCode(): Int {
+        var r = source.hashCode()
+        r = 31 * r + headerLineCount
+        r = 31 * r + wrappedToUserLine.contentHashCode()
+        return r
+    }
+}
+
 /** Result of validation + wrapping. */
 sealed interface GlslValidationResult {
     data class Valid(
@@ -54,6 +90,7 @@ sealed interface GlslValidationResult {
         /** Comment-stripped, annotation-stripped user source. */
         val sanitizedSource: String,
         val params: List<GlslParam>,
+        val wrappedGlsl: WrappedGlsl? = null,
     ) : GlslValidationResult
 
     data class Invalid(
@@ -123,12 +160,20 @@ object GlslSandboxValidator {
     ): GlslValidationResult {
         val errors = ArrayList<GlslError>()
 
+        // Annotations (incl. // @param) are parsed from the ORIGINAL
+        // pre-adaptation source so ShaderToy comment stripping cannot lose them.
+        val annotationsFromOriginal = extractAnnotations(source)
+
         // -1. ShaderToy adaptation FIRST (single canonical pipeline):
         //     ShaderToyAdapter.adapt -> SafeGlslPreprocessor.preprocess -> validation.
         //     Adapted output still obeys every UGC DoS ceiling below.
+        var wasShaderToy = false
+        var prependedLineCount = 0
         val adaptedSource =
             when (val adaptation = ShaderToyAdapter.adapt(source)) {
                 is ShaderToyAdaptResult.Ok -> {
+                    wasShaderToy = adaptation.wasShaderToy
+                    prependedLineCount = adaptation.prependedLineCount
                     adaptation.source
                 }
 
@@ -145,18 +190,19 @@ object GlslSandboxValidator {
         val preprocessed = SafeGlslPreprocessor.preprocess(adaptedSource)
         if (preprocessed is SafeGlslPreprocessResult.Error) {
             val noComments = stripComments(adaptedSource)
-            val params = mergeParams(extractAnnotations(noComments) + extractAnnotations(adaptedSource))
+            val params = mergeParams(annotationsFromOriginal + extractAnnotations(noComments))
             return GlslValidationResult.Invalid(
-                errors = preprocessed.errors.sortedBy { it.line },
+                errors =
+                    remapShaderToyLines(preprocessed.errors, prependedLineCount, wasShaderToy)
+                        .sortedBy { it.line },
                 wrappedSource = wrap(sanitizeBody(noComments), params, userUniforms),
             )
         }
         val original = (preprocessed as SafeGlslPreprocessResult.Ok).source
-        val rawSource = adaptedSource
 
-        // 1. Strip comments (annotations parsed from both raw + stripped).
+        // 1. Strip comments (annotations parsed from original + stripped).
         val noComments = stripComments(original)
-        val annotationsFromRaw = extractAnnotations(rawSource)
+        val annotationsFromRaw = annotationsFromOriginal
         val annotationsFromStripped = extractAnnotations(noComments)
 
         // 2. Block banned extensions.
@@ -186,17 +232,24 @@ object GlslSandboxValidator {
         if (errors.isNotEmpty()) {
             return GlslValidationResult.Invalid(
                 errors =
-                    errors.sortedBy {
-                        it.line
-                    },
+                    remapShaderToyLines(errors, prependedLineCount, wasShaderToy)
+                        .sortedBy { it.line },
                 wrappedSource = wrap(sanitized, params, userUniforms),
             )
         }
 
+        val wrappedGlsl =
+            wrapWithLineMap(
+                sanitizedUserSource = sanitized,
+                params = params,
+                userUniforms = userUniforms,
+                shaderToyPrependedLines = if (wasShaderToy) prependedLineCount else 0,
+            )
         return GlslValidationResult.Valid(
-            wrappedSource = wrap(sanitized, params, userUniforms),
-            sanitizedSource = sanitized.trim(),
+            wrappedSource = wrappedGlsl.source,
+            sanitizedSource = sanitized.trimEnd(),
             params = params,
+            wrappedGlsl = wrappedGlsl,
         )
     }
 
@@ -211,8 +264,130 @@ object GlslSandboxValidator {
     // Annotation parsing
     // ------------------------------------------------------------------
 
+    private val paramAnnotationRegex =
+        Regex(
+            """//\s*@param\s+(float|int|bool|vec2|vec3|vec4|color)\s+(\w+)([^\n]*)""",
+            RegexOption.IGNORE_CASE,
+        )
+
+    /** Parses `// @param <type> <name> <default...> [min] [max]` annotations. */
+    fun extractParamAnnotations(source: String): List<GlslParam> {
+        val out = ArrayList<GlslParam>()
+        for (match in paramAnnotationRegex.findAll(source)) {
+            val kind = match.groupValues[1].lowercase()
+            val name = match.groupValues[2]
+            if (name.isEmpty()) continue
+            val tokens =
+                match.groupValues[3]
+                    .trim()
+                    .split(Regex("[,\\s]+"))
+                    .filter { it.isNotEmpty() }
+            val numbers =
+                tokens.mapNotNull { token ->
+                    when (token.lowercase()) {
+                        "true" -> 1f
+                        "false" -> 0f
+                        else -> token.toFloatOrNull()
+                    }
+                }
+
+            fun num(
+                idx: Int,
+                fallback: Float,
+            ): Float = numbers.getOrNull(idx) ?: fallback
+            when (kind) {
+                "float" -> {
+                    val def = num(0, 0f)
+                    out.add(
+                        GlslParam(
+                            name,
+                            GlslParamType.FLOAT,
+                            "float",
+                            listOf(def),
+                            num(1, 0f),
+                            num(2, 1f),
+                        ),
+                    )
+                }
+
+                "int" -> {
+                    val def = num(0, 0f)
+                    out.add(
+                        GlslParam(
+                            name,
+                            GlslParamType.INT,
+                            "int",
+                            listOf(def),
+                            num(1, 0f),
+                            num(2, 1f),
+                        ),
+                    )
+                }
+
+                "bool" -> {
+                    val def = num(0, 0f)
+                    out.add(GlslParam(name, GlslParamType.BOOL, "bool", listOf(def), 0f, 1f))
+                }
+
+                "vec2" -> {
+                    out.add(
+                        GlslParam(
+                            name,
+                            GlslParamType.VEC2,
+                            "vec2",
+                            listOf(num(0, 0f), num(1, 0f)),
+                            num(2, 0f),
+                            num(3, 1f),
+                        ),
+                    )
+                }
+
+                "vec3" -> {
+                    out.add(
+                        GlslParam(
+                            name,
+                            GlslParamType.VEC3,
+                            "vec3",
+                            listOf(num(0, 0f), num(1, 0f), num(2, 0f)),
+                            num(3, 0f),
+                            num(4, 1f),
+                        ),
+                    )
+                }
+
+                "vec4" -> {
+                    out.add(
+                        GlslParam(
+                            name,
+                            GlslParamType.VEC4,
+                            "vec4",
+                            listOf(num(0, 0f), num(1, 0f), num(2, 0f), num(3, 0f)),
+                            num(4, 0f),
+                            num(5, 1f),
+                        ),
+                    )
+                }
+
+                "color" -> {
+                    out.add(
+                        GlslParam(
+                            name,
+                            GlslParamType.COLOR,
+                            "vec3",
+                            listOf(num(0, 1f), num(1, 1f), num(2, 1f)),
+                            num(3, 0f),
+                            num(4, 1f),
+                        ),
+                    )
+                }
+            }
+        }
+        return out
+    }
+
     private fun extractAnnotations(source: String): List<GlslParam> {
         val out = ArrayList<GlslParam>()
+        out.addAll(extractParamAnnotations(source))
         for (match in annotationRegex.findAll(source)) {
             val kind = match.groupValues[1].lowercase()
             val args =
@@ -295,19 +470,24 @@ object GlslSandboxValidator {
     // Sanitizing
     // ------------------------------------------------------------------
 
+    /** 1-to-1 line-preserving sanitize: directive lines become empty lines. */
     private fun sanitizeBody(noComments: String): String {
         val lines = noComments.lines()
-        val out = ArrayList<String>()
+        val out = ArrayList<String>(lines.size)
         for (line in lines) {
             val trimmed = line.trim()
-            if (trimmed.startsWith("#version")) continue
-            if (Regex("""^#\s*extension\b""").containsMatchIn(trimmed)) continue
-            if (Regex("""^#\s*define\b""").containsMatchIn(trimmed)) continue
+            if (trimmed.startsWith("#version") ||
+                Regex("""^#\s*extension\b""").containsMatchIn(trimmed) ||
+                Regex("""^#\s*define\b""").containsMatchIn(trimmed)
+            ) {
+                out.add("")
+                continue
+            }
             // Strip standalone annotation tokens (and trailing ones).
             val cleaned = annotationRegex.replace(line, "").trimEnd()
             out.add(cleaned)
         }
-        return out.joinToString("\n").trim('\n').trim()
+        return out.joinToString("\n")
     }
 
     /** Wrap user snippet into `#version 300 es` + FullscreenQuadEs3 contract. */
@@ -315,35 +495,95 @@ object GlslSandboxValidator {
         sanitizedUserSource: String,
         params: List<GlslParam> = emptyList(),
         userUniforms: String = "",
-    ): String {
-        val sb = StringBuilder()
-        sb.append(VERSION_DIRECTIVE).append('\n')
-        sb.append("precision highp float;\n")
-        sb.append("precision highp int;\n")
-        sb.append(CONTRACT_INPUT).append('\n')
-        sb.append(CONTRACT_OUTPUT).append('\n')
-        // Injected custom uniforms from parsed @slider/@color/@point2d.
-        for (p in params) {
-            sb
-                .append("uniform ")
-                .append(p.glslType)
-                .append(' ')
-                .append(p.name)
-                .append(";\n")
-        }
-        if (userUniforms.isNotBlank()) sb.append(userUniforms.trim()).append('\n')
+    ): String = wrapWithLineMap(sanitizedUserSource, params, userUniforms).source
 
-        val body = sanitizedUserSource.trim()
-        val hasMain = Regex("""\bvoid\s+main\s*\(""").containsMatchIn(body)
-        if (hasMain) {
-            sb.append(body).append('\n')
-        } else {
-            sb.append("void main() {\n")
-            sb.append(body).append('\n')
-            sb.append("}\n")
+    /**
+     * Wrap with an exact wrapped-line -> user-line map. Leading blank/directive
+     * lines are preserved (`trimEnd` only) so both native shaders starting with
+     * `// @param`/`#version` and ShaderToy shaders (via [shaderToyPrependedLines]
+     * from `ShaderToyAdaptResult.Ok.prependedLineCount`) map 1-to-1.
+     */
+    fun wrapWithLineMap(
+        sanitizedUserSource: String,
+        params: List<GlslParam> = emptyList(),
+        userUniforms: String = "",
+        shaderToyPrependedLines: Int = 0,
+    ): WrappedGlsl {
+        val body = sanitizedUserSource.trimEnd()
+        val header = ArrayList<String>()
+        header.add(VERSION_DIRECTIVE)
+        header.add("precision highp float;")
+        header.add("precision highp int;")
+        header.add(CONTRACT_INPUT)
+        header.add(CONTRACT_OUTPUT)
+        // Injected custom uniforms, skipping any the user already declared.
+        for (p in params) {
+            val declared =
+                Regex(
+                    """\buniform\s+(?:highp\s+|mediump\s+|lowp\s+)?""" +
+                        Regex.escape(p.glslType) +
+                        """\s+""" + Regex.escape(p.name) + """\s*(?:\[[^\]]*\])?\s*;""",
+                ).containsMatchIn(body)
+            if (!declared) header.add("uniform ${p.glslType} ${p.name};")
         }
-        return sb.toString()
+        if (userUniforms.isNotBlank()) header.addAll(userUniforms.trimEnd().lines())
+        val headerLineCount = header.size
+
+        val hasMain = Regex("""\bvoid\s+main\s*\(""").containsMatchIn(body)
+        val bodyLines = if (body.isEmpty()) emptyList() else body.lines()
+        val wrappedLines = ArrayList<String>(header)
+        if (hasMain) {
+            wrappedLines.addAll(bodyLines)
+        } else {
+            wrappedLines.add("void main() {")
+            wrappedLines.addAll(bodyLines)
+            wrappedLines.add("}")
+        }
+
+        fun userLineForSanitized(sanitizedLine: Int): Int = maxOf(1, sanitizedLine - shaderToyPrependedLines)
+
+        val map = IntArray(wrappedLines.size)
+        for (w in wrappedLines.indices) {
+            map[w] =
+                when {
+                    w < headerLineCount -> {
+                        1
+                    }
+
+                    hasMain -> {
+                        userLineForSanitized(w - headerLineCount + 1)
+                    }
+
+                    w == headerLineCount -> {
+                        userLineForSanitized(1)
+                    }
+
+                    w <= headerLineCount + bodyLines.size -> {
+                        userLineForSanitized(w - headerLineCount)
+                    }
+
+                    else -> {
+                        userLineForSanitized(maxOf(1, bodyLines.size))
+                    }
+                }
+        }
+        return WrappedGlsl(
+            source = wrappedLines.joinToString("\n") + "\n",
+            headerLineCount = headerLineCount,
+            wrappedToUserLine = map,
+        )
     }
+
+    private fun remapShaderToyLines(
+        errors: List<GlslError>,
+        prependedLineCount: Int,
+        wasShaderToy: Boolean,
+    ): List<GlslError> =
+        if (!wasShaderToy || prependedLineCount <= 0) {
+            errors
+        } else {
+            errors.map { it.copy(line = maxOf(1, it.line - prependedLineCount)) }
+        }
 
     // ------------------------------------------------------------------
     // Loop analysis

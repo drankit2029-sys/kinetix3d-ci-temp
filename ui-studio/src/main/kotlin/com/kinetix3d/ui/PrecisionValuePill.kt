@@ -66,6 +66,7 @@ fun PrecisionValuePill(
     onTextInputOrModalActiveChange: (Boolean) -> Unit = {},
     onCommit: (String) -> Unit = {},
     minTouchTarget: Dp = PRECISION_PILL_MIN_TOUCH_TARGET,
+    showLabel: Boolean = true,
 ) {
     var open by remember { mutableStateOf(false) }
     var draft by remember(valueText) { mutableStateOf(sanitizeNumeric(valueText)) }
@@ -91,7 +92,14 @@ fun PrecisionValuePill(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        Text(text = label, color = InkSecondary, style = KinetixTimecodeStyle.copy(color = InkSecondary), maxLines = 1)
+        if (showLabel) {
+            Text(
+                text = label,
+                color = InkSecondary,
+                style = KinetixTimecodeStyle.copy(color = InkSecondary),
+                maxLines = 1,
+            )
+        }
         Text(
             text = valueText,
             color = InkPrimary,

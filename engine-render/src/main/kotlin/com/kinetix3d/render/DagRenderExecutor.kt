@@ -553,6 +553,33 @@ class DagRenderExecutor(
             highlightColorG = ctx.param(ctx.pass.nodeId, "highlightColor.g", 1f),
             highlightColorB = ctx.param(ctx.pass.nodeId, "highlightColor.b", 1f),
             highlightColorA = ctx.param(ctx.pass.nodeId, "highlightColor.a", 1f),
+            tint = ctx.param(ctx.pass.nodeId, "tint", 0f),
+            liftR = ctx.param(ctx.pass.nodeId, "lift.r", 0f),
+            liftG = ctx.param(ctx.pass.nodeId, "lift.g", 0f),
+            liftB = ctx.param(ctx.pass.nodeId, "lift.b", 0f),
+            liftA = ctx.param(ctx.pass.nodeId, "lift.a", 1f),
+            gammaR = ctx.param(ctx.pass.nodeId, "gamma.r", 0.5f),
+            gammaG = ctx.param(ctx.pass.nodeId, "gamma.g", 0.5f),
+            gammaB = ctx.param(ctx.pass.nodeId, "gamma.b", 0.5f),
+            gammaA = ctx.param(ctx.pass.nodeId, "gamma.a", 1f),
+            gainR = ctx.param(ctx.pass.nodeId, "gain.r", 1f),
+            gainG = ctx.param(ctx.pass.nodeId, "gain.g", 1f),
+            gainB = ctx.param(ctx.pass.nodeId, "gain.b", 1f),
+            gainA = ctx.param(ctx.pass.nodeId, "gain.a", 1f),
+            offset = ctx.param(ctx.pass.nodeId, "offset", 0f),
+            lutPreset = ctx.param(ctx.pass.nodeId, "lutPreset", 0f).toInt().coerceIn(0, 6),
+            lutIntensity = ctx.param(ctx.pass.nodeId, "lutIntensity", 1f),
+            curveShadows = ctx.param(ctx.pass.nodeId, "curveShadows", 0.25f),
+            curveMidtones = ctx.param(ctx.pass.nodeId, "curveMidtones", 0.5f),
+            curveHighlights = ctx.param(ctx.pass.nodeId, "curveHighlights", 0.75f),
+            hueShift = ctx.param(ctx.pass.nodeId, "hueShift", 0f),
+            lumaShift = ctx.param(ctx.pass.nodeId, "lumaShift", 0f),
+            lutCubeText =
+                (
+                    ctx.graph.nodes[ctx.pass.nodeId]
+                        ?.inputs
+                        ?.get("lutCubeData") as? NodeInput.Literal
+                )?.value,
         )
         adoptOutput(ctx, out)
         checkGl("color-suite")
@@ -837,6 +864,7 @@ class DagRenderExecutor(
             despill = ctx.param(ctx.pass.nodeId, "despill", 0.5f),
             choke = ctx.param(ctx.pass.nodeId, "choke", 0f),
             mode = keyerMode(ctx.pass.modeId),
+            matteView = ctx.param(ctx.pass.nodeId, "matteView", 0f).toInt().coerceIn(0, 2),
         )
         adoptOutput(ctx, out)
         checkGl("keyer")
@@ -1039,6 +1067,11 @@ class DagRenderExecutor(
             ptsUs = ctx.ptsUs,
             overrides = ctx.overrides,
             timeSeconds = ctx.ptsUs / 1_000_000f,
+            nodeInputs =
+                ctx.graph.nodes[ctx.pass.nodeId]
+                    ?.inputs
+                    .orEmpty(),
+            inputTexture = ctx.currentTexture,
         )
         adoptOutput(ctx, out)
         checkGl("text2d")
@@ -1200,10 +1233,47 @@ class DagRenderExecutor(
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, ctx.currentTexture)
+        val paramValues = HashMap<String, FloatArray>()
+        for (p in liveGlsl.compiledParams) {
+            val d = p.defaultValue
+
+            fun dv(i: Int): Float = d.getOrElse(i) { 0f }
+            paramValues[p.name] =
+                when (p.glslType) {
+                    "vec2" -> {
+                        floatArrayOf(
+                            ctx.param(ctx.pass.nodeId, p.name, dv(0)),
+                            ctx.paramY(ctx.pass.nodeId, p.name, dv(1)),
+                        )
+                    }
+
+                    "vec3" -> {
+                        floatArrayOf(
+                            ctx.param(ctx.pass.nodeId, p.name, dv(0)),
+                            ctx.paramY(ctx.pass.nodeId, p.name, dv(1)),
+                            ctx.param(ctx.pass.nodeId, p.name + ".z", dv(2)),
+                        )
+                    }
+
+                    "vec4" -> {
+                        floatArrayOf(
+                            ctx.param(ctx.pass.nodeId, p.name, dv(0)),
+                            ctx.paramY(ctx.pass.nodeId, p.name, dv(1)),
+                            ctx.param(ctx.pass.nodeId, p.name + ".z", dv(2)),
+                            ctx.param(ctx.pass.nodeId, p.name + ".w", dv(3)),
+                        )
+                    }
+
+                    else -> {
+                        floatArrayOf(ctx.param(ctx.pass.nodeId, p.name, dv(0)))
+                    }
+                }
+        }
         liveGlsl.draw(
             timeSec = ctx.ptsUs / 1_000_000f,
             width = ctx.roiWidth,
             height = ctx.roiHeight,
+            paramValues = paramValues,
         )
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
         adoptOutput(ctx, out)

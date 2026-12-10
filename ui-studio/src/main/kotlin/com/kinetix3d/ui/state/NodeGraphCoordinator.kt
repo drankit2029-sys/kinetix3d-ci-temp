@@ -11,10 +11,15 @@ import androidx.compose.runtime.Stable
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import com.kinetix3d.model.GraphNode
+import com.kinetix3d.model.Keyframe
+import com.kinetix3d.model.KeyframeCurve
 import com.kinetix3d.model.NodeGraph
+import com.kinetix3d.model.NodeGraphTopologyHelper
 import com.kinetix3d.model.NodeInput
 import com.kinetix3d.model.NodeSchemaIds
 import com.kinetix3d.model.OperatorSearchIndex
+import com.kinetix3d.model.ParamChannel
+import com.kinetix3d.model.ParamSpec
 import com.kinetix3d.model.Stage3DAndSimSchemas
 import com.kinetix3d.model.TransientMutationManager
 import com.kinetix3d.model.Vec2
@@ -22,6 +27,7 @@ import com.kinetix3d.ui.GlslCompileErrorUi
 import com.kinetix3d.ui.Stage3DCamera
 import kotlinx.collections.immutable.persistentMapOf
 import kotlinx.collections.immutable.toPersistentMap
+import kotlin.math.abs
 
 @Stable
 class NodeGraphCoordinator(
@@ -107,13 +113,20 @@ class NodeGraphCoordinator(
         }
     }
 
+    /**
+     * Cycle-guarded connect. Returns false without mutating state when the edge
+     * would create a cycle (or the target does not exist), so callers can skip
+     * persistence/undo for rejected wires.
+     */
     fun connect(
         effective: NodeGraph,
         fromNodeId: String,
         fromSocket: String,
         toNodeId: String,
         toSocket: String,
-    ) {
+    ): Boolean {
+        if (effective.nodes[toNodeId] == null) return false
+        if (NodeGraphTopologyHelper.wouldCreateCycle(effective, fromNodeId, toNodeId)) return false
         mutateGraph(effective) { g ->
             val target = g.nodes[toNodeId] ?: return@mutateGraph g
             g.copy(
@@ -130,6 +143,7 @@ class NodeGraphCoordinator(
                     ),
             )
         }
+        return true
     }
 
     fun disconnect(
@@ -185,37 +199,208 @@ class NodeGraphCoordinator(
         }
     }
 
-    /** Splice [nodeId] into an existing wire. */
+    /** Splice [nodeId] into an existing wire, preserving the wire's upstream. */
     fun spliceNode(
         effective: NodeGraph,
         toNodeId: String,
         toSocket: String,
         nodeId: String,
-    ) = connect(effective, nodeId, "out", toNodeId, toSocket)
+    ) {
+        mutateGraph(effective) { graph ->
+            NodeGraphTopologyHelper.spliceNodePreservingUpstream(graph, toNodeId, toSocket, nodeId)
+        }
+    }
 
-    /** Insert a new operator node at the canvas origin. */
+    /** Atomic splice + move (single graph mutation = 1 Undo entry at callers). */
+    fun spliceNodeAtPosition(
+        effective: NodeGraph,
+        toNodeId: String,
+        toSocket: String,
+        nodeId: String,
+        worldPosition: Vec2,
+    ) {
+        mutateGraph(effective) { graph ->
+            NodeGraphTopologyHelper.spliceNodePreservingUpstream(
+                graph = graph,
+                toNodeId = toNodeId,
+                toSocket = toSocket,
+                nodeId = nodeId,
+                newPosition = worldPosition,
+            )
+        }
+    }
+
+    /** Delete [nodeId], rewiring downstream inputs to its upstream (A -> B). */
+    fun deleteNodeRewiring(
+        effective: NodeGraph,
+        nodeId: String,
+    ) {
+        mutateGraph(effective) { graph -> NodeGraphTopologyHelper.deleteNodeWithRewire(graph, nodeId) }
+    }
+
+    fun updateNodeMode(
+        effective: NodeGraph,
+        nodeId: String,
+        modeId: String?,
+    ) {
+        mutateGraph(effective) { g ->
+            val node = g.nodes[nodeId] ?: return@mutateGraph g
+            g.copy(nodes = g.nodes.put(nodeId, node.copy(modeId = modeId)))
+        }
+    }
+
+    /** Merge [params] into [nodeId]'s ParamChannels (component keys verbatim). */
+    fun updateNodeParams(
+        effective: NodeGraph,
+        nodeId: String,
+        params: Map<String, ParamChannel>,
+    ) {
+        mutateGraph(effective) { g ->
+            val node = g.nodes[nodeId] ?: return@mutateGraph g
+            var merged = node.params
+            params.forEach { (key, channel) -> merged = merged.put(key, channel) }
+            g.copy(nodes = g.nodes.put(nodeId, node.copy(params = merged)))
+        }
+    }
+
+    /** Reset [nodeId]'s params to schema defaults (scalar/component channels). */
+    fun resetNodeParams(
+        effective: NodeGraph,
+        nodeId: String,
+    ) {
+        val node = effective.nodes[nodeId] ?: return
+        val schema =
+            com.kinetix3d.model.KinetixOperatorCatalog
+                .byId(node.schemaId) ?: return
+        val defaults = HashMap<String, ParamChannel>()
+        for (spec in schema.params) {
+            when (spec) {
+                is ParamSpec.FloatParam -> {
+                    defaults[spec.key] = ParamChannel.constant(spec.default)
+                }
+
+                is ParamSpec.IntParam -> {
+                    defaults[spec.key] = ParamChannel.constant(spec.default.toFloat())
+                }
+
+                is ParamSpec.BoolParam -> {
+                    defaults[spec.key] = ParamChannel.constant(if (spec.default) 1f else 0f)
+                }
+
+                is ParamSpec.Vec2Param -> {
+                    defaults[spec.key] = ParamChannel.constant(spec.defaultX, spec.defaultY)
+                }
+
+                is ParamSpec.Vec3Param -> {
+                    defaults[spec.key] = ParamChannel.constant(spec.defaultX, spec.defaultY)
+                    defaults["${spec.key}.z"] = ParamChannel.constant(spec.defaultZ)
+                }
+
+                is ParamSpec.Color4fParam -> {
+                    defaults["${spec.key}.r"] = ParamChannel.constant(spec.defaultR)
+                    defaults["${spec.key}.g"] = ParamChannel.constant(spec.defaultG)
+                    defaults["${spec.key}.b"] = ParamChannel.constant(spec.defaultB)
+                    defaults["${spec.key}.a"] = ParamChannel.constant(spec.defaultA)
+                    defaults[spec.key] = ParamChannel.constant(spec.defaultR)
+                }
+
+                is ParamSpec.QuaternionParam,
+                is ParamSpec.SplineVerticesParam,
+                -> {
+                    Unit
+                }
+            }
+        }
+        updateNodeParams(effective, nodeId, defaults)
+    }
+
+    /**
+     * Toggle a keyframe on [paramKey] at [timeUs]: removes the nearest keyframe
+     * within ±16_667 us when present (falling back to a static constant channel
+     * when the last keyframe goes), otherwise inserts one at [value].
+     */
+    fun toggleKeyframe(
+        effective: NodeGraph,
+        nodeId: String,
+        paramKey: String,
+        timeUs: Long,
+        value: Float,
+    ) {
+        val safeTime = timeUs.coerceAtLeast(0L)
+        mutateGraph(effective) { g ->
+            val node = g.nodes[nodeId] ?: return@mutateGraph g
+            val existing = node.params[paramKey] ?: ParamChannel.constant(value)
+            val curve = existing.curve
+            val keyframes = curve?.keyframes.orEmpty()
+            val nearIndex = keyframes.indexOfFirst { abs(it.timeUs - safeTime) <= KEYFRAME_SNAP_TOLERANCE_US }
+            val updatedChannel =
+                if (nearIndex >= 0) {
+                    val remaining = keyframes.filterIndexed { idx, _ -> idx != nearIndex }
+                    if (remaining.isEmpty()) {
+                        ParamChannel.constant(value)
+                    } else {
+                        existing.copy(
+                            curve =
+                                KeyframeCurve(
+                                    keyframes = remaining,
+                                    extrapolation = curve?.extrapolation ?: KeyframeCurve<Float>().extrapolation,
+                                ),
+                        )
+                    }
+                } else {
+                    val inserted =
+                        (keyframes + Keyframe(safeTime, value)).sortedBy { it.timeUs }
+                    existing.copy(
+                        curve =
+                            KeyframeCurve(
+                                keyframes = inserted,
+                                extrapolation = curve?.extrapolation ?: KeyframeCurve<Float>().extrapolation,
+                            ),
+                    )
+                }
+            g.copy(nodes = g.nodes.put(nodeId, node.copy(params = node.params.put(paramKey, updatedChannel))))
+        }
+    }
+
+    /** Move [nodeId] one step in the linear effect chain (-1 up, +1 down). */
+    fun reorderEffect(
+        effective: NodeGraph,
+        nodeId: String,
+        delta: Int,
+    ) {
+        mutateGraph(effective) { graph -> NodeGraphTopologyHelper.reorderEffectInChain(graph, nodeId, delta) }
+    }
+
+    /**
+     * Insert a new operator via topology auto-splice (pixel-scale layout,
+     * upstream -> new -> downstream). Returns the new node id.
+     */
     fun insertOperatorNode(
         effective: NodeGraph,
         schemaId: String,
         modeId: String?,
-    ) {
+        anchorNodeId: String? = selectedNodeStudioIdState.value,
+        densityPx: Float = NodeGraphTopologyHelper.DEFAULT_WORLD_DENSITY_PX,
+    ): String {
         val id = "n-${System.nanoTime()}"
         nodeStudioGraphState.value =
-            effective.copy(
-                nodes =
-                    effective.nodes.put(
-                        id,
-                        GraphNode(
-                            nodeId = id,
-                            schemaId = schemaId,
-                            modeId = modeId,
-                            canvasPosition = Vec2.ZERO,
-                        ),
-                    ),
+            NodeGraphTopologyHelper.insertOperatorAutoSplice(
+                graph = effective,
+                schemaId = schemaId,
+                modeId = modeId,
+                newNodeId = id,
+                anchorNodeId = anchorNodeId,
+                densityPx = densityPx,
             )
+        return id
     }
 
-    /** Wire the live-GLSL editor draft into the graph (input -> sandbox -> output). */
+    /**
+     * Wire the live-GLSL editor draft into the graph. Editing an existing
+     * sandbox node updates its source input in place (GROUP_OUTPUT wiring is
+     * never touched, so downstream effects are not bypassed); a new sandbox is
+     * inserted via topology auto-splice before the group output.
+     */
     fun applyGlslSource(
         effective: NodeGraph,
         source: String,
@@ -223,45 +408,68 @@ class NodeGraphCoordinator(
         glslDraftState.value = source
         val existing =
             effective.nodes.values.firstOrNull { it.schemaId == Stage3DAndSimSchemas.GLSL_SANDBOX_ID }
-        val nodeId = existing?.nodeId ?: "glsl-sandbox-preview"
-        val inputId = effective.nodes[NodeSchemaIds.GROUP_INPUT]?.nodeId
-        val outputId = effective.nodes[NodeSchemaIds.GROUP_OUTPUT]?.nodeId
-        val base =
-            existing
-                ?: GraphNode(
-                    nodeId = nodeId,
-                    schemaId = Stage3DAndSimSchemas.GLSL_SANDBOX_ID,
+        if (existing != null) {
+            val updated =
+                existing.copy(
                     inputs =
-                        if (inputId != null) {
-                            persistentMapOf("clipSource" to NodeInput.FromNode(inputId))
-                        } else {
-                            persistentMapOf()
-                        },
-                )
-        var nodes =
-            effective.nodes.put(
-                nodeId,
-                base.copy(
-                    inputs =
-                        base.inputs.put(
+                        existing.inputs.put(
                             Stage3DAndSimSchemas.GLSL_SOURCE_INPUT,
                             NodeInput.Literal(source),
                         ),
-                ),
-            )
-        if (outputId != null) {
-            val outNode = nodes.getValue(outputId)
-            nodes =
-                nodes.put(
-                    outputId,
-                    outNode.copy(inputs = outNode.inputs.put("clipSource", NodeInput.FromNode(nodeId))),
                 )
+            nodeStudioGraphState.value =
+                effective.copy(nodes = effective.nodes.put(existing.nodeId, updated))
+        } else {
+            val nodeId = "glsl-sandbox-preview"
+            val inserted =
+                NodeGraphTopologyHelper.insertOperatorAutoSplice(
+                    graph = effective,
+                    schemaId = Stage3DAndSimSchemas.GLSL_SANDBOX_ID,
+                    modeId = null,
+                    newNodeId = nodeId,
+                )
+            val target = inserted.nodes[nodeId]
+            nodeStudioGraphState.value =
+                if (target != null) {
+                    inserted.copy(
+                        nodes =
+                            inserted.nodes.put(
+                                nodeId,
+                                target.copy(
+                                    inputs =
+                                        target.inputs.put(
+                                            Stage3DAndSimSchemas.GLSL_SOURCE_INPUT,
+                                            NodeInput.Literal(source),
+                                        ),
+                                ),
+                            ),
+                    )
+                } else {
+                    // Topology insert declined (degenerate graph): fall back to a
+                    // detached node carrying the source literal.
+                    effective.copy(
+                        nodes =
+                            effective.nodes.put(
+                                nodeId,
+                                GraphNode(
+                                    nodeId = nodeId,
+                                    schemaId = Stage3DAndSimSchemas.GLSL_SANDBOX_ID,
+                                    inputs =
+                                        persistentMapOf(
+                                            Stage3DAndSimSchemas.GLSL_SOURCE_INPUT to NodeInput.Literal(source),
+                                        ),
+                                ),
+                            ),
+                    )
+                }
         }
-        nodeStudioGraphState.value = effective.copy(nodes = nodes)
         glslCompileErrorState.value = null
     }
 
     companion object {
+        /** Keyframe toggle snap tolerance (±1 frame @ 60fps). */
+        const val KEYFRAME_SNAP_TOLERANCE_US: Long = 16_667L
+
         /** Default live-GLSL snippet (the validator wraps it in the ES 3.0 quad contract). */
         const val DEFAULT_GLSL_SNIPPET: String = """uniform sampler2D uTexture;
 void main() {
