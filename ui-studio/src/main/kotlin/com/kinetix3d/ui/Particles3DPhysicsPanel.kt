@@ -99,7 +99,7 @@ fun Particles3DPhysicsPanel(
     onStateChange: (Particles3DPhysicsState) -> Unit = {},
     onStateCommit: (Particles3DPhysicsState) -> Unit = {},
 ) {
-    val touchTarget = Stage3DViewportMath.touchTarget(layoutMode, 0)
+    val touchTarget = Stage3DViewportMath.touchTarget(layoutMode, androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp)
     // FIX-005: do not key state on `initial` — upserting a missing node on the
     // first drag changes `initial` mid-gesture and would reset the slider.
     // External sync (undo/redo) applies only while no slider is dragging.
@@ -142,7 +142,7 @@ fun Particles3DPhysicsPanel(
                 )
             }
             ObsidianPillBadge(
-                text = "≤ $previewCap preview · ≤ $exportCap export",
+                text = "≤ ${previewCap / 1000}k prev · ≤ ${exportCap / 1000}k exp",
                 statusColor = if (overPreviewCap) KinetixAmber else KinetixCyan,
             )
             Text(

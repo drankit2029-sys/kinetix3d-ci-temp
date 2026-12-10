@@ -300,28 +300,30 @@ class ReferenceCountedFboPool(
             cleanup(fb, at, rt, dt)
             return null
         }
+        // Half-float accum (RGBA16F): WBOIT sums up to 3e3 must not clamp to UNORM8.
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, at)
         GLES20.glTexImage2D(
             GLES20.GL_TEXTURE_2D,
             0,
-            GLES20.GL_RGBA,
+            android.opengl.GLES30.GL_RGBA16F,
             width,
             height,
             0,
             GLES20.GL_RGBA,
-            GLES20.GL_UNSIGNED_BYTE,
+            android.opengl.GLES30.GL_HALF_FLOAT,
             null,
         )
         texParamsLinear()
+        // Single-channel revealage (R8).
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, rt)
         GLES20.glTexImage2D(
             GLES20.GL_TEXTURE_2D,
             0,
-            GLES20.GL_RGBA,
+            android.opengl.GLES30.GL_R8,
             width,
             height,
             0,
-            GLES20.GL_RGBA,
+            android.opengl.GLES30.GL_RED,
             GLES20.GL_UNSIGNED_BYTE,
             null,
         )
@@ -391,8 +393,8 @@ class ReferenceCountedFboPool(
         /** color RGBA8(4) + depth DEPTH16(2). */
         private const val DEPTH_FBO_BYTES_PER_PIXEL = 4L + DEPTH_BYTES_PER_PIXEL
 
-        /** accum(4) + revealage(4) + depth(2). */
-        private const val WBOIT_MRT_BYTES_PER_PIXEL = 4L + 4L + DEPTH_BYTES_PER_PIXEL
+        /** accum RGBA16F(8) + revealage R8/R16F(<=2) + depth DEPTH16(2) = 12 Bpp. */
+        private const val WBOIT_MRT_BYTES_PER_PIXEL = 8L + 2L + DEPTH_BYTES_PER_PIXEL
 
         /** GL_DEPTH_COMPONENT16 (GLES30; literal for minSdk safety). */
         private const val GL_DEPTH_COMPONENT16: Int = 0x81A5

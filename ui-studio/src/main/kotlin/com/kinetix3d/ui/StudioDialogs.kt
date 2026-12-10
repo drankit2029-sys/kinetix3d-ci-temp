@@ -47,6 +47,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
@@ -81,6 +82,10 @@ import com.kinetix3d.evaluator.KeyframeEvaluator
 import com.kinetix3d.media.AudioTrackExtractor
 import com.kinetix3d.media.ExtractAudioResult
 import com.kinetix3d.media.ProxyDecisionPolicy
+import com.kinetix3d.model.AudioBusSpec
+import com.kinetix3d.model.ClipAudioSpec
+import com.kinetix3d.model.TrackNode
+import kotlinx.collections.immutable.persistentListOf
 import com.kinetix3d.media.ScheduledClip
 import com.kinetix3d.model.AudioClipPayload
 import com.kinetix3d.model.ClipNode
@@ -97,6 +102,7 @@ import com.kinetix3d.model.NodeGraph
 import com.kinetix3d.model.NodeInput
 import com.kinetix3d.model.NodeSchemaIds
 import com.kinetix3d.model.OverrideKey
+import com.kinetix3d.model.ParamChannel
 import com.kinetix3d.model.ProjectEditor
 import com.kinetix3d.model.ProjectState
 import com.kinetix3d.model.Stage3DAndSimSchemas
@@ -392,6 +398,7 @@ internal fun ExportActionLeaf(
 // side-panel tabs (FX | Media | Export | Device | Trackpad | Curve)
 internal const val TRACKPAD_TAB = 4
 internal const val CURVE_TAB = 5
+internal const val AUDIO_TAB = 6
 
 // COMPACT_PORTRAIT lower deck (Timeline | Trackpad | Curve)
 internal const val LOWER_DECK_TIMELINE = 0
@@ -423,6 +430,41 @@ internal fun resolveFxTargetClipId(
         ?.let(clips::get)
         ?.takeIf { it.payload !is AudioClipPayload }
         ?.clipId
+}
+
+/** Apply a track transform to the active composition (undo via timeline.applyEdit). */
+internal fun audioMixerUpdateTrack(
+    state: ProjectState,
+    trackId: String,
+    transform: (TrackNode) -> TrackNode,
+): ProjectState {
+    val comp = state.activeComposition()
+    val updatedTracks = comp.tracks.map { if (it.trackId == trackId) transform(it) else it }
+    val updatedComp = comp.copy(tracks = persistentListOf(*updatedTracks.toTypedArray()))
+    return state.copy(compositions = state.compositions.putting(comp.compositionId, updatedComp))
+}
+
+/** Apply a clip-audio transform via withAudio (TASK-P0D §1.5 schema rule). */
+internal fun audioMixerUpdateClipAudio(
+    state: ProjectState,
+    clipId: String,
+    spec: ClipAudioSpec,
+): ProjectState {
+    val comp = state.activeComposition()
+    val clip = comp.clips[clipId] ?: return state
+    val updated = clip.withAudio { spec }
+    val updatedComp = comp.copy(clips = comp.clips.putting(clipId, updated))
+    return state.copy(compositions = state.compositions.putting(comp.compositionId, updatedComp))
+}
+
+/** Apply a master-bus transform. */
+internal fun audioMixerUpdateMaster(
+    state: ProjectState,
+    bus: AudioBusSpec,
+): ProjectState {
+    val comp = state.activeComposition()
+    val updatedComp = comp.copy(masterAudio = bus)
+    return state.copy(compositions = state.compositions.putting(comp.compositionId, updatedComp))
 }
 
 /** Rebuilds the FX-Rack demo graph exactly as the old inline root `when` did. */
@@ -632,25 +674,39 @@ internal fun StudioSidePanel(
         remember(effectiveNodeGraph) { Stage3DAndParticlesGraphBinding.readStage3DState(effectiveNodeGraph) }
     val particles3dInitial =
         remember(effectiveNodeGraph) { Stage3DAndParticlesGraphBinding.readParticles3DState(effectiveNodeGraph) }
+    // Bidirectional tabIds mapping: AUDIO_TAB=6 never aliases TRACKPAD_TAB=4 (TASK-P0D §1.5).
+    val tabIds =
+        if (showDeckTabs) {
+            listOf(0, 1, 2, 3, TRACKPAD_TAB, CURVE_TAB, AUDIO_TAB)
+        } else {
+            listOf(0, 1, 2, 3, AUDIO_TAB)
+        }
     val tabTitles =
         if (showDeckTabs) {
-            listOf("FX", "Media", "Export", "Device", "Trackpad", "Curve")
+            listOf("FX", "Media", "Export", "Device", "Trackpad", "Curve", "Audio")
         } else {
-            listOf("FX", "Media", "Export", "Device")
+            listOf("FX", "Media", "Export", "Device", "Audio")
         }
-    val effectiveTab = holder.sidePanelTabState.intValue.coerceIn(0, tabTitles.lastIndex)
+    val selectedTabIndex = tabIds.indexOf(holder.sidePanelTabState.intValue).coerceAtLeast(0)
+    val effectiveTab = tabIds[selectedTabIndex]
+    // Snapshot providers for export dispatch (installed here, flushed in ExportCoordinator).
+    val snapshotContext = LocalContext.current
+    SideEffect {
+        export.snapshotContextProvider = { snapshotContext }
+        export.snapshotProjectProvider = { holder.timeline.demoState }
+    }
     Column(
         modifier.fillMaxSize(),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         ObsidianSegmentedBar(
             items = tabTitles,
-            selectedIndex = effectiveTab,
-            onSelect = { holder.sidePanelTabState.intValue = it },
+            selectedIndex = selectedTabIndex,
+            onSelect = { idx -> holder.sidePanelTabState.intValue = tabIds[idx] },
             minTouchTarget = minTouchTarget,
             modifier = Modifier.fillMaxWidth(),
         )
-        if (effectiveTab <= 3) {
+        if (effectiveTab <= 3 || effectiveTab == AUDIO_TAB) {
             // .verticalScroll applied inside ONLY tabs 0..3 (FX, Media, Export, Device)
             Column(
                 Modifier.weight(1f).verticalScroll(rememberScrollState()),
@@ -762,14 +818,42 @@ internal fun StudioSidePanel(
                                 holder.renderViewState.value?.setTransientOverrides(TransientOverrideMap.EMPTY)
                             },
                             onImportGlb = { media.launchGlbImport() },
+                            onRemoveGlb =
+                                if (Stage3DAndParticlesGraphBinding.readStage3DModelUri(effectiveNodeGraph) != null) {
+                                    {
+                                        val cleared =
+                                            Stage3DAndParticlesGraphBinding.upsertStage3DNode(
+                                                effectiveNodeGraph,
+                                                Stage3DAndParticlesGraphBinding.readStage3DState(effectiveNodeGraph),
+                                                isTier3,
+                                                clearModelUri = true,
+                                            )
+                                        nodeGraph.mutateGraph(effectiveNodeGraph) { cleared }
+                                        resolveFxTargetClipId(
+                                            holder.timeline.demoState,
+                                            holder.selectedClipIdState.value,
+                                            activeClipProvider(),
+                                        )?.let { clipId ->
+                                            holder.timeline.updateClipNodeGraph(clipId, cleared, "stage3d glb removed")
+                                        }
+                                    }
+                                } else {
+                                    null
+                                },
+                            glbError =
+                                media.importedGlbUriState.value
+                                    ?.takeIf { it.startsWith("invalid:") }
+                                    ?.removePrefix("invalid:"),
                         )
-                        media.importedGlbUriState.value?.let { glb ->
-                            Text(
-                                "GLB: ${glb.substringAfterLast('/')}",
-                                color = StudioAccent,
-                                fontSize = 11.sp,
-                            )
-                        }
+                        media.importedGlbUriState.value
+                            ?.takeIf { !it.startsWith("invalid:") }
+                            ?.let { glb ->
+                                Text(
+                                    "GLB: ${glb.substringAfterLast('/')}",
+                                    color = StudioAccent,
+                                    fontSize = 11.sp,
+                                )
+                            }
                         Particles3DPhysicsPanel(
                             initial = particles3dInitial,
                             layoutMode = layoutMode,
@@ -817,6 +901,45 @@ internal fun StudioSidePanel(
                                 nodeGraph.transientMutationManager.clearAll()
                                 holder.renderViewState.value?.setTransientOverrides(TransientOverrideMap.EMPTY)
                             },
+                        )
+                    }
+
+                    AUDIO_TAB -> {
+                        val compNow = holder.timeline.demoState.activeComposition()
+                        AudioMixerDeck(
+                            tracks = compNow.tracks.toList(),
+                            masterAudio = compNow.masterAudio,
+                            selectedClip = holder.selectedClipIdState.value?.let { compNow.clips[it] },
+                            onTrackMutedChange = { trackId, muted ->
+                                holder.timeline.applyEdit(
+                                    audioMixerUpdateTrack(holder.timeline.demoState, trackId) { it.copy(isMuted = muted) },
+                                )
+                            },
+                            onTrackSoloChange = { trackId, solo ->
+                                holder.timeline.applyEdit(
+                                    audioMixerUpdateTrack(holder.timeline.demoState, trackId) { it.copy(isSolo = solo) },
+                                )
+                            },
+                            onTrackBusChange = { trackId, bus ->
+                                holder.timeline.applyEdit(
+                                    audioMixerUpdateTrack(holder.timeline.demoState, trackId) { it.copy(audioBus = bus) },
+                                )
+                            },
+                            onClipAudioChange = { clipId, spec ->
+                                holder.timeline.applyEdit(
+                                    audioMixerUpdateClipAudio(holder.timeline.demoState, clipId, spec),
+                                )
+                            },
+                            onMasterChange = { bus ->
+                                holder.timeline.applyEdit(
+                                    audioMixerUpdateMaster(holder.timeline.demoState, bus),
+                                )
+                                holder.eqLowDbState.value = bus.eqLowDb
+                                holder.eqMidDbState.value = bus.eqMidDb
+                                holder.eqHighDbState.value = bus.eqHighDb
+                            },
+                            vuSnapshot = holder.playback.timelineAudioState.value?.vuSnapshot,
+                            minTouchTarget = minTouchTarget,
                         )
                     }
 
@@ -2157,29 +2280,48 @@ internal fun StudioDialogHost(
         )
     }
     if (holder.showEqState.value) {
-        ObsidianDialog(
-            onDismissRequest = { holder.showEqState.value = false },
-            title = { Text("Audio EQ") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    EqRow("Low 200 Hz", holder.eqLowDbState.value) { holder.eqLowDbState.value = it }
-                    EqRow("Mid 1 kHz", holder.eqMidDbState.value) { holder.eqMidDbState.value = it }
-                    EqRow("High 4 kHz", holder.eqHighDbState.value) { holder.eqHighDbState.value = it }
-                    TextButton(
-                        onClick = {
-                            holder.eqLowDbState.value = 0f
-                            holder.eqMidDbState.value = 0f
-                            holder.eqHighDbState.value = 0f
-                        },
-                    ) {
-                        Text("Reset")
-                    }
-                }
+        val compNow = holder.timeline.demoState.activeComposition()
+        AudioMixerSheet(
+            visible = true,
+            onDismiss = { holder.showEqState.value = false },
+            tracks = compNow.tracks.toList(),
+            masterAudio = compNow.masterAudio,
+            selectedClip = holder.selectedClipIdState.value?.let { compNow.clips[it] },
+            onTrackMutedChange = { trackId, muted ->
+                holder.timeline.applyEdit(
+                    audioMixerUpdateTrack(holder.timeline.demoState, trackId) { it.copy(isMuted = muted) },
+                )
             },
-            confirmButton = {
-                TextButton(onClick = { holder.showEqState.value = false }) {
-                    Text("Close")
-                }
+            onTrackSoloChange = { trackId, solo ->
+                holder.timeline.applyEdit(
+                    audioMixerUpdateTrack(holder.timeline.demoState, trackId) { it.copy(isSolo = solo) },
+                )
+            },
+            onTrackBusChange = { trackId, bus ->
+                holder.timeline.applyEdit(
+                    audioMixerUpdateTrack(holder.timeline.demoState, trackId) { it.copy(audioBus = bus) },
+                )
+            },
+            onClipAudioChange = { clipId, spec ->
+                holder.timeline.applyEdit(
+                    audioMixerUpdateClipAudio(holder.timeline.demoState, clipId, spec),
+                )
+            },
+            onMasterChange = { bus ->
+                holder.timeline.applyEdit(audioMixerUpdateMaster(holder.timeline.demoState, bus))
+                holder.eqLowDbState.value = bus.eqLowDb
+                holder.eqMidDbState.value = bus.eqMidDb
+                holder.eqHighDbState.value = bus.eqHighDb
+            },
+            vuSnapshot = holder.playback.timelineAudioState.value?.vuSnapshot,
+            minTouchTarget = 44.dp,
+            onReset = {
+                holder.eqLowDbState.value = 0f
+                holder.eqMidDbState.value = 0f
+                holder.eqHighDbState.value = 0f
+                holder.timeline.applyEdit(
+                    audioMixerUpdateMaster(holder.timeline.demoState, compNow.masterAudio.copy(eqLowDb = 0f, eqMidDb = 0f, eqHighDb = 0f)),
+                )
             },
         )
     }
@@ -2627,12 +2769,22 @@ internal fun StudioOverlaySheets(
     )
 
     // Phase 6D: Export Studio sheet (collects exportStateFlow only in its leaves).
+    // TASK-P0D §3.5: same snapshot-flush dispatchExport pipeline as Tab 2 quick export;
+    // sheet stays open across Running -> Success (completion card), dismiss guarded inside.
+    val exportSheetContext = LocalContext.current
+    val exportAvailableBytes =
+        remember(exportSheetContext) {
+            runCatching { android.os.StatFs(exportSheetContext.cacheDir.path).availableBytes }
+                .getOrDefault(Long.MAX_VALUE)
+        }
+    val compForExport = timeline.demoState.activeComposition()
     ExportStudioSheet(
         exportStateFlow = exportStateFlow,
         onExport = { request ->
-            export.showExportSheetState.value = false
+            export.snapshotContextProvider = { exportSheetContext }
+            export.snapshotProjectProvider = { timeline.demoState }
             if (request.lowRamMode) export.lowRamDirectExportActiveState.value = true
-            export.onExport(request)
+            export.dispatchExport(request)
         },
         onCancel = { export.onCancelExport() },
         onOpen = { uri -> export.onOpenExport(uri) },
@@ -2649,6 +2801,14 @@ internal fun StudioOverlaySheets(
         fps = timeline.demoState.settings.fps,
         bitRate = export.exportBitRateState.intValue,
         isTier3 = deviceProfile?.tier == HardwareTier.TIER_3,
+        inPointUs = compForExport.workAreaInUs ?: holder.inPointUsState.longValue,
+        outPointUs = compForExport.workAreaOutUs ?: holder.outPointUsState.longValue,
+        aspectPreset =
+            CanvasAspectPreset.fromDimensions(
+                export.exportWidthState.intValue,
+                export.exportHeightState.intValue,
+            ),
+        availableBytes = exportAvailableBytes,
     )
 
     // Phase 6D: live GLSL editor sheet.
@@ -2693,6 +2853,7 @@ internal fun StudioDebugAutomationEffect(
     val media = holder.mediaImport
     val nodeGraph = holder.nodeGraph
     val export = holder.export
+    val dbgAutomationContext = LocalContext.current
     LaunchedEffect(debugAutomation) {
         val cfg = debugAutomation ?: return@LaunchedEffect
         val importedAsset =
@@ -2700,6 +2861,13 @@ internal fun StudioDebugAutomationEffect(
                 media.importMediaFile(File(path), persistToPrefs = false)?.also { asset ->
                     // Automated runs never pollute kinetix.xml or projects/demo.
                     media.selectAssetForPreview(asset, persistToPrefs = false, persistToStore = false)
+                    // Adopt the imported clip aspect + sync export size to its 1080p preset.
+                    if (asset.width > 0 && asset.height > 0) {
+                        val preset = CanvasAspectPreset.fromDimensions(asset.width, asset.height)
+                        val target = exportResolutionPresetsFor(preset)[1]
+                        export.exportWidthState.intValue = target.width
+                        export.exportHeightState.intValue = target.height
+                    }
                 }
             }
         if (cfg.fullscreen) {
@@ -2803,6 +2971,36 @@ internal fun StudioDebugAutomationEffect(
                             outNode.copy(inputs = outNode.inputs.put("clipSource", NodeInput.FromNode(stageId))),
                         )
                 }
+                // TASK-P0D §2.4: chain WBOIT Particles3D after Stage3D so the capture
+                // exercises Filament alpha-over + WBOIT particles over live video.
+                val particlesId = "particles3d-preview"
+                if (nodes.values.none { it.schemaId == Stage3DAndSimSchemas.PARTICLES3D_ID }) {
+                    var pNodes =
+                        nodes.put(
+                            particlesId,
+                            GraphNode(
+                                nodeId = particlesId,
+                                schemaId = Stage3DAndSimSchemas.PARTICLES3D_ID,
+                                inputs = persistentMapOf("clipSource" to NodeInput.FromNode(stageId)),
+                                params =
+                                    persistentMapOf(
+                                        "transparencyMode" to ParamChannel.constant(2f),
+                                        "wboitEnabled" to ParamChannel.constant(1f),
+                                        "count" to ParamChannel.constant(1_000f),
+                                        "exportCount" to ParamChannel.constant(2_000f),
+                                    ),
+                            ),
+                        )
+                    if (outputId != null) {
+                        val outNode2 = pNodes.getValue(outputId)
+                        pNodes =
+                            pNodes.put(
+                                outputId,
+                                outNode2.copy(inputs = outNode2.inputs.put("clipSource", NodeInput.FromNode(particlesId))),
+                            )
+                    }
+                    nodes = pNodes
+                }
                 nodeGraph.nodeStudioGraphState.value = g.copy(nodes = nodes)
             }
             holder.viewportOverlayModeState.value = ViewportOverlayMode.STAGE_3D_CAMERA
@@ -2818,13 +3016,19 @@ internal fun StudioDebugAutomationEffect(
             holder.playback.isPlayingState.value = false
             holder.playback.onPlayheadChange(cfg.seekUs.takeIf { it >= 0L } ?: 2_000_000L)
             cfg.debugFx?.let { fx ->
-                nodeGraph.nodeStudioGraphState.value = null
-                nodeGraph.selectedEffectsState.value =
-                    if (fx == "clean") {
-                        emptyList()
-                    } else {
-                        fx.split(",").map { it.trim() }.filter { it.isNotEmpty() }
-                    }
+                if (fx == "audio_mixer") {
+                    // TASK-P0D §1.5: open the Audio Mixer sheet, leave FX selection untouched.
+                    holder.showEqState.value = true
+                    export.showExportSheetState.value = false
+                } else {
+                    nodeGraph.nodeStudioGraphState.value = null
+                    nodeGraph.selectedEffectsState.value =
+                        if (fx == "clean") {
+                            emptyList()
+                        } else {
+                            fx.split(",").map { it.trim() }.filter { it.isNotEmpty() }
+                        }
+                }
             }
         }
         if (cfg.exportInUs >= 0L && cfg.exportOutUs > cfg.exportInUs) {
@@ -2832,6 +3036,9 @@ internal fun StudioDebugAutomationEffect(
             holder.outPointUsState.longValue = cfg.exportOutUs
             val sourceUri = importedAsset?.uri ?: media.activeMediaPathState.value
             if (sourceUri != null) {
+                val dbgContext = dbgAutomationContext
+                export.snapshotContextProvider = { dbgContext }
+                export.snapshotProjectProvider = { holder.timeline.demoState }
                 export.dispatchExport(
                     export.buildExportRequest(
                         sourcePath = sourceUri,

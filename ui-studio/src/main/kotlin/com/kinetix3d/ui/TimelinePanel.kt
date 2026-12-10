@@ -141,6 +141,8 @@ data class TimelineClipUi(
     val isVideo: Boolean = false,
     val sourceInUs: Long = 0L,
     val assetId: String? = null,
+    val sourceOutUs: Long = 0L,
+    val assetDurationUs: Long = 0L,
 )
 
 data class TimelineTrackUi(
@@ -195,7 +197,10 @@ fun demoTimelineProject(): TimelineProjectUi {
     )
 }
 
-fun CompositionGraph.toTimelineProjectUi(mediaNames: Map<String, String> = emptyMap()): TimelineProjectUi {
+fun CompositionGraph.toTimelineProjectUi(
+    mediaNames: Map<String, String> = emptyMap(),
+    mediaNamesAssetDuration: Map<String, Long> = emptyMap(),
+): TimelineProjectUi {
     val duration = durationUs().coerceAtLeast(1_000_000L)
     val tracksUi =
         tracks.mapIndexed { index, track ->
@@ -213,6 +218,8 @@ fun CompositionGraph.toTimelineProjectUi(mediaNames: Map<String, String> = empty
                             isVideo = clip.payload is VideoClipPayload,
                             sourceInUs = clip.sourceInUs,
                             assetId = clip.assetId,
+                            sourceOutUs = clip.sourceOutUs,
+                            assetDurationUs = clip.assetId?.let { mediaNamesAssetDuration[it] } ?: 0L,
                         )
                     }
             TimelineTrackUi(
@@ -1666,20 +1673,33 @@ private fun TimelineStaticTracksLayer(
                             alpha = 0.45f,
                         )
                     }
-                    val wave = waveforms[clip.id]
-                    if (wave != null && !clip.isVideo) {
-                        val centerY = (rectTop + rectBottom) / 2f
-                        val maxHeight = (rectBottom - rectTop) * 0.8f
-                        val step = (right - left - 2f) / wave.size
-                        wave.forEachIndexed { index, peak ->
-                            val x = left + 1f + index * step
-                            val half = (peak * maxHeight / 2f).coerceAtLeast(0.5f)
-                            drawLine(
-                                color = Color(0xCCB7F7EE),
-                                start = Offset(x, centerY - half),
-                                end = Offset(x, centerY + half),
-                                strokeWidth = 1.5f,
+                    val fullWave = waveforms[clip.id]
+                    if (fullWave != null) {
+                        // [sourceInUs, sourceOutUs]-sliced peaks for both video + audio clips.
+                        val wave =
+                            com.kinetix3d.media.WaveformSliceMath.slicePeaks(
+                                fullPeaks = fullWave,
+                                assetDurationUs = clip.assetDurationUs,
+                                sourceInUs = clip.sourceInUs,
+                                sourceOutUs = clip.sourceOutUs,
                             )
+                        if (wave.isNotEmpty()) {
+                            val isVideoClip = clip.isVideo
+                            val bandTop = if (isVideoClip) rectTop + (rectBottom - rectTop) * 0.65f else rectTop
+                            val centerY = (bandTop + rectBottom) / 2f
+                            val maxHeight = (rectBottom - bandTop) * (if (isVideoClip) 0.8f else 0.8f)
+                            val alpha = if (isVideoClip) 0.38f else 0.75f
+                            val step = (right - left - 2f) / wave.size
+                            wave.forEachIndexed { index, peak ->
+                                val x = left + 1f + index * step
+                                val half = (peak * maxHeight / 2f).coerceAtLeast(0.5f)
+                                drawLine(
+                                    color = Color(0xCCB7F7EE).copy(alpha = alpha),
+                                    start = Offset(x, centerY - half),
+                                    end = Offset(x, centerY + half),
+                                    strokeWidth = 1.5f,
+                                )
+                            }
                         }
                     }
                     if (clip.id == selectedClipId) {

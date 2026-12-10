@@ -1,38 +1,38 @@
 /*
  * Kinetix3D Studio — :engine-media native bridge (Rust).
  *
- * Day-1 placeholder proving the cargo-ndk -> jniLibs -> System.loadLibrary
- * chain. Phase 3 (roadmap §4.3) grows this into the real audio engine.
- * The JNI symbol matches `Java_com_kinetix3d_media_KinetixAudioNative_abiVersion`
- * in engine-media/rust/src/lib.rs.
+ * Guarded load (TASK-P0D §1.2): host JVM unit tests run without the native
+ * library; `processMasterBlockSafe` falls back to the pure-Kotlin
+ * [MasterAudioDspFallback] with identical math.
  */
 
 package com.kinetix3d.media
 
 import android.util.Log
 
-/**
- * Bridge to `libkinetix_audio.so` (Rust). Init logs the loaded ABI version.
- */
 object KinetixAudioNative {
     private const val TAG = "KinetixAudioNative"
 
-    init {
-        System.loadLibrary("kinetix_audio")
-        Log.i(TAG, "libkinetix_audio loaded, abi=${abiVersion()}")
-    }
+    val isNativeLoaded: Boolean =
+        try {
+            System.loadLibrary("kinetix_audio")
+            Log.i(TAG, "libkinetix_audio loaded, abi=${abiVersion()}")
+            true
+        } catch (_: UnsatisfiedLinkError) {
+            false
+        } catch (_: ExceptionInInitializerError) {
+            false
+        }
 
-    /** ABI version of the native Rust core; bump with the JNI contract. */
+    /** ABI version of the native Rust core (4). */
     external fun abiVersion(): Int
 
-    /** Applies gain and a symmetric limiter to interleaved float samples. */
     external fun applyGainAndLimit(
         samples: FloatArray,
         gain: Float,
         limit: Float,
     )
 
-    /** Soft-knee compressor; [state] carries the envelope across buffers. */
     external fun applyCompressor(
         samples: FloatArray,
         threshold: Float,
@@ -43,10 +43,6 @@ object KinetixAudioNative {
         state: FloatArray,
     )
 
-    /**
-     * Three-band EQ (low shelf 200 Hz, peak 1 kHz, high shelf 4 kHz).
-     * [state] is 12 floats (2 channels x 3 bands x 2 history values).
-     */
     external fun applyEq(
         samples: FloatArray,
         lowDb: Float,
@@ -56,4 +52,62 @@ object KinetixAudioNative {
         channels: Int,
         state: FloatArray,
     )
+
+    /** Fused master bus: HPF + EQ + compressor + gain + tanh limiter. */
+    @Suppress("LongParameterList")
+    external fun processMasterBlock(
+        samples: FloatArray,
+        frameCount: Int,
+        sampleRate: Float,
+        masterGain: Float,
+        lowDb: Float,
+        midDb: Float,
+        highDb: Float,
+        highPassEnabled: Boolean,
+        compThresholdDb: Float,
+        compRatio: Float,
+        compAttackMs: Float,
+        compReleaseMs: Float,
+        compMakeupDb: Float,
+        limiterCeiling: Float,
+        eqState: FloatArray,
+        compState: FloatArray,
+    )
+
+    /** Native when loaded, pure-Kotlin fallback otherwise (never throws linkage errors). */
+    @Suppress("LongParameterList")
+    fun processMasterBlockSafe(
+        samples: FloatArray,
+        frameCount: Int,
+        sampleRate: Float,
+        masterGain: Float,
+        lowDb: Float,
+        midDb: Float,
+        highDb: Float,
+        highPassEnabled: Boolean,
+        compThresholdDb: Float,
+        compRatio: Float,
+        compAttackMs: Float,
+        compReleaseMs: Float,
+        compMakeupDb: Float,
+        limiterCeiling: Float,
+        eqState: FloatArray,
+        compState: FloatArray,
+    ) {
+        if (isNativeLoaded) {
+            runCatching {
+                processMasterBlock(
+                    samples, frameCount, sampleRate, masterGain, lowDb, midDb, highDb,
+                    highPassEnabled, compThresholdDb, compRatio, compAttackMs, compReleaseMs,
+                    compMakeupDb, limiterCeiling, eqState, compState,
+                )
+                return
+            }
+        }
+        MasterAudioDspFallback.processMasterBlock(
+            samples, frameCount, sampleRate, masterGain, lowDb, midDb, highDb,
+            highPassEnabled, compThresholdDb, compRatio, compAttackMs, compReleaseMs,
+            compMakeupDb, limiterCeiling, eqState, compState,
+        )
+    }
 }

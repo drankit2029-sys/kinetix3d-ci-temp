@@ -347,3 +347,171 @@ class AudioPlayback(
         private const val JOIN_TIMEOUT_MS = 500L
     }
 }
+
+
+/**
+ * Real-time multi-track preview playback (TASK-P0D §1.3): drives
+ * [StreamingMultiTrackMixer] into an AudioTrack (USAGE_MEDIA, PCM16 stereo
+ * 48 kHz, MODE_STREAM) on a THREAD_PRIORITY_AUDIO thread. Seek-safe via a
+ * generation-guarded pause/flush/reset barrier (no AudioTrack teardown).
+ */
+class TimelineAudioPlayback(
+    initialPlan: TimelineAudioMixPlan,
+) : AutoCloseable {
+    private val mixer = StreamingMultiTrackMixer(initialPlan, readerFactory = { MediaClipBlockReader(it) })
+    private val seekGeneration = java.util.concurrent.atomic.AtomicLong(0L)
+    private val pendingSeekUs = java.util.concurrent.atomic.AtomicLong(0L)
+    private val clockGuard = AudioClockGuard()
+
+    @Volatile
+    private var running = false
+
+    @Volatile
+    private var playing = false
+
+    private var audioTrack: android.media.AudioTrack? = null
+    private var thread: Thread? = null
+    private var currentPosUs = 0L
+
+    private val _vuSnapshot =
+        kotlinx.coroutines.flow.MutableStateFlow(
+            com.kinetix3d.media.AudioVuSnapshot(FloatArray(initialPlan.tracks.size), 0f, 0f),
+        )
+    val vuSnapshot: kotlinx.coroutines.flow.StateFlow<com.kinetix3d.media.AudioVuSnapshot> = _vuSnapshot
+
+    fun updateMixPlan(plan: TimelineAudioMixPlan) = mixer.updateMixPlan(plan)
+
+    fun updateMasterDsp(config: MasterDspConfig) = mixer.updateMasterDsp(config)
+
+    fun start(startUs: Long) {
+        if (running) {
+            seekToUs(startUs)
+            return
+        }
+        currentPosUs = startUs.coerceAtLeast(0L)
+        running = true
+        playing = true
+        val t =
+            Thread({ renderLoop() }, "KinetixTimelineAudio").apply {
+                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO)
+            }
+        thread = t
+        t.start()
+    }
+
+    fun seekToUs(positionUs: Long) {
+        seekGeneration.incrementAndGet()
+        pendingSeekUs.set(positionUs.coerceAtLeast(0L))
+    }
+
+    fun pause() {
+        playing = false
+    }
+
+    fun stop() {
+        running = false
+        playing = false
+        val worker = thread
+        thread = null
+        if (worker != null && worker !== Thread.currentThread()) {
+            runCatching { worker.join(500L) }
+        }
+        releaseTrack()
+        mixer.close()
+    }
+
+    override fun close() = stop()
+
+    fun isActive(): Boolean = running && audioTrack?.playState == android.media.AudioTrack.PLAYSTATE_PLAYING
+
+    private fun renderLoop() {
+        val out = FloatArray(StreamingMultiTrackMixer.BLOCK_FRAMES * 2)
+        val pcmBytes = ByteArray(StreamingMultiTrackMixer.BLOCK_FRAMES * 4)
+        try {
+            val attrs =
+                android.media.AudioAttributes.Builder()
+                    .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
+                    .setContentType(android.media.AudioAttributes.CONTENT_TYPE_MOVIE)
+                    .build()
+            val format =
+                android.media.AudioFormat.Builder()
+                    .setEncoding(android.media.AudioFormat.ENCODING_PCM_16BIT)
+                    .setChannelMask(android.media.AudioFormat.CHANNEL_OUT_STEREO)
+                    .setSampleRate(StreamingMultiTrackMixer.SAMPLE_RATE_HZ)
+                    .build()
+            val minBuffer =
+                android.media.AudioTrack.getMinBufferSize(
+                    StreamingMultiTrackMixer.SAMPLE_RATE_HZ,
+                    android.media.AudioFormat.CHANNEL_OUT_STEREO,
+                    android.media.AudioFormat.ENCODING_PCM_16BIT,
+                )
+            val track =
+                android.media.AudioTrack.Builder()
+                    .setAudioAttributes(attrs)
+                    .setAudioFormat(format)
+                    .setBufferSizeInBytes(maxOf(minBuffer * 2, StreamingMultiTrackMixer.BLOCK_FRAMES * 4 * 2))
+                    .setTransferMode(android.media.AudioTrack.MODE_STREAM)
+                    .build()
+            audioTrack = track
+            track.play()
+            var generationAtSeek = seekGeneration.get()
+            while (running) {
+                if (!playing) {
+                    Thread.sleep(5L)
+                    continue
+                }
+                val gen = seekGeneration.get()
+                if (gen != generationAtSeek) {
+                    // Seek barrier on the audio thread (no teardown).
+                    generationAtSeek = gen
+                    val target = pendingSeekUs.get()
+                    runCatching { track.pause() }
+                    runCatching { track.flush() }
+                    clockGuard.reset()
+                    currentPosUs = target
+                    mixer.seekToUs(target)
+                    runCatching { track.play() }
+                }
+                val blockGeneration = seekGeneration.get()
+                val frames = mixer.renderBlock(currentPosUs, out)
+                if (frames <= 0) {
+                    Thread.sleep(5L)
+                    continue
+                }
+                if (seekGeneration.get() != blockGeneration) continue // discard stale block
+                for (i in 0 until frames * 2) {
+                    val v = out[i].let { if (it.isFinite()) it.coerceIn(-1f, 1f) else 0f }
+                    val sShort = (v * 32767f).toInt().toShort()
+                    pcmBytes[i * 2] = (sShort.toInt() and 0xFF).toByte()
+                    pcmBytes[i * 2 + 1] = ((sShort.toInt() ushr 8) and 0xFF).toByte()
+                }
+                track.write(pcmBytes, 0, frames * 4, android.media.AudioTrack.WRITE_BLOCKING)
+                currentPosUs += frames * 1_000_000L / StreamingMultiTrackMixer.SAMPLE_RATE_HZ
+                _vuSnapshot.value = mixer.vuSnapshot()
+            }
+        } catch (throwable: Throwable) {
+            Log.w(TAG, "timeline audio playback failed", throwable)
+        } finally {
+            releaseTrack()
+        }
+    }
+
+    private fun releaseTrack() {
+        val track = audioTrack
+        audioTrack = null
+        if (track != null) {
+            runCatching {
+                if (track.playState == android.media.AudioTrack.PLAYSTATE_PLAYING ||
+                    track.playState == android.media.AudioTrack.PLAYSTATE_PAUSED
+                ) {
+                    track.stop()
+                }
+            }
+            runCatching { track.release() }
+        }
+    }
+
+    companion object {
+        private const val TAG = "KinetixTimelineAudio"
+    }
+}

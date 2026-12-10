@@ -36,18 +36,18 @@ class ThermalThrottlePolicyTest {
         assertEquals(null, ThermalThrottlePolicy.profileFor(ThermalLevel.NONE).userNotice)
         assertEquals(null, ThermalThrottlePolicy.profileFor(ThermalLevel.LIGHT).userNotice)
         assertEquals(
-            "Device warming up — export throttled to 30 fps",
+            "Device warm — pacing export to preserve quality",
             ThermalThrottlePolicy.profileFor(ThermalLevel.MODERATE).userNotice,
         )
         assertEquals(
-            "High device temperature — export running at reduced speed",
+            "High temperature — slowing export to protect device",
             ThermalThrottlePolicy.profileFor(ThermalLevel.SEVERE).userNotice,
         )
 
         listOf(ThermalLevel.CRITICAL, ThermalLevel.EMERGENCY, ThermalLevel.SHUTDOWN).forEach { level ->
             val profile = ThermalThrottlePolicy.profileFor(level)
             assertTrue(profile.shouldPauseExport, "$level must pause export")
-            assertEquals(0, profile.targetFpsCap, "$level targetFpsCap must be 0")
+            assertEquals(60, profile.targetFpsCap, "$level pace-only: fps cap preserved")
             assertTrue(!profile.userNotice.isNullOrBlank(), "$level must carry a user notice")
         }
 
@@ -56,11 +56,20 @@ class ThermalThrottlePolicyTest {
         assertEquals(1.0f, none.resolutionScale)
         assertEquals(1.0f, none.bitrateScale)
         val light = ThermalThrottlePolicy.profileFor(ThermalLevel.LIGHT)
-        assertEquals(0.9f, light.bitrateScale)
+        assertEquals(1.0f, light.bitrateScale)
+        assertEquals(0L, light.interFrameDelayMs)
+        assertFalse(light.thermalWarning)
         val moderate = ThermalThrottlePolicy.profileFor(ThermalLevel.MODERATE)
-        assertEquals(30, moderate.targetFpsCap)
-        assertEquals(0.85f, moderate.resolutionScale)
-        assertEquals(0.75f, moderate.bitrateScale)
+        assertEquals(60, moderate.targetFpsCap)
+        assertEquals(1.0f, moderate.resolutionScale)
+        assertEquals(1.0f, moderate.bitrateScale)
+        assertEquals(15L, moderate.interFrameDelayMs)
+        assertTrue(moderate.thermalWarning)
+        val severe = ThermalThrottlePolicy.profileFor(ThermalLevel.SEVERE)
+        assertEquals(45L, severe.interFrameDelayMs)
+        assertTrue(severe.thermalWarning)
+        assertEquals(1.0f, severe.resolutionScale)
+        assertEquals(1.0f, severe.bitrateScale)
     }
 
     @Test

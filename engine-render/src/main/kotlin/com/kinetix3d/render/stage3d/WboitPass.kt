@@ -15,6 +15,7 @@
 package com.kinetix3d.render.stage3d
 
 import android.opengl.GLES20
+import android.opengl.GLES30
 import android.opengl.GLES32
 import com.kinetix3d.model.DeviceCapabilityProfile
 import com.kinetix3d.model.HardwareTier
@@ -24,7 +25,7 @@ class WboitPass(
     private val eglCore: EglCore,
     private val profile: DeviceCapabilityProfile,
 ) {
-    /** One-time clear of the accum/revealage targets. */
+    /** Per-attachment clear: accum = 0, revealage = 1 (fully revealing), depth = 1. */
     fun clear(
         framebufferId: Int,
         width: Int,
@@ -32,9 +33,16 @@ class WboitPass(
     ) {
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, framebufferId)
         GLES20.glViewport(0, 0, width, height)
-        // accum = 0, revealage = 1 (fully revealing).
-        GLES20.glClearColor(0f, 0f, 0f, 1f)
-        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT or GLES20.GL_DEPTH_BUFFER_BIT)
+        runCatching {
+            GLES30.glDrawBuffers(
+                2,
+                intArrayOf(GLES20.GL_COLOR_ATTACHMENT0, GLES30.GL_COLOR_ATTACHMENT1),
+                0,
+            )
+        }
+        GLES30.glClearBufferfv(GLES30.GL_COLOR, 0, floatArrayOf(0f, 0f, 0f, 0f), 0)
+        GLES30.glClearBufferfv(GLES30.GL_COLOR, 1, floatArrayOf(1f, 1f, 1f, 1f), 0)
+        GLES30.glClearBufferfv(GLES30.GL_DEPTH, 0, floatArrayOf(1f), 0)
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
     }
 
@@ -82,15 +90,25 @@ class WboitPass(
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, outputFramebufferId)
         GLES20.glViewport(0, 0, width, height)
         GLES20.glDisable(GLES20.GL_DEPTH_TEST)
-        GLES20.glDisable(GLES20.GL_BLEND)
+        // Composite over the already-blitted background (SRC_ALPHA blend).
+        GLES20.glEnable(GLES20.GL_BLEND)
+        GLES20.glBlendFuncSeparate(
+            GLES20.GL_SRC_ALPHA,
+            GLES20.GL_ONE_MINUS_SRC_ALPHA,
+            GLES20.GL_ONE,
+            GLES20.GL_ONE_MINUS_SRC_ALPHA,
+        )
         if (quad.programId != 0) {
             GLES20.glUseProgram(quad.programId)
             GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, accumTextureId)
+            GLES20.glUniform1i(quad.accumLoc, 0)
             GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, revealageTextureId)
+            GLES20.glUniform1i(quad.revealageLoc, 1)
             quad.draw()
         }
+        GLES20.glDisable(GLES20.GL_BLEND)
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
     }
 
@@ -114,6 +132,14 @@ class CompositeQuad {
     var programId: Int = 0
         private set
 
+    var accumLoc: Int = -1
+        private set
+
+    var revealageLoc: Int = -1
+        private set
+
+    private var vao: Int = 0
+
     fun create(): Boolean {
         val vs = compile(GLES20.GL_VERTEX_SHADER, VERTEX_SHADER)
         val fs = compile(GLES20.GL_FRAGMENT_SHADER, FRAGMENT_SHADER)
@@ -131,18 +157,29 @@ class CompositeQuad {
             programId = 0
             return false
         }
+        accumLoc = GLES20.glGetUniformLocation(programId, "uAccum")
+        revealageLoc = GLES20.glGetUniformLocation(programId, "uRevealage")
+        val vaoArr = IntArray(1)
+        GLES30.glGenVertexArrays(1, vaoArr, 0)
+        vao = vaoArr[0]
         return true
     }
 
     fun draw() {
         if (programId == 0) return
-        // Fullscreen triangle without a VBO (gl_VertexID, GLES3).
+        // Fullscreen triangle without a VBO (gl_VertexID, GLES3); ES3 VAO bound.
+        if (vao != 0) GLES30.glBindVertexArray(vao)
         GLES20.glDrawArrays(GLES20.GL_TRIANGLES, 0, 3)
+        if (vao != 0) GLES30.glBindVertexArray(0)
     }
 
     fun release() {
+        if (vao != 0) GLES30.glDeleteVertexArrays(1, intArrayOf(vao), 0)
+        vao = 0
         if (programId != 0) GLES20.glDeleteProgram(programId)
         programId = 0
+        accumLoc = -1
+        revealageLoc = -1
     }
 
     private fun compile(

@@ -104,3 +104,50 @@ class Camera3DControllerTest {
         assertEquals(0f, dot(c1, c2), 1e-4f)
     }
 }
+
+class CameraFrameBoundsTest {
+    @Test
+    fun `frameBounds centers target resets dolly and sets clip planes`() {
+        val controller = Camera3DController(Camera3DState(fovDegrees = 60f, dolly = 5f))
+        controller.frameBounds(floatArrayOf(1f, 2f, 3f), floatArrayOf(1f, 1f, 1f))
+        val state = controller.state
+        assertEquals(0f, state.dolly, 1e-6f)
+        assertEquals(1f, state.targetX, 1e-6f)
+        assertEquals(2f, state.targetY, 1e-6f)
+        assertEquals(3f, state.targetZ, 1e-6f)
+        // radius = sqrt(3) ~= 1.732; baseDistance >= radius*1.5*1.25
+        assertTrue(state.baseDistance >= 3.24f, "base=${state.baseDistance}")
+        assertTrue(state.near >= 0.01f && state.far >= 50f)
+        assertTrue(state.far > state.near)
+    }
+
+    @Test
+    fun `setClipPlanes guards degenerate ranges`() {
+        val controller = Camera3DController()
+        controller.setClipPlanes(0.5f, 0.1f)
+        assertTrue(controller.state.far > controller.state.near)
+    }
+}
+
+class PbrLightRigMathTest {
+    @Test
+    fun `ibl lux scale and studio SH are sane`() {
+        assertEquals(30_000f, PbrLightRig.IBL_LUX_SCALE)
+        assertEquals(27, PbrLightRig.STUDIO_SH_IRRADIANCE.size)
+        assertTrue(PbrLightRig.STUDIO_SH_IRRADIANCE.all { it.isFinite() })
+        // Overhead key lobe (band 0) is the dominant term.
+        val band0Avg = PbrLightRig.STUDIO_SH_IRRADIANCE.slice(0..2).average()
+        val floorBandAvg = PbrLightRig.STUDIO_SH_IRRADIANCE.slice(6..8).average()
+        assertTrue(band0Avg > floorBandAvg)
+    }
+
+    @Test
+    fun `auto ibl probe clamps into band`() {
+        val probe = AutoIblProbe()
+        val bright = probe.probeLuminance(FloatArray(30) { 0.9f })
+        val dark = probe.probeLuminance(FloatArray(30) { 0.05f })
+        assertTrue(bright in AutoIblProbe.MIN_IBL..AutoIblProbe.MAX_IBL)
+        assertTrue(dark in AutoIblProbe.MIN_IBL..AutoIblProbe.MAX_IBL)
+        assertTrue(dark > bright)
+    }
+}

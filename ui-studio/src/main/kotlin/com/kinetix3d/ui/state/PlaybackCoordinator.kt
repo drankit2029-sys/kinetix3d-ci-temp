@@ -12,6 +12,9 @@ import androidx.compose.runtime.Stable
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import com.kinetix3d.media.AudioPlayback
+import com.kinetix3d.media.TimelineAudioMixPlan
+import com.kinetix3d.media.TimelineAudioPlayback
+import com.kinetix3d.model.ProjectState
 import com.kinetix3d.render.playback.PlaybackClock
 
 @Stable
@@ -27,6 +30,23 @@ class PlaybackCoordinator(
     val isPlayingState = mutableStateOf(false)
     val mutedState = mutableStateOf(false)
     val audioPlaybackState = mutableStateOf<AudioPlayback?>(null)
+
+    /** Multi-track preview engine (TASK-P0D §1.3); null until opened from ProjectState. */
+    val timelineAudioState = mutableStateOf<TimelineAudioPlayback?>(null)
+
+    /** Open/replace the multi-track preview from the current project state. */
+    fun openTimelineAudio(state: ProjectState): TimelineAudioPlayback {
+        val playback = TimelineAudioPlayback(TimelineAudioMixPlan.fromProjectState(state))
+        timelineAudioState.value?.close()
+        timelineAudioState.value = playback
+        return playback
+    }
+
+    /** Close the multi-track preview engine (idempotent). */
+    fun closeTimelineAudio() {
+        timelineAudioState.value?.close()
+        timelineAudioState.value = null
+    }
 
     /** Keep the clock bounds in sync with the edited timeline. */
     fun updateTimeline(
@@ -90,6 +110,7 @@ class PlaybackCoordinator(
     fun closeAudioSource() {
         audioPlaybackState.value?.close()
         audioPlaybackState.value = null
+        closeTimelineAudio()
     }
 
     /** Applies the 3-band EQ to the active audio source. */

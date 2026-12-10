@@ -93,6 +93,44 @@ const val GIF_BYTES_PER_PIXEL = 0.08
 /** Fallback WAV bitrate: 44.1 kHz / 16-bit / stereo, when the caller passes 0. */
 const val DEFAULT_WAV_BIT_RATE = 1_411_200
 
+/** WAV_STEM rate: 48 kHz / 16-bit / stereo = 48_000 * 2 * 16 bps (TASK-P0D §3.5). */
+const val WAV_48K_STEREO_16BIT_RATE = 1_536_000L
+
+/** Aspect-aware even-aligned 720p / 1080p / 4K presets (TASK-P0D §3.3). */
+fun exportResolutionPresetsFor(aspect: CanvasAspectPreset): List<ExportResolutionPreset> =
+    when (aspect) {
+        CanvasAspectPreset.RATIO_16_9 ->
+            listOf(
+                ExportResolutionPreset("720p", 1280, 720),
+                ExportResolutionPreset("1080p", 1920, 1080),
+                ExportResolutionPreset("4K", 3840, 2160),
+            )
+        CanvasAspectPreset.RATIO_9_16 ->
+            listOf(
+                ExportResolutionPreset("720p", 720, 1280),
+                ExportResolutionPreset("1080p", 1080, 1920),
+                ExportResolutionPreset("4K", 2160, 3840),
+            )
+        CanvasAspectPreset.RATIO_1_1 ->
+            listOf(
+                ExportResolutionPreset("720p", 720, 720),
+                ExportResolutionPreset("1080p", 1080, 1080),
+                ExportResolutionPreset("4K", 2160, 2160),
+            )
+        CanvasAspectPreset.RATIO_4_5 ->
+            listOf(
+                ExportResolutionPreset("720p", 720, 900),
+                ExportResolutionPreset("1080p", 1080, 1350),
+                ExportResolutionPreset("4K", 2160, 2700),
+            )
+    }
+
+/** StatFs-style free-space guard: estimate + 25% headroom + 50 MB floor (TASK-P0D §3.5). */
+fun hasEnoughExportSpace(
+    availableBytes: Long,
+    estimatedBytes: Long,
+): Boolean = availableBytes >= (estimatedBytes * 1.25).toLong() + 50_000_000L
+
 /** True for container formats that carry a video track. */
 val ExportFormat.isVideoFormat: Boolean
     get() = this == ExportFormat.MP4_H264 || this == ExportFormat.MP4_HEVC || this == ExportFormat.MP4_AV1
@@ -188,8 +226,8 @@ fun estimateFileSizeBytes(
         }
 
         else -> {
-            val wavBitRate = if (audioBitRate > 0) audioBitRate.toLong() else DEFAULT_WAV_BIT_RATE.toLong()
-            wavBitRate * durationUs / 8_000_000L
+            // WAV_STEM is always 48 kHz stereo 16-bit (TASK-P0D §3.5).
+            WAV_48K_STEREO_16BIT_RATE * durationUs / 8_000_000L
         }
     }
 }

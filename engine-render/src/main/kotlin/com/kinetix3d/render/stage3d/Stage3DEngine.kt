@@ -105,6 +105,12 @@ class Stage3DEngine(
     private var allocatedHeight: Int = 0
     private var created = false
 
+    /** Currently loaded GLB path (null = procedural demo mesh). */
+    var loadedModelPath: String? = null
+        private set
+
+    private var activeLoadedModel: LoadedModel? = null
+
     /** Current VRAM accounted for the offscreen target (color + depth). */
     val allocatedVramBytes: Long
         get() =
@@ -152,7 +158,7 @@ class Stage3DEngine(
         val cam = e.createCamera(cameraEntity)
         v.camera = cam
         v.scene = scene
-        v.blendMode = transparencyMode.filamentBlendMode
+        v.blendMode = View.BlendMode.TRANSLUCENT
 
         lightRig = PbrLightRig(e, scene!!).apply { build() }
         gltfModelLoader = GltfModelLoader(e)
@@ -384,7 +390,14 @@ class Stage3DEngine(
         val e = engine ?: return 0
         val v = view ?: return 0
         if (renderTarget == null) return 0
-        v.blendMode = transparencyMode.filamentBlendMode
+        // Always TRANSLUCENT for the offscreen composited target (TASK-P0D §2.4):
+        // AlphaOverCompositePass needs alpha; OPAQUE would black out the video bg.
+        v.blendMode = View.BlendMode.TRANSLUCENT
+        renderer?.clearOptions = Renderer.ClearOptions().apply {
+            clearColor = doubleArrayOf(0.0, 0.0, 0.0, 0.0)
+            clear = true
+            discard = true
+        }
         v.camera?.let { cam ->
             cameraController.applyToFilament(
                 cam,
@@ -430,11 +443,35 @@ class Stage3DEngine(
         block()
     }
 
+    /**
+     * Ensure [modelPath] is loaded into the scene (GL thread). Swapping frees
+     * the previous asset via [GltfModelLoader.destroyModel]; blank falls back
+     * to the procedural demo mesh. Auto-frames via frameBounds (dolly = 0f).
+     */
+    fun ensureModelLoaded(modelPath: String?): Boolean {
+        if (modelPath == loadedModelPath) return activeLoadedModel != null || modelPath.isNullOrBlank()
+        val scn = scene
+        val loader = gltfModelLoader
+        activeLoadedModel?.let { prev ->
+            if (scn != null && loader != null) runCatching { loader.removeFromScene(prev, scn) }
+            loader?.destroyModel(prev)
+            activeLoadedModel = null
+        }
+        loadedModelPath = modelPath
+        if (modelPath.isNullOrBlank() || scn == null || loader == null) return modelPath.isNullOrBlank()
+        val loaded = loader.loadGlbFile(java.io.File(modelPath)) ?: return false
+        loader.addToScene(loaded, scn)
+        activeLoadedModel = loaded
+        cameraController.frameBounds(loaded.boundingBoxCenter, loaded.boundingBoxHalfExtent)
+        return true
+    }
+
     /** GL color texture id (0 if none). */
     val outputTextureId: Int get() = glColorTexture
 
     fun setTransparencyMode(mode: Stage3DTransparencyMode) {
-        view?.blendMode = mode.filamentBlendMode
+        // Offscreen target is always composited via alpha-over (see renderStandaloneView).
+        view?.blendMode = View.BlendMode.TRANSLUCENT
     }
 
     fun trimCaches() {
@@ -447,6 +484,8 @@ class Stage3DEngine(
 
     /** Callable before `eglCore.destroy()`. */
     fun destroy() {
+        activeLoadedModel = null
+        loadedModelPath = null
         lightRig?.release()
         lightRig = null
         gltfModelLoader?.release()

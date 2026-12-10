@@ -33,6 +33,9 @@ import com.kinetix3d.model.CompSettings
 import com.kinetix3d.model.DeviceCapabilityProfile
 import com.kinetix3d.model.ProjectState
 import com.kinetix3d.model.TrackType
+import com.kinetix3d.media.TimelineAudioMixPlan
+import com.kinetix3d.model.ProjectFileCodec
+import com.kinetix3d.render.export.OffscreenDagFrameReader
 import com.kinetix3d.platform.HardwareCapabilityProfiler
 import com.kinetix3d.platform.PlatformApiProvider
 import com.kinetix3d.platform.project.LoadResult
@@ -83,6 +86,56 @@ class ExportForegroundService : Service() {
 
     @Volatile
     private var timedOut = false
+
+    @Volatile
+    private var emaFrameMs: Double = 0.0
+
+    @Volatile
+    private var lastProgressEmitMs: Long = 0L
+
+    @Volatile
+    private var lastProgressValue: Float = 0f
+
+    /** Throttled (>=100 ms) progress emission with EMA ETA (TASK-P0D §3.5). */
+    private fun emitRunningProgress(
+        request: ExportRequest,
+        progress: Float,
+        adjusted: ThermalAdjustedExportParams,
+    ) {
+        val totalFrames =
+            ((request.durationUs * request.fps) / 1_000_000.0).let {
+                kotlin.math.round(it).toInt()
+            }.coerceAtLeast(1)
+        val completed = (progress.coerceIn(0f, 1f) * totalFrames).toInt().coerceAtMost(totalFrames)
+        val now = System.currentTimeMillis()
+        val deltaFrames = completed - (lastProgressValue * totalFrames).toInt()
+        if (deltaFrames > 0 && lastProgressEmitMs > 0L) {
+            val frameMs = (now - lastProgressEmitMs).toDouble() / deltaFrames
+            emaFrameMs = if (emaFrameMs == 0.0) frameMs else 0.2 * frameMs + 0.8 * emaFrameMs
+        }
+        if (now - lastProgressEmitMs < 100L && progress < 1f) return
+        lastProgressEmitMs = now
+        lastProgressValue = progress
+        val remaining = (totalFrames - completed).coerceAtLeast(0)
+        val etaSeconds = if (emaFrameMs > 0.0) (remaining * emaFrameMs / 1000.0).toInt() else null
+        mutableState.value =
+            ExportState.Running(
+                progress = progress.coerceIn(0f, 1f),
+                completedFrames = completed,
+                totalFrames = totalFrames,
+                etaSeconds = etaSeconds,
+                thermalWarning = adjusted.thermalWarning,
+                thermalNotice = adjusted.userNotice,
+            )
+    }
+
+    /** Decode the binary ProtoBuf project snapshot when present (TASK-P0D §3.1). */
+    private suspend fun decodeSnapshotProject(request: ExportRequest): ProjectState? {
+        val path = request.projectSnapshotPath ?: return null
+        return withContext(Dispatchers.IO) {
+            runCatching { ProjectFileCodec.decode(File(path).readBytes()) }.getOrNull()
+        }
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -140,29 +193,35 @@ class ExportForegroundService : Service() {
         job =
             scope.launch {
                 val kinetix = application as? KinetixApplication
+                var outputRef: File? = null
                 try {
+                    android.util.Log.d(
+                        "KinetixExport",
+                        "started format=${request.format} durationUs=${request.durationUs}",
+                    )
                     val profile =
                         HardwareCapabilityProfiler(this@ExportForegroundService).loadCachedProfile()
                             ?: DeviceCapabilityProfile.tier2Default()
                     kinetix?.proxyPreemptionController?.beginExportPreemption()
-                    val project = loadProjectState(request.projectId)
+                    val project = decodeSnapshotProject(request) ?: loadProjectState(request.projectId)
                     val audioClips = audioClipsFor(request, project)
                     val output =
                         File(cacheDir, "kinetix-export-${System.currentTimeMillis()}.${request.format.extension()}")
+                    outputRef = output
                     val frames =
                         when (request.format) {
                             ExportFormat.MP4_H264,
                             ExportFormat.MP4_HEVC,
                             ExportFormat.MP4_AV1,
-                            -> exportVideo(request, profile, output, kinetix, audioClips)
+                            -> exportVideo(request, profile, output, kinetix, audioClips, project)
 
-                            ExportFormat.WAV_STEM -> exportWavStem(request, output, audioClips)
+                            ExportFormat.WAV_STEM -> exportWavStem(request, output, audioClips, project)
 
                             ExportFormat.IMAGE_SEQUENCE_PNG,
                             ExportFormat.IMAGE_SEQUENCE_WEBP,
-                            -> exportImageSequence(request, output)
+                            -> exportImageSequence(request, output, profile, project)
 
-                            ExportFormat.GIF -> exportGif(request, output)
+                            ExportFormat.GIF -> exportGif(request, output, profile, project)
                         }
                     val api = PlatformApiProvider.create(this@ExportForegroundService, profile)
                     val uri =
@@ -171,7 +230,6 @@ class ExportForegroundService : Service() {
                             output.name,
                             request.format.mimeType(),
                         )
-                    runCatching { output.delete() }
                     android.util.Log.d("KinetixExport", "done frames=$frames uri=$uri")
                     mutableState.value = ExportState.Success(uri.toString(), frames)
                     notifyCompletion(uri.toString(), frames)
@@ -190,6 +248,9 @@ class ExportForegroundService : Service() {
                         updateNotification(0f, "Export failed")
                     }
                 } finally {
+                    // Zero-leak cleanup on success/cancel/timeout/failure (TASK-P0D §3.1).
+                    outputRef?.let { runCatching { it.delete() } }
+                    request.projectSnapshotPath?.let { runCatching { File(it).delete() } }
                     android.util.Log.d("KinetixExport", "finally (isCurrent=${job === coroutineContext[Job]})")
                     withContext(NonCancellable) {
                         runCatching { kinetix?.proxyPreemptionController?.endExportPreemption() }
@@ -229,6 +290,7 @@ class ExportForegroundService : Service() {
         output: File,
         kinetix: KinetixApplication?,
         audioClips: List<AudioClipSource>,
+        project: ProjectState?,
     ): Int =
         withContext(Dispatchers.Default) {
             val preferred =
@@ -237,18 +299,33 @@ class ExportForegroundService : Service() {
                     ExportFormat.MP4_AV1 -> ExportVideoCodec.AV1
                     else -> ExportVideoCodec.H264
                 }
-            val thermalProfile = AndroidThermalMonitor(this@ExportForegroundService).currentExportProfile()
-            val adjusted = applyThermalExportProfile(request, thermalProfile)
+            val thermalMonitor = AndroidThermalMonitor(this@ExportForegroundService)
+            var thermalProfile = thermalMonitor.currentExportProfile()
+            val thermalListener = thermalMonitor.registerLiveListener { level ->
+                thermalProfile = com.kinetix3d.media.ThermalThrottlePolicy.profileFor(level)
+            }
+            var adjusted = applyThermalExportProfile(request, thermalProfile)
             android.util.Log.d(
                 "KinetixExport",
                 "thermal level=${thermalProfile.level} fps=${adjusted.fps} " +
                     "res=${adjusted.width}x${adjusted.height} br=${adjusted.bitRate} pause=${adjusted.shouldPause}",
             )
-            if (adjusted.shouldPause) {
-                val notice = adjusted.userNotice ?: "Export paused — device temperature critical"
+            try {
+            // CRITICAL pause/resume: wait (never throw) until back to <= MODERATE.
+            while (adjusted.shouldPause && !cancelRequested) {
+                val notice = adjusted.userNotice ?: "Paused to cool down — resuming automatically"
                 updateNotification(0f, notice)
-                throw IllegalStateException(notice)
+                mutableState.value =
+                    ExportState.Running(
+                        progress = 0f,
+                        thermalWarning = true,
+                        thermalNotice = notice,
+                    )
+                Thread.sleep(250L)
+                thermalProfile = thermalMonitor.currentExportProfile()
+                adjusted = applyThermalExportProfile(request, thermalProfile)
             }
+            if (cancelRequested) throw java.util.concurrent.CancellationException("Export cancelled")
             val rateControl = request.rateControl.toEngine()
             val probe =
                 EncoderProbe { mime, w, h, fps, bitrate, profileId, rc ->
@@ -283,9 +360,20 @@ class ExportForegroundService : Service() {
                     decoderPool = kinetix?.decoderPool,
                     audioClips = audioClips,
                     audioMixer = if (audioClips.isNotEmpty()) OfflineAudioMixer() else null,
+                    rateControl = rateControl,
+                    projectState = project,
+                    mixPlan =
+                        if (request.includeAudio && project != null) {
+                            TimelineAudioMixPlan.fromProjectState(project)
+                        } else {
+                            null
+                        },
                 ).export(
                     onProgress = { progress ->
-                        mutableState.value = ExportState.Running(progress)
+                        if (adjusted.interFrameDelayMs > 0L) {
+                            Thread.sleep(adjusted.interFrameDelayMs)
+                        }
+                        emitRunningProgress(request, progress, adjusted)
                         if (adjusted.userNotice != null) {
                             updateNotification(progress, adjusted.userNotice)
                         } else {
@@ -295,18 +383,36 @@ class ExportForegroundService : Service() {
                     isCancelled = { cancelRequested },
                 )
             result.frames
+            } finally {
+                thermalListener.close()
+            }
         }
 
     private suspend fun exportWavStem(
         request: ExportRequest,
         output: File,
         audioClips: List<AudioClipSource>,
+        project: ProjectState?,
     ): Int =
         withContext(Dispatchers.IO) {
             val mixer = OfflineAudioMixer()
             var writtenFrames = 0
             WavStemWriter(output, sampleRate = 48_000, channels = 2, bitsPerSample = 16).use { writer ->
-                if (audioClips.isNotEmpty()) {
+                val plan = project?.let { TimelineAudioMixPlan.fromProjectState(it) }
+                if (plan != null && plan.tracks.any { it.clips.isNotEmpty() }) {
+                    // Shared StreamingMultiTrackMixer -> PCM16 bytes (16 KB buffered writes).
+                    mixer.mixToPcmConsumer(
+                        plan = plan,
+                        startUs = request.startUs,
+                        endUs = request.startUs + request.durationUs,
+                        onBlockPcm16 = { bytes, offset, length ->
+                            if (cancelRequested) throw CancellationException("Export cancelled")
+                            writer.writePcm16Bytes(bytes, offset, length)
+                            writtenFrames += length / 4
+                        },
+                        isCancelled = { cancelRequested },
+                    )
+                } else if (audioClips.isNotEmpty()) {
                     mixer.mix(audioClips, request.startUs, request.durationUs) { block ->
                         if (cancelRequested) throw CancellationException("Export cancelled")
                         writer.writeSamples(block)
@@ -325,36 +431,54 @@ class ExportForegroundService : Service() {
     private suspend fun exportImageSequence(
         request: ExportRequest,
         output: File,
+        profile: DeviceCapabilityProfile,
+        project: ProjectState?,
     ): Int =
         withContext(Dispatchers.IO) {
             val frameDir = File(cacheDir, "kinetix-frames-${System.currentTimeMillis()}")
-            val sequenceFormat =
-                if (request.format == ExportFormat.IMAGE_SEQUENCE_WEBP) {
-                    ImageSequenceFormat.WEBP_LOSSY
-                } else {
-                    ImageSequenceFormat.PNG
-                }
-            val retriever = MediaMetadataRetriever()
             try {
-                retriever.setDataSource(request.sourcePath)
+                val sequenceFormat =
+                    when {
+                        request.format != ExportFormat.IMAGE_SEQUENCE_WEBP -> ImageSequenceFormat.PNG
+                        request.webpLossless && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R ->
+                            ImageSequenceFormat.WEBP_LOSSLESS
+                        request.format == ExportFormat.IMAGE_SEQUENCE_WEBP -> ImageSequenceFormat.WEBP_LOSSY
+                        else -> ImageSequenceFormat.PNG
+                    }
                 val frameCount = requestedFrameCount(request)
-                val result =
-                    ImageSequenceExporter.export(
-                        outputDir = frameDir,
-                        frameCount = frameCount,
-                        format = sequenceFormat,
-                        isCancelled = { cancelRequested },
-                        frameProvider = { index ->
-                            retriever.getFrameAtTime(
-                                request.startUs + (index * 1_000_000L / request.fps.coerceAtLeast(1.0)).toLong(),
-                                MediaMetadataRetriever.OPTION_CLOSEST,
-                            )
-                        },
-                    )
-                zipDirectory(frameDir, output)
-                result.framesWritten
+                val reader = project?.let {
+                    OffscreenDagFrameReader(it, profile, request.width, request.height)
+                }
+                val retriever = if (reader == null) MediaMetadataRetriever() else null
+                try {
+                    if (retriever != null) retriever.setDataSource(request.sourcePath)
+                    val result =
+                        ImageSequenceExporter.export(
+                            outputDir = frameDir,
+                            frameCount = frameCount,
+                            format = sequenceFormat,
+                            isCancelled = { cancelRequested },
+                            frameProvider = { index ->
+                                val ptsUs =
+                                    request.startUs +
+                                        (index * 1_000_000L / request.fps.coerceAtLeast(1.0)).toLong()
+                                if (reader != null) {
+                                    reader.readFrame(ptsUs)
+                                } else {
+                                    retriever?.getFrameAtTime(
+                                        ptsUs,
+                                        MediaMetadataRetriever.OPTION_CLOSEST,
+                                    )
+                                }
+                            },
+                        )
+                    zipDirectory(frameDir, output)
+                    result.framesWritten
+                } finally {
+                    runCatching { reader?.close() }
+                    runCatching { retriever?.release() }
+                }
             } finally {
-                runCatching { retriever.release() }
                 runCatching { frameDir.deleteRecursively() }
             }
         }
@@ -362,45 +486,53 @@ class ExportForegroundService : Service() {
     private suspend fun exportGif(
         request: ExportRequest,
         output: File,
+        profile: DeviceCapabilityProfile,
+        project: ProjectState?,
     ): Int =
         withContext(Dispatchers.IO) {
-            val retriever = MediaMetadataRetriever()
+            val frameCount = requestedFrameCount(request)
+            val width = request.width.coerceAtLeast(1)
+            val height = request.height.coerceAtLeast(1)
+            val reader = project?.let { OffscreenDagFrameReader(it, profile, width, height) }
+            val retriever = if (reader == null) MediaMetadataRetriever() else null
             try {
-                retriever.setDataSource(request.sourcePath)
-                val frameCount = requestedFrameCount(request)
-                val bitmaps = ArrayList<Bitmap>(frameCount)
-                val width = request.width.coerceAtLeast(1)
-                val height = request.height.coerceAtLeast(1)
-                for (index in 0 until frameCount) {
-                    if (cancelRequested) throw CancellationException("Export cancelled")
-                    val bitmap =
-                        retriever.getFrameAtTime(
-                            request.startUs + (index * 1_000_000L / request.fps.coerceAtLeast(1.0)).toLong(),
-                            MediaMetadataRetriever.OPTION_CLOSEST,
-                        ) ?: break
-                    bitmaps += bitmap
-                    mutableState.value = ExportState.Running(index.toFloat() / frameCount)
-                }
-                if (bitmaps.isEmpty()) error("No decodable frames for GIF export")
-                val w = bitmaps.first().width.coerceAtLeast(1)
-                val h = bitmaps.first().height.coerceAtLeast(1)
-                val argbFrames =
-                    bitmaps.map { bitmap ->
-                        val pixels = IntArray(bitmap.width * bitmap.height)
-                        bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
-                        pixels
-                    }
-                val encoded =
-                    GifExporter().encode(
-                        frames = argbFrames,
-                        width = w.coerceAtMost(width),
-                        height = h.coerceAtMost(height),
-                        fps = request.fps,
+                if (retriever != null) retriever.setDataSource(request.sourcePath)
+                var recycle: Bitmap? = null
+                output.outputStream().buffered().use { stream ->
+                    GifExporter().encodeStreaming(
+                        width = width,
+                        height = height,
+                        frameCount = frameCount,
+                        fps = request.fps.toInt().coerceIn(1, 24),
+                        outputStream = stream,
+                        isCancelled = { cancelRequested },
+                        onProgress = { done ->
+                            mutableState.value =
+                                ExportState.Running(done.toFloat() / frameCount.coerceAtLeast(1))
+                        },
+                        frameProvider = { index ->
+                            val ptsUs =
+                                request.startUs +
+                                    (index * 1_000_000L / request.fps.coerceAtLeast(1.0)).toLong()
+                            val bitmap =
+                                if (reader != null) {
+                                    reader.readFrame(ptsUs, recycle).also { recycle = it }
+                                } else {
+                                    retriever?.getFrameAtTime(
+                                        ptsUs,
+                                        MediaMetadataRetriever.OPTION_CLOSEST,
+                                    )
+                                } ?: return@encodeStreaming null
+                            val pixels = IntArray(bitmap.width * bitmap.height)
+                            bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
+                            pixels
+                        },
                     )
-                output.writeBytes(encoded.bytes)
-                encoded.frameCount
+                }
+                frameCount
             } finally {
-                runCatching { retriever.release() }
+                runCatching { reader?.close() }
+                runCatching { retriever?.release() }
             }
         }
 
@@ -591,6 +723,9 @@ class ExportForegroundService : Service() {
         private const val EXTRA_INCLUDE_AUDIO = "includeAudio"
         private const val EXTRA_LOW_RAM = "lowRamMode"
         private const val EXTRA_PROJECT_ID = "projectId"
+        private const val EXTRA_PROJECT_SNAPSHOT_PATH = "projectSnapshotPath"
+        private const val EXTRA_IN_OUT_RANGE_ENABLED = "inOutRangeEnabled"
+        private const val EXTRA_WEBP_LOSSLESS = "webpLossless"
         private const val MAX_SEQUENCE_FRAMES = 300
 
         private val mutableState = MutableStateFlow<ExportState>(ExportState.Idle)
@@ -617,6 +752,9 @@ class ExportForegroundService : Service() {
                     putExtra(EXTRA_INCLUDE_AUDIO, request.includeAudio)
                     putExtra(EXTRA_LOW_RAM, request.lowRamMode)
                     putExtra(EXTRA_PROJECT_ID, request.projectId)
+                    putExtra(EXTRA_PROJECT_SNAPSHOT_PATH, request.projectSnapshotPath)
+                    putExtra(EXTRA_IN_OUT_RANGE_ENABLED, request.inOutRangeEnabled)
+                    putExtra(EXTRA_WEBP_LOSSLESS, request.webpLossless)
                 }
             ContextCompat.startForegroundService(context, intent)
         }
@@ -651,6 +789,9 @@ class ExportForegroundService : Service() {
                 includeAudio = getBooleanExtra(EXTRA_INCLUDE_AUDIO, true),
                 lowRamMode = getBooleanExtra(EXTRA_LOW_RAM, false),
                 projectId = getStringExtra(EXTRA_PROJECT_ID),
+                projectSnapshotPath = getStringExtra(EXTRA_PROJECT_SNAPSHOT_PATH),
+                inOutRangeEnabled = getBooleanExtra(EXTRA_IN_OUT_RANGE_ENABLED, false),
+                webpLossless = getBooleanExtra(EXTRA_WEBP_LOSSLESS, false),
             )
         }
     }
@@ -686,27 +827,23 @@ internal data class ThermalAdjustedExportParams(
     val bitRate: Int,
     val shouldPause: Boolean,
     val userNotice: String?,
+    val interFrameDelayMs: Long = 0L,
+    val thermalWarning: Boolean = false,
 )
 
 internal fun applyThermalExportProfile(
     request: ExportRequest,
     thermal: ExportThermalProfile,
 ): ThermalAdjustedExportParams {
-    val scaledW = ((request.width * thermal.resolutionScale).toInt() / 2 * 2).coerceAtLeast(16)
-    val scaledH = ((request.height * thermal.resolutionScale).toInt() / 2 * 2).coerceAtLeast(16)
-    val scaledFps =
-        if (thermal.targetFpsCap > 0) {
-            minOf(request.fps, thermal.targetFpsCap.toDouble()).coerceAtLeast(1.0)
-        } else {
-            request.fps.coerceAtLeast(1.0)
-        }
-    val scaledBitRate = (request.bitRate * thermal.bitrateScale).toInt().coerceAtLeast(250_000)
+    // Pace-only policy (TASK-P0D §3.5): width/height/fps/bitrate preserved verbatim.
     return ThermalAdjustedExportParams(
-        width = scaledW,
-        height = scaledH,
-        fps = scaledFps,
-        bitRate = scaledBitRate,
+        width = request.width,
+        height = request.height,
+        fps = request.fps.coerceAtLeast(1.0),
+        bitRate = request.bitRate,
         shouldPause = thermal.shouldPauseExport,
         userNotice = thermal.userNotice,
+        interFrameDelayMs = thermal.interFrameDelayMs,
+        thermalWarning = thermal.thermalWarning,
     )
 }

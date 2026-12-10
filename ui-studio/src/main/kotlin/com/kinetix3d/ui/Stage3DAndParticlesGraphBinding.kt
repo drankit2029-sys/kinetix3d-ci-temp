@@ -47,7 +47,15 @@ object Stage3DAndParticlesGraphBinding {
             } else {
                 finiteParam(params, "iblIntensity", defaults.keyLight)
             }
+        val storedIbl = params["iblIntensity"]
+        val iblIntensity =
+            if (storedIbl != null && storedIbl.value.isFinite()) {
+                storedIbl.value.coerceIn(0f, 4f)
+            } else {
+                defaults.iblIntensity
+            }
         return Stage3DInspectorState(
+            iblIntensity = iblIntensity,
             fovDeg = finiteParam(params, "fov", defaults.fovDeg).coerceIn(1f, 179f),
             nearPlane = finiteParam(params, "nearPlane", defaults.nearPlane),
             farPlane = finiteParam(params, "farPlane", defaults.farPlane),
@@ -66,8 +74,9 @@ object Stage3DAndParticlesGraphBinding {
     }
 
     /**
-     * Live transient overrides for the keys DagRenderExecutor.execStage3D
-     * reads (`fov`, `iblIntensity`, `transparencyMode`), NaN-safe.
+     * Live transient overrides for ALL 10 Stage3D keys DagRenderExecutor reads
+     * (TASK-P0D §2.3). iblIntensity is decoupled from autoIbl: the manual studio
+     * IBL multiplier is emitted verbatim so softbox IBL stays on when autoIbl=false.
      */
     fun buildStage3DOverrides(
         nodeId: String,
@@ -75,13 +84,24 @@ object Stage3DAndParticlesGraphBinding {
         isTier3: Boolean,
     ): Map<OverrideKey, Float> {
         val defaults = Stage3DInspectorState()
-        val fov = sanitize(state.fovDeg, defaults.fovDeg).coerceIn(1f, 179f)
-        val keyLight = sanitize(state.keyLight, defaults.keyLight).coerceIn(0f, 100f)
         return mapOf(
-            OverrideKey(nodeId, "fov") to fov,
-            OverrideKey(nodeId, "iblIntensity") to if (state.autoIbl) keyLight else 0f,
+            OverrideKey(nodeId, "fov") to sanitize(state.fovDeg, defaults.fovDeg).coerceIn(1f, 179f),
+            OverrideKey(nodeId, "iblIntensity") to sanitize(state.iblIntensity, defaults.iblIntensity).coerceIn(0f, 4f),
             OverrideKey(nodeId, "transparencyMode") to if (state.wboitEnabled && !isTier3) 2f else 0f,
+            OverrideKey(nodeId, "nearPlane") to sanitize(state.nearPlane, defaults.nearPlane),
+            OverrideKey(nodeId, "farPlane") to sanitize(state.farPlane, defaults.farPlane),
+            OverrideKey(nodeId, "aperture") to sanitize(state.aperture, defaults.aperture),
+            OverrideKey(nodeId, "keyLight") to sanitize(state.keyLight, defaults.keyLight).coerceIn(0f, 4f),
+            OverrideKey(nodeId, "fillLight") to sanitize(state.fillLight, defaults.fillLight).coerceIn(0f, 4f),
+            OverrideKey(nodeId, "rimLight") to sanitize(state.rimLight, defaults.rimLight).coerceIn(0f, 4f),
+            OverrideKey(nodeId, "autoIbl") to if (state.autoIbl) 1f else 0f,
         )
+    }
+
+    /** Persisted GLB path from `inputs["modelUri"]`, or null for the procedural mesh. */
+    fun readStage3DModelUri(graph: NodeGraph): String? {
+        val node = graph.nodes.values.firstOrNull { it.schemaId == Stage3DAndSimSchemas.STAGE3D_ID } ?: return null
+        return (node.inputs["modelUri"] as? NodeInput.Literal)?.value?.takeIf { it.isNotBlank() }
     }
 
     /**
@@ -93,29 +113,39 @@ object Stage3DAndParticlesGraphBinding {
         graph: NodeGraph,
         state: Stage3DInspectorState,
         isTier3: Boolean,
+        modelUri: String? = null,
+        clearModelUri: Boolean = false,
     ): NodeGraph {
         val defaults = Stage3DInspectorState()
-        val keyLight = sanitize(state.keyLight, defaults.keyLight).coerceIn(0f, 100f)
+        val keyLight = sanitize(state.keyLight, defaults.keyLight).coerceIn(0f, 4f)
         val modeId = if (state.wboitEnabled && !isTier3) "wboit" else "opaque"
         val managed =
             persistentMapOf(
                 "fov" to ParamChannel.constant(sanitize(state.fovDeg, defaults.fovDeg).coerceIn(1f, 179f)),
-                "iblIntensity" to ParamChannel.constant(if (state.autoIbl) keyLight else 0f),
+                // Decoupled manual IBL (TASK-P0D §2.3): survives autoIbl == false.
+                "iblIntensity" to ParamChannel.constant(sanitize(state.iblIntensity, defaults.iblIntensity).coerceIn(0f, 4f)),
                 "keyLight" to ParamChannel.constant(keyLight),
                 "transparencyMode" to ParamChannel.constant(if (state.wboitEnabled && !isTier3) 2f else 0f),
                 "nearPlane" to ParamChannel.constant(sanitize(state.nearPlane, defaults.nearPlane)),
                 "farPlane" to ParamChannel.constant(sanitize(state.farPlane, defaults.farPlane)),
                 "aperture" to ParamChannel.constant(sanitize(state.aperture, defaults.aperture)),
-                "fillLight" to ParamChannel.constant(sanitize(state.fillLight, defaults.fillLight)),
-                "rimLight" to ParamChannel.constant(sanitize(state.rimLight, defaults.rimLight)),
+                "fillLight" to ParamChannel.constant(sanitize(state.fillLight, defaults.fillLight).coerceIn(0f, 4f)),
+                "rimLight" to ParamChannel.constant(sanitize(state.rimLight, defaults.rimLight).coerceIn(0f, 4f)),
                 "autoIbl" to ParamChannel.constant(if (state.autoIbl) 1f else 0f),
             )
+        val managedInputs =
+            when {
+                clearModelUri -> persistentMapOf<String, NodeInput?>("modelUri" to null)
+                modelUri != null -> persistentMapOf<String, NodeInput?>("modelUri" to NodeInput.Literal(modelUri))
+                else -> null
+            }
         return upsertNode(
             graph = graph,
             schemaId = Stage3DAndSimSchemas.STAGE3D_ID,
             defaultNodeId = DEFAULT_STAGE3D_NODE_ID,
             modeId = modeId,
             managedParams = managed,
+            managedInputs = managedInputs,
         )
     }
 
@@ -177,6 +207,8 @@ object Stage3DAndParticlesGraphBinding {
             OverrideKey(nodeId, "turbulence") to safeState.turbulence.coerceIn(0f, 10f),
             OverrideKey(nodeId, "restitution") to if (state.groundCollider) 0.5f else 0f,
             OverrideKey(nodeId, "floorY") to if (state.groundCollider) 0.85f else 1.0f,
+            OverrideKey(nodeId, "velocity") to safeState.velocity,
+            OverrideKey(nodeId, "sphereCollider") to if (state.sphereCollider) 1f else 0f,
         )
     }
 
@@ -234,6 +266,7 @@ object Stage3DAndParticlesGraphBinding {
         defaultNodeId: String,
         modeId: String?,
         managedParams: kotlinx.collections.immutable.PersistentMap<String, ParamChannel>,
+        managedInputs: kotlinx.collections.immutable.PersistentMap<String, NodeInput?>? = null,
     ): NodeGraph {
         val existing = graph.nodes.values.firstOrNull { it.schemaId == schemaId }
         if (existing != null) {
@@ -241,7 +274,11 @@ object Stage3DAndParticlesGraphBinding {
             // any curve/expression channels for unmanaged keys survive untouched.
             var params = existing.params
             managedParams.forEach { (key, channel) -> params = params.putting(key, channel) }
-            val updated = existing.copy(params = params, modeId = modeId ?: existing.modeId)
+            var inputs = existing.inputs
+            managedInputs?.forEach { (key, input) ->
+                inputs = if (input != null) inputs.putting(key, input) else inputs.removing(key)
+            }
+            val updated = existing.copy(params = params, inputs = inputs, modeId = modeId ?: existing.modeId)
             return graph.copy(nodes = graph.nodes.putting(existing.nodeId, updated))
         }
 
@@ -258,16 +295,20 @@ object Stage3DAndParticlesGraphBinding {
         val previousUpstream: NodeInput? =
             outputId?.let { graph.nodes[it]?.inputs?.get("clipSource") }
                 ?: inputId?.let { NodeInput.FromNode(it) }
+        var newInputs =
+            if (previousUpstream != null) {
+                persistentMapOf("clipSource" to previousUpstream)
+            } else {
+                persistentMapOf()
+            }
+        managedInputs?.forEach { (key, input) ->
+            newInputs = if (input != null) newInputs.putting(key, input) else newInputs.removing(key)
+        }
         val newNode =
             GraphNode(
                 nodeId = nodeId,
                 schemaId = schemaId,
-                inputs =
-                    if (previousUpstream != null) {
-                        persistentMapOf("clipSource" to previousUpstream)
-                    } else {
-                        persistentMapOf()
-                    },
+                inputs = newInputs,
                 modeId = modeId,
                 params = managedParams,
             )

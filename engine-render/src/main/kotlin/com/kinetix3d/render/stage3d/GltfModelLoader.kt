@@ -109,6 +109,12 @@ class GltfModelLoader(
         scene.addEntity(model.asset.root)
     }
 
+    /** Destroy one loaded model (removes from [loaded], destroys the FilamentAsset). */
+    fun destroyModel(model: LoadedModel) {
+        loaded.remove(model.asset)
+        runCatching { assetLoader.destroyAsset(model.asset) }
+    }
+
     fun removeFromScene(
         model: LoadedModel,
         scene: Scene,
