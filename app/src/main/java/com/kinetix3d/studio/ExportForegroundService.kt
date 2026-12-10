@@ -513,6 +513,7 @@ class ExportForegroundService : Service() {
             try {
                 if (retriever != null) retriever.setDataSource(request.sourcePath)
                 var recycle: Bitmap? = null
+                var pixelBuffer: IntArray? = null
                 output.outputStream().buffered().use { stream ->
                     GifExporter().encodeStreaming(
                         width = width,
@@ -538,7 +539,12 @@ class ExportForegroundService : Service() {
                                         MediaMetadataRetriever.OPTION_CLOSEST,
                                     )
                                 } ?: return@encodeStreaming null
-                            val pixels = IntArray(bitmap.width * bitmap.height)
+                            // Single reused pixel buffer (bounded-RAM streaming):
+                            // encoder consumes synchronously; pass-1 samples are copied there.
+                            val needed = bitmap.width * bitmap.height
+                            val pixels =
+                                pixelBuffer?.takeIf { it.size >= needed }
+                                    ?: IntArray(needed).also { pixelBuffer = it }
                             bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
                             pixels
                         },

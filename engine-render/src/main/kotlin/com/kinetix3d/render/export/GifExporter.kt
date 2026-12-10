@@ -151,7 +151,7 @@ class GifExporter(
             val index = if (sampleCount == 1) 0 else s * (frameCount - 1) / (sampleCount - 1)
             val frame = frameProvider(index) ?: continue
             val clamped = if (w == width && h == height) frame else downscale(frame, width, height, w, h)
-            samples.add(if (sampleW == w && sampleH == h) clamped else downscale(clamped, w, h, sampleW, sampleH))
+            samples.add(if (sampleW == w && sampleH == h) clamped.copyOf() else downscale(clamped, w, h, sampleW, sampleH))
         }
         val palette =
             if (samples.isEmpty()) {
@@ -199,7 +199,7 @@ class GifExporter(
 
         val delay = GifLimits.delayHundredths(clampedFps)
         val frameScratch = IntArray(w * h)
-        val indexScratch = ByteArray(w * h)
+        var indexScratch = ByteArray(w * h)
         var written = 0
         for (index in 0 until frameCount) {
             if (isCancelled()) break
@@ -220,7 +220,12 @@ class GifExporter(
                         src
                     }
                 }
-            val indices = MedianCutQuantizer.mapToIndices(frame, w * h, palette)
+            if (indexScratch.size < w * h) {
+                // Grow-once scratch; encodeStreaming reuses it across frames.
+                indexScratch = ByteArray(w * h)
+            }
+            MedianCutQuantizer.mapToIndicesInto(frame, w * h, palette, indexScratch)
+            val indices = indexScratch
             // Graphic Control Extension.
             out.write(0x21)
             out.write(0xF9)
@@ -312,6 +317,9 @@ class GifExporter(
 object MedianCutQuantizer {
     /** Cap on distinct colors tracked (memory bound on photographic frames). */
     const val MAX_UNIQUE_COLORS: Int = 32_768
+
+    /** Cap on the per-frame nearest-color cache (bounded-RAM streaming GIF). */
+    const val MAX_COLOR_CACHE: Int = 32_768
 
     /**
      * Returns a palette of <= [maxColors] ARGB entries (opaque; alpha folded
@@ -467,18 +475,35 @@ object MedianCutQuantizer {
         palette: IntArray,
     ): ByteArray {
         val out = ByteArray(pixelCount)
+        mapToIndicesInto(pixels, pixelCount, palette, out)
+        return out
+    }
+
+    /** Bounded-RAM variant writing into a caller-owned reused buffer. */
+    fun mapToIndicesInto(
+        pixels: IntArray,
+        pixelCount: Int,
+        palette: IntArray,
+        out: ByteArray,
+    ) {
         val cache = HashMap<Int, Int>()
         val limit = min(pixelCount, pixels.size)
         for (i in 0 until limit) {
             val argb = pixels[i]
             val key = if ((argb ushr 24) == 0) 0 else (argb or (0xFF shl 24))
+            // Bounded cache (TASK-P0D PSS): noisy frames must not grow the
+            // per-frame color cache without limit (heap PSS spike).
+            val cached = cache[key]
             val index =
-                cache.getOrPut(key) {
-                    nearestIndex(key, palette)
+                if (cached != null) {
+                    cached
+                } else {
+                    val computed = nearestIndex(key, palette)
+                    if (cache.size < MAX_COLOR_CACHE) cache[key] = computed
+                    computed
                 }
             out[i] = index.toByte()
         }
-        return out
     }
 
     private fun nearestIndex(

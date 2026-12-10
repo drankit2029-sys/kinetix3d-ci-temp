@@ -36,6 +36,8 @@ class OffscreenDagFrameReader(
     private var executor: DagRenderExecutor? = null
     private var exportStage3d: Stage3DEngine? = null
     private var readbackBytes: ByteBuffer? = null
+    private var cachedPlanGraph: com.kinetix3d.model.NodeGraph? = null
+    private var cachedRenderPlan: com.kinetix3d.render.plan.RenderPlan? = null
     private var pixelScratch: IntArray? = null
     private var initialized = false
 
@@ -69,7 +71,15 @@ class OffscreenDagFrameReader(
         if (!core.createPbufferSurface(width, height)) return false
         if (!core.makeCurrent()) return false
         core.refreshGlVersion()
-        val fboPool = ReferenceCountedFboPool(FboBudget.forProfile(profile).exportBudgetBytes)
+        // Bounded pool for readback: full export budget (up to 128MB+) inflates
+        // Graphics PSS during GIF/image-sequence export (TASK-P0D PSS gate).
+        val baseBudget = FboBudget.forProfile(profile)
+        val readbackBudget =
+            baseBudget.copy(
+                previewBudgetBytes = minOf(baseBudget.previewBudgetBytes, 32L * 1024 * 1024),
+                exportBudgetBytes = 32L * 1024 * 1024,
+            )
+        val fboPool = ReferenceCountedFboPool(readbackBudget.exportBudgetBytes)
         pool = fboPool
         val seq = SequentialClipHandoff(decoderPool)
         seq.setMaxForTier(profile.tier, transition = true)
@@ -148,13 +158,16 @@ class OffscreenDagFrameReader(
                 com.kinetix3d.render.demoClipGraph()
             }
         val renderPlan =
-            DagRenderPlanner().plan(
+            cachedRenderPlan?.takeIf { cachedPlanGraph === graph } ?: DagRenderPlanner().plan(
                 graph = graph,
                 comp = comp.settings.copy(width = width, height = height),
                 previewScale = 1f,
                 profile = profile,
                 export = true,
-            )
+            ).also {
+                cachedPlanGraph = graph
+                cachedRenderPlan = it
+            }
         val target = fboPool.acquire(width, height) ?: return null
         try {
             val ok =
