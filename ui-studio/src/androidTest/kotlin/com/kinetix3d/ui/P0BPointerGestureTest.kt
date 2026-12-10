@@ -71,7 +71,7 @@ class P0BPointerGestureTest {
         val canvas = composeRule.onNodeWithContentDescription("curve_graph_canvas")
         canvas.assertExists()
         canvas.performTouchInput {
-            down(center)
+            down(center + Offset(0f, -70f))
             for (i in 1..20) {
                 moveBy(Offset(12f, -8f))
             }
