@@ -280,6 +280,12 @@ fun ExportStudioSheet(
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     ObsidianPillBadge(text = format.defaultLabel(), statusColor = KinetixCyan)
                     ObsidianPillBadge(text = "RATE ${rateControl.name}", statusColor = InkMuted)
+                    if (!isAudio) {
+                        ObsidianPillBadge(
+                            text = "${resolution.width}×${resolution.height}",
+                            statusColor = InkMuted,
+                        )
+                    }
                 }
             }
 
@@ -311,7 +317,7 @@ fun ExportStudioSheet(
                 ObsidianCard {
                     SectionHeader("RESOLUTION · FRAME RATE")
                     ObsidianSegmentedBar(
-                        items = resolutionPresets.map { "${it.label} ${it.width}×${it.height}" },
+                        items = resolutionPresets.map { it.label },
                         selectedIndex = resolutionIndex,
                         onSelect = { resolutionIndex = it },
                         modifier = Modifier.fillMaxWidth(),

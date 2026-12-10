@@ -439,6 +439,14 @@ class HardwareExportSession(
             setInteger(MediaFormat.KEY_BIT_RATE, bitRate)
             setInteger(MediaFormat.KEY_FRAME_RATE, fps.toInt().coerceAtLeast(1))
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+            // Explicit BT.709 limited-range metadata (TASK-P0D histogram audit):
+            // matches the decoder-side assumption for HD sources so saturated
+            // primaries round-trip without green-channel matrix compression.
+            runCatching {
+                setInteger(MediaFormat.KEY_COLOR_STANDARD, 1) // BT709
+                setInteger(MediaFormat.KEY_COLOR_RANGE, 2) // LIMITED
+                setInteger(MediaFormat.KEY_COLOR_TRANSFER, 1) // BT709
+            }
             // Real KEY_BITRATE_MODE (TASK-P0D §3.2): VBR/CBR/CRF->CQ gated by capability.
             val wanted = rateControl.toBitrateMode()
             val supported = isBitrateModeSupported(mimeType, wanted)
