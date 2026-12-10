@@ -19,6 +19,7 @@ import com.kinetix3d.model.NodeInput
 import com.kinetix3d.model.PolygonShape
 import com.kinetix3d.model.Stage3DAndSimSchemas
 import com.kinetix3d.model.TransformBlock
+import com.kinetix3d.model.TransformEdgeMode
 import com.kinetix3d.model.TransientOverrideMap
 import com.kinetix3d.render.glsl.GlslError
 import com.kinetix3d.render.glsl.LiveGlslSandboxKernel
@@ -204,6 +205,10 @@ class DagRenderExecutor(
         export: Boolean = false,
         clipTransform: TransformBlock = TransformBlock(),
         activeClipId: String = "",
+        clipLocalPtsUs: Long = ptsUs,
+        overlayClipTransform: TransformBlock = TransformBlock(),
+        overlayClipId: String = "",
+        overlayClipLocalPtsUs: Long = overlayPtsUs,
     ): Boolean {
         source.setPlaying(playing)
         source.update(ptsUs)
@@ -254,6 +259,10 @@ class DagRenderExecutor(
                         overrides = overrides,
                         clipTransform = clipTransform,
                         activeClipId = activeClipId,
+                        clipLocalPtsUs = clipLocalPtsUs,
+                        overlayClipTransform = overlayClipTransform,
+                        overlayClipId = overlayClipId,
+                        overlayClipLocalPtsUs = overlayClipLocalPtsUs,
                         profile = profile,
                         export = export,
                     )
@@ -325,6 +334,10 @@ class DagRenderExecutor(
         overrides: TransientOverrideMap,
         clipTransform: TransformBlock,
         activeClipId: String,
+        clipLocalPtsUs: Long = ptsUs,
+        overlayClipTransform: TransformBlock = TransformBlock(),
+        overlayClipId: String = "",
+        overlayClipLocalPtsUs: Long = overlayPtsUs,
         profile: DeviceCapabilityProfile,
         export: Boolean,
     ) {
@@ -352,6 +365,10 @@ class DagRenderExecutor(
         ctx.overrides = overrides
         ctx.clipTransform = clipTransform
         ctx.activeClipId = activeClipId
+        ctx.clipLocalPtsUs = clipLocalPtsUs
+        ctx.overlayClipTransform = overlayClipTransform
+        ctx.overlayClipId = overlayClipId
+        ctx.overlayClipLocalPtsUs = overlayClipLocalPtsUs
         ctx.profile = profile
         ctx.export = export
         ctx.currentFramebuffer = 0
@@ -459,6 +476,8 @@ class DagRenderExecutor(
                 width = ctx.roiWidth,
                 height = ctx.roiHeight,
                 uvMatrix = uvMatrix,
+                opacity = 1f,
+                edgeMode = TransformEdgeMode.TRANSPARENT.ordinal,
             )
             // 4) Release the uncropped intermediate and adopt the fitted frame.
             pool.release(out)
@@ -498,7 +517,12 @@ class DagRenderExecutor(
     private fun execGroupOutput(ctx: NodePassContext): Boolean {
         if (ctx.currentFramebuffer != 0) {
             val resolved =
-                ClipTransformMath.resolveTransform(ctx.clipTransform, ctx.overrides, ctx.activeClipId)
+                ClipTransformMath.resolveTransform(
+                    ctx.clipTransform,
+                    ctx.overrides,
+                    ctx.activeClipId,
+                    ctx.clipLocalPtsUs,
+                )
             if (!ClipTransformMath.isIdentity(resolved) && !kernelInit.isFailed("clipTransform")) {
                 val out = pool.acquire(ctx.roiWidth, ctx.roiHeight) ?: return false
                 clipTransformKernel.draw(
@@ -514,6 +538,8 @@ class DagRenderExecutor(
                         tileScaleX = if (ctx.scaleX > 0f) ctx.scaleX else 1f,
                         tileScaleY = if (ctx.scaleY > 0f) ctx.scaleY else 1f,
                     ),
+                    opacity = resolved.opacity,
+                    edgeMode = resolved.edgeMode,
                 )
                 adoptOutput(ctx, out)
                 checkGl("clip-transform")
@@ -1227,17 +1253,97 @@ class DagRenderExecutor(
                 tileScaleY = 1f,
             )
         } else {
-            composite.render(
-                baseTexture = ctx.currentTexture,
-                overlayTexture = overlay.textureId,
-                outputFramebuffer = out.framebufferId,
-                width = ctx.roiWidth,
-                height = ctx.roiHeight,
-                opacity = ctx.param(ctx.pass.nodeId, "opacity", 1f),
-                overlayExternal = overlay.isExternal,
-                overlayMatrix = overlay.textureMatrix(),
-                blendMode = ctx.param(ctx.pass.nodeId, "blendMode", 0f).toInt(),
-            )
+            val resolvedOverlay =
+                ClipTransformMath.resolveTransform(
+                    ctx.overlayClipTransform,
+                    ctx.overrides,
+                    ctx.overlayClipId,
+                    ctx.overlayClipLocalPtsUs,
+                )
+            val nodeOpacity = ctx.param(ctx.pass.nodeId, "opacity", 1f).coerceIn(0f, 1f)
+            val blendMode = ctx.param(ctx.pass.nodeId, "blendMode", 0f).toInt()
+            if (!ClipTransformMath.isIdentity(resolvedOverlay) && !kernelInit.isFailed("clipTransform")) {
+                var rawOverlayFbo: ReferenceCountedFboPool.Handle? = null
+                var transformedOverlayFbo: ReferenceCountedFboPool.Handle? = null
+                try {
+                    val overlay2dTex: Int
+                    if (overlay.isExternal) {
+                        rawOverlayFbo =
+                            pool.acquire(ctx.roiWidth, ctx.roiHeight) ?: run {
+                                pool.release(out)
+                                return false
+                            }
+                        externalPassThrough.render(
+                            inputTexture = overlay.textureId,
+                            outputFramebuffer = rawOverlayFbo!!.framebufferId,
+                            width = ctx.roiWidth,
+                            height = ctx.roiHeight,
+                            tileOffsetX = 0f,
+                            tileOffsetY = 0f,
+                            tileScaleX = 1f,
+                            tileScaleY = 1f,
+                            textureMatrix = overlay.textureMatrix(),
+                        )
+                        overlay2dTex = rawOverlayFbo!!.textureId
+                    } else {
+                        overlay2dTex = overlay.textureId
+                    }
+                    transformedOverlayFbo =
+                        pool.acquire(ctx.roiWidth, ctx.roiHeight) ?: run {
+                            pool.release(out)
+                            return false
+                        }
+                    clipTransformKernel.draw(
+                        sourceTexture = overlay2dTex,
+                        outputFramebuffer = transformedOverlayFbo!!.framebufferId,
+                        width = ctx.roiWidth,
+                        height = ctx.roiHeight,
+                        uvMatrix =
+                            ClipTransformMath.buildUvMatrix(
+                                resolvedOverlay,
+                                aspectRatio =
+                                    ctx.viewportWidth.toFloat() / ctx.viewportHeight.toFloat().coerceAtLeast(1f),
+                                tileOffsetX = ctx.offsetX,
+                                tileOffsetY = ctx.offsetY,
+                                tileScaleX = if (ctx.scaleX > 0f) ctx.scaleX else 1f,
+                                tileScaleY = if (ctx.scaleY > 0f) ctx.scaleY else 1f,
+                                sourceIsFullFrame = true,
+                            ),
+                        opacity = resolvedOverlay.opacity,
+                        edgeMode = resolvedOverlay.edgeMode,
+                    )
+                    rawOverlayFbo?.let(pool::release)
+                    rawOverlayFbo = null
+                    composite.render(
+                        baseTexture = ctx.currentTexture,
+                        overlayTexture = transformedOverlayFbo!!.textureId,
+                        outputFramebuffer = out.framebufferId,
+                        width = ctx.roiWidth,
+                        height = ctx.roiHeight,
+                        opacity = nodeOpacity,
+                        overlayExternal = false,
+                        overlayMatrix = null,
+                        blendMode = blendMode,
+                        overlayPremultiplied = true,
+                    )
+                } finally {
+                    rawOverlayFbo?.let(pool::release)
+                    transformedOverlayFbo?.let(pool::release)
+                }
+            } else {
+                composite.render(
+                    baseTexture = ctx.currentTexture,
+                    overlayTexture = overlay.textureId,
+                    outputFramebuffer = out.framebufferId,
+                    width = ctx.roiWidth,
+                    height = ctx.roiHeight,
+                    opacity = nodeOpacity,
+                    overlayExternal = overlay.isExternal,
+                    overlayMatrix = overlay.textureMatrix(),
+                    blendMode = blendMode,
+                    overlayPremultiplied = false,
+                )
+            }
         }
         adoptOutput(ctx, out)
         checkGl("composite")
@@ -1256,12 +1362,30 @@ class DagRenderExecutor(
         if (target != null) {
             val secondId = (node?.inputs?.get("booleanOtherPolygonId") as? NodeInput.Literal)?.value
             val second = secondId?.let { ctx.polygons[it] }
+            val mode =
+                when (node?.modeId) {
+                    "mask" -> 1
+                    "stroke" -> 2
+                    else -> 0
+                }
+            val invert = ctx.param(ctx.pass.nodeId, "invert", 0f) >= 0.5f
+            val feather = ctx.param(ctx.pass.nodeId, "feather", target.feather)
+            val strokeWidth = ctx.param(ctx.pass.nodeId, "strokeWidth", 0.01f)
             polygonSdf.draw(
                 shape = target,
                 second = second,
                 width = ctx.roiWidth,
                 height = ctx.roiHeight,
                 outputFramebuffer = out.framebufferId,
+                sourceTexture = ctx.currentTexture,
+                mode = mode,
+                invert = invert,
+                featherOverride = feather,
+                strokeWidth = strokeWidth,
+                tileOffsetX = ctx.offsetX,
+                tileOffsetY = ctx.offsetY,
+                tileScaleX = if (ctx.scaleX > 0f) ctx.scaleX else 1f,
+                tileScaleY = if (ctx.scaleY > 0f) ctx.scaleY else 1f,
             )
         } else {
             // no polygon: pass through input
@@ -1309,23 +1433,50 @@ class DagRenderExecutor(
             val orient = ctx.param(ctx.pass.nodeId, "orientToPath", 0f) >= 0.5f
             val rotOffset = ctx.param(ctx.pass.nodeId, "rotationOffset", 0f)
             val loopMode = ctx.param(ctx.pass.nodeId, "loopMode", 0f).toInt()
-            FollowPathEvaluator.evaluate(
-                table = table,
-                progress = progress,
-                orientToPath = orient,
-                rotationOffsetDegrees = rotOffset,
-                loopMode = loopMode,
-            )
-            passThrough.render(
-                inputTexture = ctx.currentTexture,
-                outputFramebuffer = out.framebufferId,
-                width = ctx.roiWidth,
-                height = ctx.roiHeight,
-                tileOffsetX = 0f,
-                tileOffsetY = 0f,
-                tileScaleX = 1f,
-                tileScaleY = 1f,
-            )
+            val fp =
+                FollowPathEvaluator.evaluate(
+                    table = table,
+                    progress = progress,
+                    orientToPath = orient,
+                    rotationOffsetDegrees = rotOffset,
+                    loopMode = loopMode,
+                )
+            if (!kernelInit.isFailed("clipTransform")) {
+                val pathTransform =
+                    ResolvedClipTransform(
+                        posX = fp.x - 0.5f,
+                        posY = 0.5f - fp.y,
+                        rotationZDeg = fp.rotationDegrees,
+                    )
+                clipTransformKernel.draw(
+                    sourceTexture = ctx.currentTexture,
+                    outputFramebuffer = out.framebufferId,
+                    width = ctx.roiWidth,
+                    height = ctx.roiHeight,
+                    uvMatrix =
+                        ClipTransformMath.buildUvMatrix(
+                            pathTransform,
+                            aspectRatio = ctx.viewportWidth.toFloat() / ctx.viewportHeight.toFloat().coerceAtLeast(1f),
+                            tileOffsetX = ctx.offsetX,
+                            tileOffsetY = ctx.offsetY,
+                            tileScaleX = if (ctx.scaleX > 0f) ctx.scaleX else 1f,
+                            tileScaleY = if (ctx.scaleY > 0f) ctx.scaleY else 1f,
+                        ),
+                    opacity = 1f,
+                    edgeMode = TransformEdgeMode.TRANSPARENT.ordinal,
+                )
+            } else {
+                passThrough.render(
+                    inputTexture = ctx.currentTexture,
+                    outputFramebuffer = out.framebufferId,
+                    width = ctx.roiWidth,
+                    height = ctx.roiHeight,
+                    tileOffsetX = 0f,
+                    tileOffsetY = 0f,
+                    tileScaleX = 1f,
+                    tileScaleY = 1f,
+                )
+            }
         } else {
             passThrough.render(
                 inputTexture = ctx.currentTexture,

@@ -390,12 +390,20 @@ fun KinetixStudioApp(
     val overlayClipState =
         remember(timelineProject) {
             derivedStateOf {
-                val v2OverlayTrack =
-                    timelineProject.tracks.firstOrNull { it.name == "V2" && it.type == "VIDEO" }
-                v2OverlayTrack?.clips?.firstOrNull {
-                    playheadUsState.longValue >= it.startUs &&
-                        playheadUsState.longValue < it.startUs + it.durationUs
-                }
+                val playheadUs = playheadUsState.longValue
+                val overlayClips =
+                    timelineProject.tracks
+                        .filter { it.type == "VIDEO" && it.name != "V1" }
+                        .flatMap { it.clips }
+                val covering =
+                    overlayClips.filter {
+                        playheadUs >= it.startUs && playheadUs < it.startUs + it.durationUs
+                    }
+                covering.lastOrNull { !it.assetId.isNullOrBlank() }
+                    ?: covering.lastOrNull()
+                    ?: holder.selectedClipIdState.value?.let { selectedId ->
+                        overlayClips.firstOrNull { it.id == selectedId }
+                    }
             }
         }
     val overlaySourcePathState =
@@ -805,6 +813,12 @@ fun KinetixStudioApp(
                         .background(ObsidianCanvas)
                         .onGloballyPositioned { rootCoordsHolder[0] = it },
             ) {
+                val studioLayoutModeState =
+                    remember {
+                        mutableStateOf(
+                            classifyStudioLayout(configuration.screenWidthDp, configuration.screenHeightDp),
+                        )
+                    }
                 BoxWithConstraints(
                     modifier =
                         Modifier
@@ -823,6 +837,7 @@ fun KinetixStudioApp(
                             ),
                 ) {
                     val studioLayoutMode = classifyStudioLayout(maxWidth.value.toInt(), maxHeight.value.toInt())
+                    SideEffect { studioLayoutModeState.value = studioLayoutMode }
                     val studioMetrics = studioLayoutMetrics(studioLayoutMode, maxHeight.value.toInt())
                     val compactChrome = studioMetrics.compactChrome
                     val minTouchTarget = studioMetrics.minTouchTarget
@@ -837,6 +852,8 @@ fun KinetixStudioApp(
                     }
                     StudioShellRouter(
                         layoutMode = studioLayoutMode,
+                        showLandscapeFxDrawer = holder.showLandscapeFxDrawerState.value,
+                        onShowLandscapeFxDrawerChange = { holder.showLandscapeFxDrawerState.value = it },
                         heightDp = maxHeight.value.toInt(),
                         focusMode = focusMode,
                         onToggleFocusMode = onToggleFocusMode,
@@ -862,6 +879,7 @@ fun KinetixStudioApp(
                                         onToggleFocusMode = onToggleFocusMode,
                                         playheadUsProvider = playheadUsProvider,
                                         audioPositionUsProvider = audioPositionUsProvider,
+                                        layoutMode = studioLayoutMode,
                                     )
                                 }
                             } else {
@@ -877,6 +895,7 @@ fun KinetixStudioApp(
                                     onToggleFocusMode = onToggleFocusMode,
                                     playheadUsProvider = playheadUsProvider,
                                     audioPositionUsProvider = audioPositionUsProvider,
+                                    layoutMode = studioLayoutMode,
                                 )
                             }
                         },
@@ -1005,6 +1024,7 @@ fun KinetixStudioApp(
                         renderView?.setSourcePath(null)
                     },
                     activeClipIdProvider = { activeClipProvider()?.clipId },
+                    layoutMode = studioLayoutModeState.value,
                 )
 
                 StudioDialogHost(

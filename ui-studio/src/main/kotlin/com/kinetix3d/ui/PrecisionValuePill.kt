@@ -28,10 +28,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.kinetix3d.ui.theme.InkPrimary
 import com.kinetix3d.ui.theme.InkSecondary
 import com.kinetix3d.ui.theme.KinetixCyan
@@ -66,6 +69,7 @@ fun PrecisionValuePill(
     onTextInputOrModalActiveChange: (Boolean) -> Unit = {},
     onCommit: (String) -> Unit = {},
     minTouchTarget: Dp = PRECISION_PILL_MIN_TOUCH_TARGET,
+    compactStacked: Boolean = false,
 ) {
     var open by remember { mutableStateOf(false) }
     var draft by remember(valueText) { mutableStateOf(sanitizeNumeric(valueText)) }
@@ -77,27 +81,69 @@ fun PrecisionValuePill(
     }
 
     // pill
-    Row(
-        modifier =
-            modifier
-                .defaultMinSize(minWidth = minTouchTarget, minHeight = minTouchTarget)
-                .background(ObsidianCard, RoundedCornerShape(8.dp))
-                .border(1.dp, ObsidianHairline, RoundedCornerShape(8.dp))
-                .clickable(role = Role.Button) {
-                    draft = sanitizeNumeric(valueText)
-                    open = true
-                    emitActive(true)
-                }.padding(horizontal = 10.dp, vertical = 6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
-        Text(text = label, color = InkSecondary, style = KinetixTimecodeStyle.copy(color = InkSecondary), maxLines = 1)
-        Text(
-            text = valueText,
-            color = InkPrimary,
-            style = KinetixTimecodeStyle,
-            maxLines = 1,
-        )
+    if (compactStacked) {
+        Column(
+            modifier =
+                modifier
+                    .defaultMinSize(minWidth = minTouchTarget, minHeight = minTouchTarget)
+                    .background(ObsidianCard, RoundedCornerShape(8.dp))
+                    .border(1.dp, ObsidianHairline, RoundedCornerShape(8.dp))
+                    .clickable(role = Role.Button) {
+                        draft = sanitizeNumeric(valueText)
+                        open = true
+                        emitActive(true)
+                    }.padding(horizontal = 6.dp, vertical = 4.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Text(
+                text = label,
+                color = InkSecondary,
+                style = KinetixTimecodeStyle.copy(color = InkSecondary, fontSize = 10.sp),
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Clip,
+            )
+            Text(
+                text = valueText,
+                color = InkPrimary,
+                style = KinetixTimecodeStyle.copy(fontFeatureSettings = "tnum", fontSize = 11.sp),
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Clip,
+            )
+        }
+    } else {
+        Row(
+            modifier =
+                modifier
+                    .defaultMinSize(minWidth = minTouchTarget, minHeight = minTouchTarget)
+                    .background(ObsidianCard, RoundedCornerShape(8.dp))
+                    .border(1.dp, ObsidianHairline, RoundedCornerShape(8.dp))
+                    .clickable(role = Role.Button) {
+                        draft = sanitizeNumeric(valueText)
+                        open = true
+                        emitActive(true)
+                    }.padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Text(
+                text = label,
+                color = InkSecondary,
+                style = KinetixTimecodeStyle.copy(color = InkSecondary),
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Clip,
+            )
+            Text(
+                text = valueText,
+                color = InkPrimary,
+                style = KinetixTimecodeStyle,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Clip,
+            )
+        }
     }
 
     if (open) {

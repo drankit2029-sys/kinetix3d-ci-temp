@@ -325,6 +325,8 @@ fun TimelinePanel(
     /** TASK-008A §3: contextual deck openers for the selected clip (null = hidden). */
     onOpenTransform: (() -> Unit)? = null,
     onOpenCurve: (() -> Unit)? = null,
+    onOpenMask: (() -> Unit)? = null,
+    layoutMode: StudioLayoutMode = StudioLayoutMode.COMPACT_PORTRAIT,
     /** TASK-008A §4: appends a V<n>/A<n> track (null = +V/+A buttons hidden). */
     onAddTrack: ((TrackType) -> Unit)? = null,
     rippleMode: Boolean = false,
@@ -1138,6 +1140,33 @@ fun TimelinePanel(
                                     CompactPill("Split") { onSplitClip(selectedClip.id) }
                                     CompactPill("Delete") { onDeleteClip(selectedClip.id) }
                                     if (selectedClip.isVideo) {
+                                        if (onOpenTransform != null) CompactPill("Transform") { onOpenTransform() }
+                                        if (onOpenCurve != null) CompactPill("Curve") { onOpenCurve() }
+                                        if (onOpenMask != null) {
+                                            Box(
+                                                modifier =
+                                                    Modifier
+                                                        .height(32.dp)
+                                                        .clip(RoundedCornerShape(999.dp))
+                                                        .background(Color(0xFF171C25), RoundedCornerShape(999.dp))
+                                                        .border(1.dp, ObsidianHairline, RoundedCornerShape(999.dp))
+                                                        .semantics { contentDescription = "Timeline Mask" }
+                                                        .clickable { onOpenMask() }
+                                                        .padding(horizontal = 10.dp),
+                                                contentAlignment = Alignment.Center,
+                                            ) {
+                                                Text(
+                                                    "Mask",
+                                                    color = InkPrimary,
+                                                    fontSize = 11.sp,
+                                                    maxLines = 1,
+                                                    softWrap = false,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                            }
+                                        }
+                                    }
+                                    if (selectedClip.isVideo) {
                                         // TASK-009A §1.4: unambiguous vs. the "Audio" EQ dock button.
                                         CompactPill(
                                             label =
@@ -1286,11 +1315,12 @@ fun TimelinePanel(
                             label: String,
                             icon: androidx.compose.ui.graphics.vector.ImageVector,
                             enabled: Boolean = true,
+                            modifier: Modifier = Modifier,
                             onClick: () -> Unit,
                         ) {
                             Row(
                                 modifier =
-                                    Modifier
+                                    modifier
                                         .heightIn(min = minTouchTarget.coerceAtLeast(44.dp))
                                         .background(Color(0xFF171C25), RoundedCornerShape(999.dp))
                                         .border(1.dp, ObsidianHairline, RoundedCornerShape(999.dp))
@@ -1327,6 +1357,16 @@ fun TimelinePanel(
                         }
                         ActionPill("Split", StudioIcons.Scissors) { onSplitClip(selectedClip.id) }
                         ActionPill("Delete", StudioIcons.Delete) { onDeleteClip(selectedClip.id) }
+                        if (selectedClip.isVideo && onOpenMask != null) {
+                            ActionPill(
+                                "Mask",
+                                StudioIcons.Layers,
+                                modifier =
+                                    Modifier.semantics {
+                                        contentDescription = "Timeline Mask"
+                                    },
+                            ) { onOpenMask() }
+                        }
                         if (selectedClip.isVideo) {
                             // TASK-009A §1.4: unified Extract Audio pill replaces legacy Detach.
                             ActionPill(

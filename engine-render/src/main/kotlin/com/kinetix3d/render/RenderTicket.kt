@@ -31,4 +31,8 @@ data class RenderTicket(
     val clipTransform: TransformBlock = TransformBlock(),
     /** Active video clip id matching transient override target ids ("" by default). */
     val activeClipId: String = "",
+    val clipLocalPtsUs: Long = ptsUs,
+    val overlayClipTransform: TransformBlock = TransformBlock(),
+    val overlayClipId: String = "",
+    val overlayClipLocalPtsUs: Long = overlayPtsUs,
 )

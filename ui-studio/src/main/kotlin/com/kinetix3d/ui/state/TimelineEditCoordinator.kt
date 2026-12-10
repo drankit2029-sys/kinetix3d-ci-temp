@@ -6,6 +6,7 @@
 
 package com.kinetix3d.ui.state
 
+import android.util.Log
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.mutableStateListOf
@@ -14,17 +15,24 @@ import com.kinetix3d.model.AssetKind
 import com.kinetix3d.model.ClipNode
 import com.kinetix3d.model.CopiedFxStack
 import com.kinetix3d.model.ExtractedAudioProjectHelper
+import com.kinetix3d.model.GraphNode
 import com.kinetix3d.model.KeyframeCurve
 import com.kinetix3d.model.MediaAssetDescriptor
 import com.kinetix3d.model.NodeGraph
+import com.kinetix3d.model.NodeInput
+import com.kinetix3d.model.NodeSchemaIds
+import com.kinetix3d.model.ParamChannel
+import com.kinetix3d.model.PolygonShape
 import com.kinetix3d.model.ProjectEditor
 import com.kinetix3d.model.ProjectState
 import com.kinetix3d.model.StudioClipboardHelper
 import com.kinetix3d.model.TrackType
 import com.kinetix3d.model.TransformBlock
+import com.kinetix3d.model.TransformEdgeMode
 import com.kinetix3d.model.TransientOverrideMap
 import com.kinetix3d.render.ClipTransformMath
 import com.kinetix3d.ui.CurveGraphBinding
+import kotlinx.collections.immutable.persistentMapOf
 
 @Stable
 class TimelineEditCoordinator(
@@ -216,11 +224,18 @@ class TimelineEditCoordinator(
     fun updateClipTransform(
         clipId: String,
         committed: TransientOverrideMap,
+        clipLocalTimeUs: Long = 0L,
     ) {
         if (clipId.isEmpty() || committed.isEmpty) return
         val composition = demoState.activeComposition()
         val clip = composition.clips[clipId] ?: return
-        val updatedTransform = ClipTransformMath.applyCommittedOverrides(clip.transform, committed, clipId)
+        val updatedTransform =
+            ClipTransformMath.applyCommittedOverrides(
+                clip.transform,
+                committed,
+                clipId,
+                clipLocalTimeUs,
+            )
         val updatedComposition =
             composition.copy(clips = composition.clips.putting(clipId, clip.copy(transform = updatedTransform)))
         val updated =
@@ -229,6 +244,217 @@ class TimelineEditCoordinator(
             )
         applyEdit(updated)
         onPersist(updated, "clip transform saved")
+        runCatching { Log.i("KinetixWorkflow", "event=transform_commit clipId=$clipId") }
+    }
+
+    fun updateClipTransformCurve(
+        clipId: String,
+        channelKey: String,
+        curve: KeyframeCurve<Float>,
+    ) {
+        if (clipId.isEmpty()) return
+        val updated = CurveGraphBinding.commitTransformCurve(demoState, clipId, channelKey, curve)
+        if (updated == demoState) return
+        applyEdit(updated)
+        onPersist(updated, "transform curve saved")
+    }
+
+    fun toggleTransformKeyframe(
+        clipId: String,
+        channelKey: String,
+        timeUs: Long,
+        value: Float,
+        clipDurationUs: Long,
+    ) {
+        val composition = demoState.activeComposition()
+        val clip = composition.clips[clipId] ?: return
+        val existing = clip.transform.curves[channelKey]
+        val baseCurve =
+            existing
+                ?: KeyframeCurve(
+                    listOf(
+                        com.kinetix3d.model.Keyframe(0L, value, com.kinetix3d.model.Easing.Linear),
+                        com.kinetix3d.model.Keyframe(
+                            clipDurationUs.coerceAtLeast(1_000_000L),
+                            value,
+                            com.kinetix3d.model.Easing.Linear,
+                        ),
+                    ),
+                )
+        val nearIdx =
+            com.kinetix3d.ui.GraphEditorMath
+                .hasKeyframeNear(baseCurve, timeUs)
+        val updatedCurve =
+            if (nearIdx >= 0 && baseCurve.keyframes.size > 1) {
+                com.kinetix3d.ui.GraphEditorMath
+                    .deleteKeyframeAt(baseCurve, nearIdx)
+            } else {
+                com.kinetix3d.ui.GraphEditorMath
+                    .addOrUpdateKeyframe(baseCurve, timeUs, value, clipDurationUs)
+            }
+        updateClipTransformCurve(clipId, channelKey, updatedCurve)
+    }
+
+    fun toggleTransformFlip(
+        clipId: String,
+        horizontal: Boolean,
+    ) {
+        if (clipId.isEmpty()) return
+        val updated =
+            ProjectEditor.updateClipTransform(demoState, clipId) { tb ->
+                if (horizontal) tb.copy(flipH = !tb.flipH) else tb.copy(flipV = !tb.flipV)
+            }
+        if (updated == demoState) return
+        applyEdit(updated)
+        onPersist(updated, "flip saved")
+        runCatching { Log.i("KinetixWorkflow", "event=transform_commit clipId=$clipId") }
+    }
+
+    fun cycleTransformEdgeMode(clipId: String) {
+        if (clipId.isEmpty()) return
+        val clip = demoState.activeComposition().clips[clipId] ?: return
+        val modes = TransformEdgeMode.entries
+        val next = modes[(clip.transform.edgeMode.ordinal + 1) % modes.size]
+        val updated = ProjectEditor.updateClipTransform(demoState, clipId) { it.copy(edgeMode = next) }
+        if (updated == demoState) return
+        applyEdit(updated)
+        onPersist(updated, "edge mode saved")
+        runCatching { Log.i("KinetixWorkflow", "event=transform_commit clipId=$clipId") }
+    }
+
+    fun applyClipMaskPreset(
+        clipId: String,
+        shape: PolygonShape,
+        modeId: String = "mask",
+        feather: Float = shape.feather,
+        invert: Boolean = false,
+    ) {
+        val shaped = shape.copy(feather = feather.coerceAtLeast(0f))
+        commitPolygonInternal(clipId, shaped, modeId, invert, "preset")
+    }
+
+    fun commitPolygonContour(
+        clipId: String,
+        shape: PolygonShape,
+    ): Boolean {
+        if (shape.vertices.size < 2) return false
+        if (shape.closed && shape.vertices.size < 3) return false
+        // delegate with mode from existing polygon node if present else mask
+        val existingNode =
+            demoState.activeComposition().clips[clipId]?.nodeGraph?.nodes?.values?.firstOrNull {
+                it.schemaId ==
+                    "kinetix.polygon"
+            }
+        val modeId = existingNode?.modeId ?: "mask"
+        val invertExisting = existingNode?.params?.get("invert")?.value ?: 0f
+        return commitPolygonInternal(clipId, shape, modeId, invertExisting >= 0.5f, "pen")
+    }
+
+    fun clearClipMask(clipId: String) {
+        val composition = demoState.activeComposition()
+        val clip = composition.clips[clipId] ?: return
+        // Remove polygon shape(s) referenced by clip's polygon node and remove node, rewiring output to input/upstream
+        val polygonNode =
+            clip.nodeGraph.nodes.values
+                .firstOrNull { it.schemaId == "kinetix.polygon" } ?: run {
+                // still clear any polygons if node absent? no-op
+                return
+            }
+        val targetId = (polygonNode.inputs["targetPolygonId"] as? NodeInput.Literal)?.value
+        val newPolygons = if (targetId != null) composition.polygons.remove(targetId) else composition.polygons
+        val upstream = (polygonNode.inputs["clipSource"] as? NodeInput.FromNode)?.nodeId ?: NodeSchemaIds.GROUP_INPUT
+        var newNodes = clip.nodeGraph.nodes.remove(polygonNode.nodeId)
+        val output = newNodes[NodeSchemaIds.GROUP_OUTPUT]
+        if (output != null) {
+            newNodes =
+                newNodes.putting(
+                    output.nodeId,
+                    output.copy(
+                        inputs =
+                            persistentMapOf("clipSource" to NodeInput.FromNode(upstream)),
+                    ),
+                )
+        }
+        val updatedClip = clip.copy(nodeGraph = clip.nodeGraph.copy(nodes = newNodes))
+        val updatedComp =
+            composition.copy(
+                clips = composition.clips.putting(clipId, updatedClip),
+                polygons = newPolygons,
+            )
+        val updated =
+            demoState.copy(
+                compositions = demoState.compositions.putting(composition.compositionId, updatedComp),
+            )
+        applyEdit(updated)
+        onPersist(updated, "mask cleared")
+        runCatching { Log.i("KinetixWorkflow", "event=mask_commit clipId=$clipId action=clear") }
+    }
+
+    private fun commitPolygonInternal(
+        clipId: String,
+        shape: PolygonShape,
+        modeId: String,
+        invert: Boolean,
+        action: String,
+    ): Boolean {
+        val composition = demoState.activeComposition()
+        val clip = composition.clips[clipId] ?: return false
+        val nodeId = "mask-${shape.polygonId}"
+        val existingPolygonNode =
+            clip.nodeGraph.nodes.values
+                .firstOrNull { it.schemaId == "kinetix.polygon" }
+        val effectiveNodeId = existingPolygonNode?.nodeId ?: nodeId
+        val upstream =
+            (existingPolygonNode?.inputs?.get("clipSource") as? NodeInput.FromNode)?.nodeId
+                ?: run {
+                    // find node feeding output
+                    val out = clip.nodeGraph.nodes[NodeSchemaIds.GROUP_OUTPUT]
+                    ((out?.inputs?.get("clipSource")) as? NodeInput.FromNode)?.nodeId ?: NodeSchemaIds.GROUP_INPUT
+                }
+        val polygonNode =
+            GraphNode(
+                nodeId = effectiveNodeId,
+                schemaId = "kinetix.polygon",
+                inputs =
+                    persistentMapOf(
+                        "clipSource" to NodeInput.FromNode(upstream),
+                        "targetPolygonId" to NodeInput.Literal(shape.polygonId),
+                    ),
+                modeId = modeId,
+                params =
+                    persistentMapOf(
+                        "feather" to ParamChannel.constant(shape.feather.coerceAtLeast(0f)),
+                        "invert" to ParamChannel.constant(if (invert) 1f else 0f),
+                        "strokeWidth" to ParamChannel.constant(0.01f),
+                    ),
+            )
+        var newNodes = clip.nodeGraph.nodes.putting(effectiveNodeId, polygonNode)
+        val output = clip.nodeGraph.nodes[NodeSchemaIds.GROUP_OUTPUT]
+        if (output != null) {
+            newNodes =
+                newNodes.putting(
+                    output.nodeId,
+                    output.copy(
+                        inputs =
+                            persistentMapOf("clipSource" to NodeInput.FromNode(effectiveNodeId)),
+                    ),
+                )
+        }
+        val updatedClip = clip.copy(nodeGraph = clip.nodeGraph.copy(nodes = newNodes))
+        val updatedComp =
+            composition.copy(
+                clips = composition.clips.putting(clipId, updatedClip),
+                polygons = composition.polygons.putting(shape.polygonId, shape),
+            )
+        val updated =
+            demoState.copy(
+                compositions = demoState.compositions.putting(composition.compositionId, updatedComp),
+            )
+        if (updated == demoState) return false
+        applyEdit(updated)
+        onPersist(updated, "mask saved")
+        runCatching { Log.i("KinetixWorkflow", "event=mask_commit clipId=$clipId action=$action") }
+        return true
     }
 
     /**

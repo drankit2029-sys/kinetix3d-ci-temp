@@ -172,3 +172,128 @@ class GraphEditorMathTest {
         assertTrue(settle in 0.05f..8f)
     }
 }
+
+class GraphEditorMathP0BTest {
+    @org.junit.Test fun bezierHandlesAnchorAndSnap() {
+        val bez =
+            com.kinetix3d.model.Easing
+                .CubicBezier(0.25f, 0.1f, 0.75f, 1f)
+        val h = GraphEditorMath.computeBezierHandles(0f, 100f, 200f, 100f, bez, 200f)
+        org.junit.Assert.assertEquals(50f, h.outX, 0.001f)
+        org.junit.Assert.assertEquals(150f, h.inX, 0.001f)
+        // flat segment: segDy = -50, outY = 100 + 0.1*-50=95
+        org.junit.Assert.assertEquals(95f, h.outY, 0.001f)
+        val (updated, snapped) = GraphEditorMath.bezierFromHandleDrag(0f, 100f, 200f, 0f, 100f, 100f, true, bez, 200f)
+        org.junit.Assert.assertTrue(snapped)
+        org.junit.Assert.assertEquals(0.5f, updated.x1, 0.001f)
+        org.junit.Assert.assertEquals(0f, updated.y1, 0.001f)
+    }
+
+    @org.junit.Test fun crudRetimingAndFuzz() {
+        var curve =
+            com.kinetix3d.model.KeyframeCurve(
+                listOf(com.kinetix3d.model.Keyframe(0L, 0f), com.kinetix3d.model.Keyframe(2_000_000L, 1f)),
+            )
+        curve = GraphEditorMath.addOrUpdateKeyframe(curve, 1_000_000L, 0.5f, 2_000_000L)
+        org.junit.Assert.assertEquals(3, curve.keyframes.size)
+        curve = GraphEditorMath.retimeAndSetKeyframe(curve, 1, 500_000L, 0.25f, 2_000_000L)
+        org.junit.Assert.assertEquals(500_000L, curve.keyframes[1].timeUs)
+        curve = GraphEditorMath.deleteKeyframeAt(curve, 1)
+        org.junit.Assert.assertEquals(2, curve.keyframes.size)
+        org.junit.Assert.assertEquals(0L, GraphEditorMath.prevKeyframeTimeUs(curve, 1_000_000L))
+        org.junit.Assert.assertEquals(2_000_000L, GraphEditorMath.nextKeyframeTimeUs(curve, 1_000_000L))
+        val rnd = kotlin.random.Random(42)
+        repeat(200) {
+            when (rnd.nextInt(5)) {
+                0 -> {
+                    curve =
+                        GraphEditorMath.addOrUpdateKeyframe(
+                            curve,
+                            rnd.nextLong(0L, 2_000_001L),
+                            rnd.nextFloat(),
+                            2_000_000L,
+                        )
+                }
+
+                1 -> {
+                    val i = rnd.nextInt(curve.keyframes.size)
+                    curve =
+                        GraphEditorMath.retimeAndSetKeyframe(
+                            curve,
+                            i,
+                            rnd.nextLong(0L, 2_000_001L),
+                            rnd.nextFloat(),
+                            2_000_000L,
+                        )
+                }
+
+                2 -> {
+                    curve = GraphEditorMath.deleteKeyframeAt(curve, rnd.nextInt(curve.keyframes.size))
+                }
+
+                3 -> {
+                    curve =
+                        CurveGraphBinding.applyEasingToSegment(
+                            curve,
+                            rnd.nextInt((curve.keyframes.size - 1).coerceAtLeast(1)),
+                            if (rnd.nextBoolean()) {
+                                com.kinetix3d.model.Easing.Linear
+                            } else {
+                                com.kinetix3d.model.Easing
+                                    .CubicBezier(
+                                        0.2f,
+                                        0.5f,
+                                        0.5f,
+                                        1f,
+                                    )
+                            },
+                        )
+                }
+
+                else -> {
+                    if (curve.keyframes.size >= 2) {
+                        val seg = rnd.nextInt(curve.keyframes.size - 1)
+                        val bez =
+                            curve.segmentEasing(seg) as? com.kinetix3d.model.Easing.CubicBezier
+                                ?: com.kinetix3d.model.Easing
+                                    .CubicBezier()
+                        val (nb, _) =
+                            GraphEditorMath.bezierFromHandleDrag(
+                                0f,
+                                0f,
+                                100f,
+                                50f,
+                                rnd.nextFloat() * 100f,
+                                rnd.nextFloat() * 50f,
+                                true,
+                                bez,
+                                100f,
+                            )
+                        curve = CurveGraphBinding.applyEasingToSegment(curve, seg, nb)
+                    }
+                }
+            }
+            org.junit.Assert.assertTrue(curve.keyframes.size >= 1)
+            org.junit.Assert.assertTrue(curve.keyframes.zipWithNext().all { it.second.timeUs > it.first.timeUs })
+            org.junit.Assert.assertTrue(curve.keyframes.all { it.value.isFinite() })
+        }
+    }
+
+    @org.junit.Test fun dynamicRangeExpands() {
+        val curve =
+            com.kinetix3d.model.KeyframeCurve(
+                listOf(com.kinetix3d.model.Keyframe(0L, -2f), com.kinetix3d.model.Keyframe(1_000_000L, 3f)),
+            )
+        val (minV, maxV) = GraphEditorMath.computeDynamicYRange(curve, CurveValueBounds(-1f, 1f), GraphEditorMode.VALUE)
+        org.junit.Assert.assertTrue(minV < -1f)
+        org.junit.Assert.assertTrue(maxV > 1f)
+        val (vmin, vmax) =
+            GraphEditorMath.computeDynamicYRange(
+                curve,
+                CurveValueBounds(-1f, 1f),
+                GraphEditorMode.VELOCITY,
+            )
+        org.junit.Assert.assertEquals(0f, vmin, 0.001f)
+        org.junit.Assert.assertTrue(vmax >= 4f)
+    }
+}

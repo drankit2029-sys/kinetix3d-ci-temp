@@ -6,10 +6,19 @@
 
 package com.kinetix3d.render
 
+import com.kinetix3d.evaluator.KeyframeEvaluator
+import com.kinetix3d.model.ClipNode
+import com.kinetix3d.model.CompositionGraph
+import com.kinetix3d.model.Easing
+import com.kinetix3d.model.Keyframe
+import com.kinetix3d.model.KeyframeCurve
 import com.kinetix3d.model.Quaternion
+import com.kinetix3d.model.TrackType
 import com.kinetix3d.model.TransformBlock
+import com.kinetix3d.model.TransformEdgeMode
 import com.kinetix3d.model.TransientOverrideMap
 import com.kinetix3d.model.Vec3
+import com.kinetix3d.model.VideoClipPayload
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
@@ -24,22 +33,86 @@ data class ResolvedClipTransform(
     val rotationZDeg: Float = 0f,
     val anchorX: Float = 0f,
     val anchorY: Float = 0f,
+    val opacity: Float = 1f,
+    val flipH: Boolean = false,
+    val flipV: Boolean = false,
+    val edgeMode: Int = 0, // TransformEdgeMode.ordinal: 0=TRANSPARENT, 1=CLAMP, 2=MIRROR, 3=REPEAT
 )
+
+object TransformCurveKeys {
+    const val POS_X = "posX"
+    const val POS_Y = "posY"
+    const val SCALE_X = "scaleX"
+    const val SCALE_Y = "scaleY"
+    const val ROTATION_DEG = "rotationDeg"
+    const val ANCHOR_X = "anchorX"
+    const val ANCHOR_Y = "anchorY"
+    const val OPACITY = "opacity"
+    val ALL = listOf(POS_X, POS_Y, SCALE_X, SCALE_Y, ROTATION_DEG, ANCHOR_X, ANCHOR_Y, OPACITY)
+
+    fun toOverridePropertyPath(key: String): String? =
+        when (key) {
+            POS_X -> ClipTransformMath.PROP_POS_X
+            POS_Y -> ClipTransformMath.PROP_POS_Y
+            SCALE_X -> ClipTransformMath.PROP_SCALE_X
+            SCALE_Y -> ClipTransformMath.PROP_SCALE_Y
+            ROTATION_DEG -> ClipTransformMath.PROP_ROTATION_Z
+            ANCHOR_X -> ClipTransformMath.PROP_ANCHOR_X
+            ANCHOR_Y -> ClipTransformMath.PROP_ANCHOR_Y
+            OPACITY -> ClipTransformMath.PROP_OPACITY
+            else -> null
+        }
+}
+
+fun selectOverlayVideoClip(
+    comp: CompositionGraph,
+    playheadUs: Long,
+    selectedClipId: String? = null,
+): ClipNode? {
+    val overlayVideoTrackIds =
+        comp.tracks
+            .filter { it.type == TrackType.VIDEO && it.trackId != "V1" }
+            .map { it.trackId }
+            .toSet()
+    val overlayClips =
+        comp.clips.values.filter { clip ->
+            clip.trackId != "V1" &&
+                (clip.trackId in overlayVideoTrackIds || comp.trackById(clip.trackId)?.type == TrackType.VIDEO)
+        }
+    val covering =
+        overlayClips.filter { c ->
+            playheadUs >= c.timelineInUs && playheadUs < c.timelineInUs + c.durationUs
+        }
+    val coveringVideo =
+        covering.filter { it.payload is VideoClipPayload || it.assetId != null }
+    return coveringVideo.lastOrNull()
+        ?: covering.lastOrNull()
+        ?: selectedClipId?.let { id -> overlayClips.firstOrNull { it.clipId == id } }
+        ?: overlayClips.lastOrNull { it.payload is VideoClipPayload || it.assetId != null }
+        ?: overlayClips.lastOrNull()
+}
 
 object ClipTransformMath {
     const val MIN_SAFE_SCALE: Float = 0.05f
     const val MAX_SAFE_SCALE: Float = 16.0f
 
-    private const val PROP_POS_X = "transform.pos.x"
-    private const val PROP_POS_Y = "transform.pos.y"
-    private const val PROP_POS_Z = "transform.pos.z"
-    private const val PROP_SCALE_X = "transform.scale.x"
-    private const val PROP_SCALE_Y = "transform.scale.y"
-    private const val PROP_SCALE_Z = "transform.scale.z"
-    private const val PROP_ROTATION_Z = "transform.rotation.z"
-    private const val PROP_ANCHOR_X = "transform.anchor.x"
-    private const val PROP_ANCHOR_Y = "transform.anchor.y"
-    private const val PROP_ANCHOR_Z = "transform.anchor.z"
+    const val PROP_POS_X = "transform.pos.x"
+    const val PROP_POS_Y = "transform.pos.y"
+    const val PROP_POS_Z = "transform.pos.z"
+    const val PROP_SCALE_X = "transform.scale.x"
+    const val PROP_SCALE_Y = "transform.scale.y"
+    const val PROP_SCALE_Z = "transform.scale.z"
+    const val PROP_ROTATION_Z = "transform.rotation.z"
+    const val PROP_ANCHOR_X = "transform.anchor.x"
+    const val PROP_ANCHOR_Y = "transform.anchor.y"
+    const val PROP_ANCHOR_Z = "transform.anchor.z"
+    const val PROP_OPACITY = "transform.opacity"
+
+    fun selectOverlayVideoClip(
+        comp: CompositionGraph,
+        playheadUs: Long,
+        selectedClipId: String? = null,
+    ): ClipNode? = com.kinetix3d.render.selectOverlayVideoClip(comp, playheadUs, selectedClipId)
 
     fun isIdentity(
         t: ResolvedClipTransform,
@@ -51,7 +124,11 @@ object ClipTransformMath {
             abs(t.scaleY - 1f) <= eps &&
             abs(t.rotationZDeg) <= eps &&
             abs(t.anchorX) <= eps &&
-            abs(t.anchorY) <= eps
+            abs(t.anchorY) <= eps &&
+            abs(t.opacity - 1f) <= eps &&
+            !t.flipH &&
+            !t.flipV &&
+            t.edgeMode == TransformEdgeMode.TRANSPARENT.ordinal
 
     /**
      * Inverse of Z-axis quaternion construction: for a quaternion built as
@@ -68,6 +145,7 @@ object ClipTransformMath {
         base: TransformBlock = TransformBlock(),
         overrides: TransientOverrideMap = TransientOverrideMap.EMPTY,
         targetId: String = "",
+        timeUs: Long = 0L,
     ): ResolvedClipTransform {
         var posX = sanitize(base.position.x, 0f)
         var posY = sanitize(base.position.y, 0f)
@@ -84,6 +162,21 @@ object ClipTransformMath {
             }
         var anchorX = sanitize(base.anchor.x, 0f)
         var anchorY = sanitize(base.anchor.y, 0f)
+        var opacity = sanitize(base.opacity, 1f).coerceIn(0f, 1f)
+
+        fun curveValue(key: String): Float? {
+            val curve = base.curves[key] ?: return null
+            if (curve.isEmpty) return null
+            return runCatching { KeyframeEvaluator.evaluateFloat(curve, timeUs) }.getOrNull()
+        }
+        curveValue(TransformCurveKeys.POS_X)?.let { posX = sanitize(it, 0f) }
+        curveValue(TransformCurveKeys.POS_Y)?.let { posY = sanitize(it, 0f) }
+        curveValue(TransformCurveKeys.SCALE_X)?.let { scaleX = clampScale(it) }
+        curveValue(TransformCurveKeys.SCALE_Y)?.let { scaleY = clampScale(it) }
+        curveValue(TransformCurveKeys.ROTATION_DEG)?.let { rotationZDeg = sanitize(it, 0f) }
+        curveValue(TransformCurveKeys.ANCHOR_X)?.let { anchorX = sanitize(it, 0f) }
+        curveValue(TransformCurveKeys.ANCHOR_Y)?.let { anchorY = sanitize(it, 0f) }
+        curveValue(TransformCurveKeys.OPACITY)?.let { opacity = sanitize(it, 1f).coerceIn(0f, 1f) }
 
         lookup(overrides, targetId, PROP_POS_X)?.let { posX = sanitize(it, 0f) }
         lookup(overrides, targetId, PROP_POS_Y)?.let { posY = sanitize(it, 0f) }
@@ -99,6 +192,7 @@ object ClipTransformMath {
         lookup(overrides, targetId, PROP_ROTATION_Z)?.let { rotationZDeg = sanitize(it, 0f) }
         lookup(overrides, targetId, PROP_ANCHOR_X)?.let { anchorX = sanitize(it, 0f) }
         lookup(overrides, targetId, PROP_ANCHOR_Y)?.let { anchorY = sanitize(it, 0f) }
+        lookup(overrides, targetId, PROP_OPACITY)?.let { opacity = sanitize(it, 1f).coerceIn(0f, 1f) }
 
         return ResolvedClipTransform(
             posX = posX,
@@ -108,6 +202,10 @@ object ClipTransformMath {
             rotationZDeg = sanitize(rotationZDeg, 0f),
             anchorX = anchorX,
             anchorY = anchorY,
+            opacity = opacity.coerceIn(0f, 1f),
+            flipH = base.flipH,
+            flipV = base.flipV,
+            edgeMode = base.edgeMode.ordinal,
         )
     }
 
@@ -127,6 +225,7 @@ object ClipTransformMath {
         tileOffsetY: Float = 0f,
         tileScaleX: Float = 1f,
         tileScaleY: Float = 1f,
+        sourceIsFullFrame: Boolean = false,
     ): FloatArray {
         val posX = sanitize(t.posX, 0f)
         val posY = sanitize(t.posY, 0f)
@@ -147,7 +246,9 @@ object ClipTransformMath {
         val sinInv = sin(invRad)
 
         val toPivot = translation(pivotX, pivotY)
-        val invScale = scale(1f / scaleX, 1f / scaleY)
+        val invScaleX = (if (t.flipH) -1f else 1f) / scaleX
+        val invScaleY = (if (t.flipV) -1f else 1f) / scaleY
+        val invScale = scale(invScaleX, invScaleY)
         // Aspect-corrected inverse rotation: S(1/aspect,1) * R(-rot) * S(aspect,1)
         // so 16:9 / 9:16 frames rotate in physical space with zero shear.
         val invRotationRaw = rotation(cosInv, sinInv)
@@ -180,7 +281,7 @@ object ClipTransformMath {
                     scale(1f / safeTileScaleX, 1f / safeTileScaleY),
                     translation(-safeTileOffsetX, -safeTileOffsetY),
                 )
-            m = multiply(fromFull, multiply(m, toFull))
+            m = if (sourceIsFullFrame) multiply(m, toFull) else multiply(fromFull, multiply(m, toFull))
         }
         return m
     }
@@ -193,12 +294,39 @@ object ClipTransformMath {
      * cannot compound into an exponential runaway; [resolveTransform] applies
      * the stored scale.z uniformly only to its resolved output.
      */
+    fun upsertCurveKeyframe(
+        curve: KeyframeCurve<Float>,
+        timeUs: Long,
+        value: Float,
+        snapWindowUs: Long = 16_667L,
+    ): KeyframeCurve<Float> {
+        val t = timeUs.coerceAtLeast(0L)
+        val v = if (value.isFinite()) value else 0f
+        val existingIdx = curve.keyframes.indexOfFirst { abs(it.timeUs - t) <= snapWindowUs }
+        val keys = curve.keyframes.toMutableList()
+        if (existingIdx >= 0) {
+            keys[existingIdx] = keys[existingIdx].copy(value = v)
+            return curve.copy(keyframes = keys)
+        }
+        val insertAt = keys.indexOfFirst { it.timeUs > t }.let { if (it < 0) keys.size else it }
+        keys.add(insertAt, Keyframe(t, v, Easing.Linear))
+        // Ensure strict monotonicity by nudging duplicates apart by 1us if needed.
+        for (i in 1 until keys.size) {
+            if (keys[i].timeUs <= keys[i - 1].timeUs) {
+                keys[i] = keys[i].copy(timeUs = keys[i - 1].timeUs + 1L)
+            }
+        }
+        return curve.copy(keyframes = keys)
+    }
+
     fun applyCommittedOverrides(
         base: TransformBlock,
         committed: TransientOverrideMap,
         targetId: String,
+        clipLocalTimeUs: Long = 0L,
+        autoKeyframe: Boolean = true,
     ): TransformBlock {
-        val resolved = resolveTransform(base, committed, targetId)
+        val resolved = resolveTransform(base, committed, targetId, clipLocalTimeUs)
         val posZ =
             lookup(committed, targetId, PROP_POS_Z)?.let { sanitize(it, 0f) }
                 ?: sanitize(base.position.z, 0f)
@@ -215,11 +343,41 @@ object ClipTransformMath {
             lookup(committed, targetId, PROP_SCALE_Z)?.let { clampScale(it) }
                 ?: clampScale(base.scale.z)
         val rotationRad = Math.toRadians(resolved.rotationZDeg.toDouble()).toFloat()
+        val newOpacity =
+            lookup(committed, targetId, PROP_OPACITY)?.let { sanitize(it, 1f).coerceIn(0f, 1f) }
+                ?: sanitize(base.opacity, 1f).coerceIn(0f, 1f)
+        var newCurves = base.curves
+        if (autoKeyframe) {
+            val channelValues =
+                mapOf(
+                    TransformCurveKeys.POS_X to (PROP_POS_X to resolved.posX),
+                    TransformCurveKeys.POS_Y to (PROP_POS_Y to resolved.posY),
+                    TransformCurveKeys.SCALE_X to (PROP_SCALE_X to newScaleX),
+                    TransformCurveKeys.SCALE_Y to (PROP_SCALE_Y to newScaleY),
+                    TransformCurveKeys.ROTATION_DEG to (PROP_ROTATION_Z to resolved.rotationZDeg),
+                    TransformCurveKeys.ANCHOR_X to (PROP_ANCHOR_X to resolved.anchorX),
+                    TransformCurveKeys.ANCHOR_Y to (PROP_ANCHOR_Y to resolved.anchorY),
+                    TransformCurveKeys.OPACITY to (PROP_OPACITY to newOpacity),
+                )
+            for ((channel, pair) in channelValues) {
+                val (prop, value) = pair
+                if (lookup(committed, targetId, prop) != null) {
+                    val existing = newCurves[channel]
+                    if (existing != null && !existing.isEmpty) {
+                        newCurves =
+                            newCurves +
+                            (channel to upsertCurveKeyframe(existing, clipLocalTimeUs.coerceAtLeast(0L), value))
+                    }
+                }
+            }
+        }
         return base.copy(
             position = Vec3(resolved.posX, resolved.posY, posZ),
             anchor = Vec3(resolved.anchorX, resolved.anchorY, anchorZ),
             rotation = Quaternion.fromAxisAngle(Vec3(0f, 0f, 1f), rotationRad),
             scale = Vec3(newScaleX, newScaleY, newScaleZ),
+            opacity = newOpacity,
+            curves = newCurves,
         )
     }
 

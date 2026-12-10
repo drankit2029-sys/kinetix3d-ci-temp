@@ -4,6 +4,7 @@ import com.kinetix3d.evaluator.AnalyticalSpringSolver
 import com.kinetix3d.evaluator.CurveVelocitySampler
 import com.kinetix3d.evaluator.SpringConfig
 import com.kinetix3d.model.Easing
+import com.kinetix3d.model.Keyframe
 import com.kinetix3d.model.KeyframeCurve
 import kotlin.math.abs
 import kotlin.math.hypot
@@ -34,6 +35,229 @@ object GraphEditorMath {
     /** Handle X clamp: `x1, x2 in [0f, 1f]`. */
     const val HANDLE_X_MIN = 0f
     const val HANDLE_X_MAX = 1f
+
+    const val MIN_KEYFRAME_GAP_US = 1_000L
+    const val PLAYHEAD_KEY_SNAP_US = 16_667L
+
+    data class BezierHandlePositions(
+        val outX: Float,
+        val outY: Float,
+        val inX: Float,
+        val inY: Float,
+    )
+
+    fun addOrUpdateKeyframe(
+        curve: KeyframeCurve<Float>,
+        timeUs: Long,
+        value: Float,
+        clipDurationUs: Long,
+    ): KeyframeCurve<Float> {
+        val duration = clipDurationUs.coerceAtLeast(MIN_KEYFRAME_GAP_US)
+        val t = timeUs.coerceIn(0L, duration)
+        val v = if (value.isFinite()) value else 0f
+        val existingIdx = curve.keyframes.indexOfFirst { abs(it.timeUs - t) <= PLAYHEAD_KEY_SNAP_US }
+        if (existingIdx >= 0) {
+            val keys = curve.keyframes.toMutableList()
+            keys[existingIdx] = keys[existingIdx].copy(value = v)
+            return curve.copy(keyframes = keys)
+        }
+        val keys = curve.keyframes.toMutableList()
+        var insertAt = keys.indexOfFirst { it.timeUs > t }.let { if (it < 0) keys.size else it }
+        var tt = t
+        // Nudge to keep strict monotonicity vs neighbours.
+        if (insertAt > 0 && tt <= keys[insertAt - 1].timeUs) tt = keys[insertAt - 1].timeUs + MIN_KEYFRAME_GAP_US
+        if (insertAt < keys.size && tt >= keys[insertAt].timeUs) {
+            tt = keys[insertAt].timeUs - MIN_KEYFRAME_GAP_US
+            if (insertAt > 0 && tt <= keys[insertAt - 1].timeUs) {
+                // No room between neighbours: shift by inserting after prev+gap and dropping conflict by moving next? fallback: place at prev+gap (may still conflict) - instead bump tt forward and re-find.
+                tt = keys[insertAt - 1].timeUs + MIN_KEYFRAME_GAP_US
+                // If still >= next, we must move insertAt forward until a gap exists.
+                while (insertAt < keys.size && tt >= keys[insertAt].timeUs) {
+                    insertAt++
+                    if (insertAt > 0 && tt <= keys.getOrNull(insertAt - 1)?.timeUs ?: Long.MIN_VALUE) {
+                        tt = (keys.getOrNull(insertAt - 1)?.timeUs ?: tt) + MIN_KEYFRAME_GAP_US
+                    }
+                }
+            }
+        }
+        tt = tt.coerceIn(0L, duration)
+        // Final safety: if tt collides, nudge forward by gap from prev, or backward from next.
+        if (insertAt > 0 && tt <= keys[insertAt - 1].timeUs) tt = keys[insertAt - 1].timeUs + MIN_KEYFRAME_GAP_US
+        if (insertAt < keys.size && tt >= keys[insertAt].timeUs) tt = keys[insertAt].timeUs - MIN_KEYFRAME_GAP_US
+        if (tt < 0L) tt = 0L
+        // Recompute insert index based on final tt if needed
+        insertAt = keys.indexOfFirst { it.timeUs > tt }.let { if (it < 0) keys.size else it }
+        keys.add(insertAt, Keyframe(tt, v, Easing.Linear))
+        return curve.copy(keyframes = keys)
+    }
+
+    fun deleteKeyframeAt(
+        curve: KeyframeCurve<Float>,
+        index: Int,
+    ): KeyframeCurve<Float> {
+        if (curve.keyframes.size <= 1 || index !in curve.keyframes.indices) return curve
+        val keys = curve.keyframes.toMutableList()
+        keys.removeAt(index)
+        return curve.copy(keyframes = keys)
+    }
+
+    fun retimeAndSetKeyframe(
+        curve: KeyframeCurve<Float>,
+        index: Int,
+        newTimeUs: Long,
+        newValue: Float,
+        clipDurationUs: Long,
+    ): KeyframeCurve<Float> {
+        if (index !in curve.keyframes.indices) return curve
+        val duration = clipDurationUs.coerceAtLeast(MIN_KEYFRAME_GAP_US)
+        val prevUs = if (index > 0) curve.keyframes[index - 1].timeUs + MIN_KEYFRAME_GAP_US else 0L
+        val nextUs =
+            if (index <
+                curve.keyframes.lastIndex
+            ) {
+                curve.keyframes[index + 1].timeUs - MIN_KEYFRAME_GAP_US
+            } else {
+                duration
+            }
+        val lo = minOf(prevUs, nextUs)
+        val hi = maxOf(prevUs, nextUs)
+        val t = newTimeUs.coerceIn(lo, hi.coerceAtLeast(lo))
+        val v = if (newValue.isFinite()) newValue else curve.keyframes[index].value
+        val keys = curve.keyframes.toMutableList()
+        keys[index] = keys[index].copy(timeUs = t, value = v)
+        return curve.copy(keyframes = keys)
+    }
+
+    fun prevKeyframeTimeUs(
+        curve: KeyframeCurve<Float>,
+        playheadUs: Long,
+    ): Long? =
+        curve.keyframes
+            .map { it.timeUs }
+            .filter { it < playheadUs - PLAYHEAD_KEY_SNAP_US }
+            .maxOrNull()
+            ?: curve.keyframes
+                .map { it.timeUs }
+                .filter { it < playheadUs }
+                .maxOrNull()
+
+    fun nextKeyframeTimeUs(
+        curve: KeyframeCurve<Float>,
+        playheadUs: Long,
+    ): Long? =
+        curve.keyframes
+            .map { it.timeUs }
+            .filter { it > playheadUs + PLAYHEAD_KEY_SNAP_US }
+            .minOrNull()
+            ?: curve.keyframes
+                .map { it.timeUs }
+                .filter { it > playheadUs }
+                .minOrNull()
+
+    fun hasKeyframeNear(
+        curve: KeyframeCurve<Float>,
+        playheadUs: Long,
+        toleranceUs: Long = PLAYHEAD_KEY_SNAP_US,
+    ): Int = curve.keyframes.indexOfFirst { abs(it.timeUs - playheadUs) <= toleranceUs }
+
+    fun computeBezierHandles(
+        x0: Float,
+        y0: Float,
+        x1: Float,
+        y1: Float,
+        bezier: Easing.CubicBezier,
+        canvasHeightPx: Float,
+    ): BezierHandlePositions {
+        val segDx = (x1 - x0).coerceAtLeast(1f)
+        val rawDy = y1 - y0
+        val segDy = if (abs(rawDy) < 12f) -canvasHeightPx * 0.25f else rawDy
+        return BezierHandlePositions(
+            outX = x0 + bezier.x1.coerceIn(0f, 1f) * segDx,
+            outY = y0 + bezier.y1 * segDy,
+            inX = x0 + bezier.x2.coerceIn(0f, 1f) * segDx,
+            inY = y0 + bezier.y2 * segDy,
+        )
+    }
+
+    fun bezierFromHandleDrag(
+        x0: Float,
+        y0: Float,
+        x1: Float,
+        y1: Float,
+        touchX: Float,
+        touchY: Float,
+        isOutHandle: Boolean,
+        current: Easing.CubicBezier,
+        canvasHeightPx: Float,
+    ): Pair<Easing.CubicBezier, Boolean> {
+        val segDx = (x1 - x0).coerceAtLeast(1f)
+        val rawDy = y1 - y0
+        val segDy = if (abs(rawDy) < 12f) -canvasHeightPx * 0.25f else rawDy
+        val safeSegDy = if (abs(segDy) < 1e-4f) 1f else segDy
+        val gx = if (isOutHandle) touchX else touchX
+        val gy = touchY
+        var nx = ((gx - x0) / segDx).coerceIn(0f, 1f)
+        var ny = ((gy - y0) / safeSegDy).coerceIn(-1.5f, 2.5f)
+        var snapped = false
+        for (target in SNAP_VALUES) {
+            if (abs(nx - target) <= 0.05f) {
+                nx = target
+                snapped = true
+            }
+            if (abs(ny - target) <= 0.05f) {
+                ny = target
+                snapped = true
+            }
+        }
+        val updated =
+            if (isOutHandle) {
+                current.copy(x1 = nx, y1 = ny)
+            } else {
+                current.copy(x2 = nx, y2 = ny)
+            }
+        return updated to snapped
+    }
+
+    fun computeDynamicYRange(
+        curve: KeyframeCurve<Float>,
+        bounds: CurveValueBounds,
+        mode: GraphEditorMode,
+    ): Pair<Float, Float> {
+        if (mode == GraphEditorMode.VELOCITY) {
+            val maxVal = curve.keyframes.maxOfOrNull { abs(it.value) } ?: 0f
+            // velocity sampling is approximated by keyframe values for range purposes; also sample if available
+            return 0f to maxOf(4f, maxVal * 1.1f)
+        }
+        var minV = bounds.min
+        var maxV = bounds.max
+        if (minV > maxV) {
+            val tmp = minV
+            minV = maxV
+            maxV = tmp
+        }
+        for (k in curve.keyframes) {
+            if (k.value < minV) minV = k.value
+            if (k.value > maxV) maxV = k.value
+        }
+        // Sample overshoot points
+        if (curve.keyframes.size >= 2) {
+            val dur = (curve.endTimeUs - curve.startTimeUs).coerceAtLeast(1L)
+            for (i in 0..20) {
+                val t = curve.startTimeUs + dur * i / 20
+                val v =
+                    runCatching {
+                        com.kinetix3d.evaluator.KeyframeEvaluator
+                            .evaluateFloat(curve, t)
+                    }.getOrNull()
+                        ?: continue
+                if (v < minV) minV = v
+                if (v > maxV) maxV = v
+            }
+        }
+        val range = (maxV - minV).coerceAtLeast(1e-4f)
+        val head = range * 0.1f
+        return (minV - head) to (maxV + head)
+    }
 
     // ------------------------------------------------------------------
     // Value & velocity sampling

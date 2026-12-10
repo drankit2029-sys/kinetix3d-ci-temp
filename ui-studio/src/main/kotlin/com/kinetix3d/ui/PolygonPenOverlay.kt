@@ -4,6 +4,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
@@ -11,6 +12,8 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -18,6 +21,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -32,8 +36,12 @@ import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.kinetix3d.ui.theme.InkPrimary
 import com.kinetix3d.ui.theme.KinetixCyan
 import com.kinetix3d.ui.theme.ObsidianCard
@@ -71,14 +79,19 @@ fun PolygonPenOverlay(
     enabled: Boolean = true,
     initialVertices: List<PenVertex> = emptyList(),
     onContourChanged: (vertices: List<PenVertex>, closed: Boolean) -> Unit = { _, _ -> },
+    initialClosed: Boolean = false,
+    seedKey: String = "",
+    onContourCommit: (vertices: List<PenVertex>, closed: Boolean) -> Unit = { _, _ -> },
+    onPointerPositionChanged: (active: Boolean, posPx: Offset) -> Unit = { _, _ -> },
+    compositionRect: androidx.compose.ui.geometry.Rect? = null,
 ) {
     if (!enabled) return
 
     val density = LocalDensity.current.density
     val hitRadiusPx = PEN_VERTEX_HIT_RADIUS.value * density
 
-    val vertices = remember { mutableStateListOf<PenVertex>().apply { addAll(initialVertices) } }
-    var closed by remember { mutableStateOf(false) }
+    val vertices = remember(seedKey, enabled) { mutableStateListOf<PenVertex>().apply { addAll(initialVertices) } }
+    var closed by remember(seedKey, enabled) { mutableStateOf(initialClosed) }
     var bezierHandles by remember { mutableStateOf(false) }
 
     // drag target: (vertexIndex, kind)
@@ -90,65 +103,82 @@ fun PolygonPenOverlay(
             }
         }
 
-    fun emit() = onContourChanged(vertices.toList(), closed)
+    val currentOnContourChanged by rememberUpdatedState(onContourChanged)
+    val curBezierTop by rememberUpdatedState(bezierHandles)
+    val curHitTop by rememberUpdatedState(hitRadiusPx)
+    val curOnPointerTop by rememberUpdatedState(onPointerPositionChanged)
+
+    fun emit() = currentOnContourChanged(vertices.toList(), closed)
 
     Box(modifier = modifier) {
         Canvas(
             modifier =
                 Modifier
                     .matchParentSize()
-                    .pointerInput(bezierHandles, closed, hitRadiusPx) {
-                        awaitPointerEventScope {
-                            while (true) {
-                                val event = awaitPointerEvent()
-                                val change = event.changes.firstOrNull() ?: continue
-                                val pos = change.position
-                                when (event.type) {
-                                    PointerEventType.Press -> {
-                                        // hit-test vertices + handles (>= 28.dp)
-                                        val hit = hitTest(vertices, pos, hitRadiusPx, bezierHandles)
-                                        drag.index = hit.first
-                                        drag.kind = hit.second
-                                        if (drag.index < 0) {
-                                            if (bezierHandles && vertices.isNotEmpty()) {
-                                                // start a new bezier vertex at tap
-                                                vertices.add(PenVertex(pos))
-                                                drag.index = vertices.lastIndex
-                                                drag.kind = DragKind.OUT_HANDLE
-                                            } else {
-                                                // drop corner
-                                                vertices.add(PenVertex(pos))
-                                                drag.index = vertices.lastIndex
-                                                drag.kind = DragKind.VERTEX
-                                            }
-                                            emit()
-                                        }
-                                    }
-
-                                    PointerEventType.Move -> {
-                                        val i = drag.index
-                                        if (i in vertices.indices) {
-                                            val v = vertices[i]
-                                            val updated =
-                                                when (drag.kind) {
-                                                    DragKind.VERTEX -> v.copy(position = pos)
-                                                    DragKind.IN_HANDLE -> v.copy(inHandle = pos - v.position)
-                                                    DragKind.OUT_HANDLE -> v.copy(outHandle = pos - v.position)
-                                                    DragKind.NONE -> v
+                    .pointerInput(Unit) {
+                        try {
+                            awaitPointerEventScope {
+                                while (true) {
+                                    val event = awaitPointerEvent()
+                                    val change = event.changes.firstOrNull() ?: continue
+                                    val pos = change.position
+                                    when (event.type) {
+                                        PointerEventType.Press -> {
+                                            change.consume()
+                                            curOnPointerTop(true, pos)
+                                            // hit-test vertices + handles (>= 28.dp)
+                                            val hit = hitTest(vertices, pos, curHitTop, curBezierTop)
+                                            drag.index = hit.first
+                                            drag.kind = hit.second
+                                            if (drag.index < 0) {
+                                                if (curBezierTop && vertices.isNotEmpty()) {
+                                                    // start a new bezier vertex at tap
+                                                    vertices.add(PenVertex(pos))
+                                                    drag.index = vertices.lastIndex
+                                                    drag.kind = DragKind.OUT_HANDLE
+                                                } else {
+                                                    // drop corner
+                                                    vertices.add(PenVertex(pos))
+                                                    drag.index = vertices.lastIndex
+                                                    drag.kind = DragKind.VERTEX
                                                 }
-                                            vertices[i] = updated
-                                            emit()
+                                                emit()
+                                            }
                                         }
-                                    }
 
-                                    PointerEventType.Release -> {
-                                        drag.index = -1
-                                        drag.kind = DragKind.NONE
-                                    }
+                                        PointerEventType.Move -> {
+                                            change.consume()
+                                            curOnPointerTop(true, pos)
+                                            val i = drag.index
+                                            if (i in vertices.indices) {
+                                                val v = vertices[i]
+                                                val updated =
+                                                    when (drag.kind) {
+                                                        DragKind.VERTEX -> v.copy(position = pos)
+                                                        DragKind.IN_HANDLE -> v.copy(inHandle = pos - v.position)
+                                                        DragKind.OUT_HANDLE -> v.copy(outHandle = pos - v.position)
+                                                        DragKind.NONE -> v
+                                                    }
+                                                vertices[i] = updated
+                                                emit()
+                                            }
+                                        }
 
-                                    else -> {}
+                                        PointerEventType.Release -> {
+                                            change.consume()
+                                            curOnPointerTop(false, Offset.Zero)
+                                            drag.index = -1
+                                            drag.kind = DragKind.NONE
+                                        }
+
+                                        else -> {}
+                                    }
                                 }
                             }
+                        } finally {
+                            drag.index = -1
+                            drag.kind = DragKind.NONE
+                            curOnPointerTop(false, Offset.Zero)
                         }
                     },
         ) {
@@ -214,7 +244,9 @@ fun PolygonPenOverlay(
             closed = closed,
             onDropCorner = {
                 // drop a corner at center-ish next slot
-                vertices.add(PenVertex(Offset(vertices.size * 24f + 24f, 24f)))
+                val cx = compositionRect?.center?.x ?: 200f
+                val cy = compositionRect?.center?.y ?: 200f
+                vertices.add(PenVertex(Offset(cx + vertices.size * 12f, cy)))
                 emit()
             },
             onToggleBezierHandles = { bezierHandles = !bezierHandles },
@@ -227,6 +259,9 @@ fun PolygonPenOverlay(
                     vertices.removeAt(vertices.lastIndex)
                     emit()
                 }
+            },
+            onDone = {
+                onContourCommit(vertices.toList(), closed)
             },
         )
     }
@@ -278,25 +313,49 @@ private fun BoxScope.PenActionPads(
     onToggleBezierHandles: () -> Unit,
     onClosePath: () -> Unit,
     onUndoVertex: () -> Unit,
+    onDone: () -> Unit = {},
 ) {
     Row(
         modifier =
             modifier
+                .horizontalScroll(rememberScrollState())
                 .background(ObsidianPanel.copy(alpha = 0.92f), RoundedCornerShape(10.dp))
                 .border(1.dp, ObsidianHairline, RoundedCornerShape(10.dp))
                 .padding(6.dp),
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        PenActionPad(label = "Drop Corner", icon = PenIcons.DropCorner, onClick = onDropCorner)
+        PenActionPad(label = "Corner", icon = PenIcons.DropCorner, onClick = onDropCorner)
         PenActionPad(
-            label = "Bezier Handles",
+            label = "Bezier",
             icon = PenIcons.BezierHandles,
             active = bezierHandles,
             onClick = onToggleBezierHandles,
         )
-        PenActionPad(label = "Close Path", icon = PenIcons.ClosePath, active = closed, onClick = onClosePath)
-        PenActionPad(label = "Undo Vertex", icon = StudioIcons.Undo, onClick = onUndoVertex)
+        PenActionPad(label = "Close", icon = PenIcons.ClosePath, active = closed, onClick = onClosePath)
+        PenActionPad(label = "Undo", icon = StudioIcons.Undo, onClick = onUndoVertex)
+        // Done with explicit Pen Done semantics
+        Row(
+            modifier =
+                Modifier
+                    .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                    .semantics { contentDescription = "Pen Done" }
+                    .background(ObsidianCard, RoundedCornerShape(8.dp))
+                    .border(1.dp, KinetixCyan, RoundedCornerShape(8.dp))
+                    .clickable(role = Role.Button, onClick = onDone)
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Text(
+                "Done",
+                color = KinetixCyan,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Clip,
+                fontSize = 11.sp,
+            )
+        }
     }
 }
 
@@ -314,27 +373,102 @@ private fun PenActionPad(
                 .background(if (active) ObsidianCard else Color.Transparent, RoundedCornerShape(8.dp))
                 .border(1.dp, if (active) KinetixCyan else ObsidianHairline, RoundedCornerShape(8.dp))
                 .clickable(role = Role.Button, onClick = onClick)
-                .padding(horizontal = 10.dp, vertical = 8.dp),
+                .padding(horizontal = 8.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         androidx.compose.material3.Icon(
             imageVector = icon,
             contentDescription = label,
             tint = if (active) KinetixCyan else InkPrimary,
-            modifier = Modifier.padding(0.dp),
+            modifier = Modifier.size(16.dp),
         )
-        Text(label, color = if (active) KinetixCyan else InkPrimary, maxLines = 1)
+        Text(
+            label,
+            color = if (active) KinetixCyan else InkPrimary,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Clip,
+            fontSize = 11.sp,
+        )
     }
 }
 
 /** Custom `by lazy` pen glyphs (no material-icons-extended). */
 private object PenIcons {
-    val DropCorner: ImageVector by lazy { penIcon("DropCorner") { /* corner */ } }
+    val DropCorner: ImageVector by lazy {
+        ImageVector
+            .Builder(
+                name = "DropCorner",
+                defaultWidth = 24.dp,
+                defaultHeight = 24.dp,
+                viewportWidth = 24f,
+                viewportHeight = 24f,
+            ).apply {
+                path(stroke = SolidColor(KinetixCyan), strokeLineWidth = 1.6f) {
+                    moveTo(12f, 3f)
+                    lineTo(21f, 12f)
+                    lineTo(12f, 21f)
+                    lineTo(3f, 12f)
+                    close()
+                }
+                path(stroke = SolidColor(KinetixCyan), strokeLineWidth = 1.2f) {
+                    moveTo(12f, 8f)
+                    lineTo(12f, 16f)
+                    moveTo(8f, 12f)
+                    lineTo(16f, 12f)
+                }
+            }.build()
+    }
 
-    val BezierHandles: ImageVector by lazy { penIcon("BezierHandles") { /* handles */ } }
+    val BezierHandles: ImageVector by lazy {
+        ImageVector
+            .Builder(
+                name = "BezierHandles",
+                defaultWidth = 24.dp,
+                defaultHeight = 24.dp,
+                viewportWidth = 24f,
+                viewportHeight = 24f,
+            ).apply {
+                path(stroke = SolidColor(KinetixCyan), strokeLineWidth = 1.6f) {
+                    moveTo(4f, 18f)
+                    lineTo(8f, 10f)
+                    lineTo(12f, 12f)
+                    lineTo(16f, 12f)
+                    lineTo(20f, 6f)
+                }
+                path(fill = SolidColor(KinetixCyan)) {
+                    moveTo(2f, 16f)
+                    lineTo(6f, 16f)
+                    lineTo(4f, 20f)
+                    close()
+                    moveTo(18f, 4f)
+                    lineTo(22f, 4f)
+                    lineTo(20f, 8f)
+                    close()
+                }
+            }.build()
+    }
 
-    val ClosePath: ImageVector by lazy { penIcon("ClosePath") { /* closed loop */ } }
+    val ClosePath: ImageVector by lazy {
+        ImageVector
+            .Builder(
+                name = "ClosePath",
+                defaultWidth = 24.dp,
+                defaultHeight = 24.dp,
+                viewportWidth = 24f,
+                viewportHeight = 24f,
+            ).apply {
+                path(stroke = SolidColor(KinetixCyan), strokeLineWidth = 1.6f) {
+                    moveTo(12f, 3f)
+                    lineTo(20f, 8f)
+                    lineTo(17f, 18f)
+                    lineTo(7f, 18f)
+                    lineTo(4f, 8f)
+                    close()
+                }
+            }.build()
+    }
 
     private fun penIcon(
         name: String,

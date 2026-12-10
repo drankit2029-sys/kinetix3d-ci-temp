@@ -71,6 +71,7 @@ fun VernierDrumRoller(
     minTouchTarget: Dp = VERNIER_DRUM_MIN_TOUCH_TARGET,
     hapticsAndInput: HapticsAndInputApiManager? = null,
     onCommit: (Float) -> Unit = {},
+    valueProvider: (() -> Float)? = null,
 ) {
     val haptics = hapticsAndInput ?: rememberHapticsAndInputApiManager()
     val density = LocalDensity.current.density
@@ -85,6 +86,8 @@ fun VernierDrumRoller(
     val currentOnCommit by rememberUpdatedState(onCommit)
     val currentStep by rememberUpdatedState(step)
     val currentHaptics by rememberUpdatedState(haptics)
+    val currentOrientation by rememberUpdatedState(orientation)
+    val currentValueProvider by rememberUpdatedState(valueProvider)
 
     // gesture-local holders; travelDp backed by Compose state so Canvas redraws on drum scroll
     val drag =
@@ -104,95 +107,104 @@ fun VernierDrumRoller(
                 .defaultMinSize(minWidth = minTouchTarget, minHeight = minTouchTarget)
                 .background(ObsidianCanvas, RoundedCornerShape(10.dp))
                 .border(1.dp, ObsidianHairline, RoundedCornerShape(10.dp))
-                .pointerInput(orientation) {
-                    awaitPointerEventScope {
-                        while (true) {
-                            val event = awaitPointerEvent()
-                            val pressed = event.changes.filter { it.pressed }
-                            val count = pressed.size
-                            val change = event.changes.firstOrNull() ?: continue
-                            val posPx =
-                                if (orientation ==
-                                    VernierDrumOrientation.VERTICAL
-                                ) {
-                                    change.position.y
-                                } else {
-                                    change.position.x
-                                }
-
-                            when (event.type) {
-                                PointerEventType.Press -> {
-                                    drag.lastPosPx = posPx
-                                    drag.lastUptimeMs = change.uptimeMillis
-                                    drag.count = count
-                                    // 2nd finger re-anchors (zero jump); pointer count change resets gear baseline
-                                    if (count != 1) drag.lastPosPx = posPx
-                                }
-
-                                PointerEventType.Move -> {
-                                    val countChanged = count != drag.count
-                                    drag.count = count
-                                    if (countChanged) {
-                                        // re-anchor on pointer-count transition, no jump
-                                        drag.lastPosPx = posPx
-                                        drag.lastUptimeMs = change.uptimeMillis
-                                    } else if (count > 0) {
-                                        val deltaPx = posPx - drag.lastPosPx
-                                        val dtSec =
-                                            ((change.uptimeMillis - drag.lastUptimeMs).coerceAtLeast(1L)) / 1000f
-                                        drag.lastPosPx = posPx
-                                        drag.lastUptimeMs = change.uptimeMillis
-
-                                        // px -> dp; 2-finger = 0.1x fine gear
-                                        val rawDp = deltaPx / density
-                                        // vertical drum: drag down = increase (like a physical scroll wheel); invert for natural feel
-                                        val signedDp =
-                                            if (orientation ==
-                                                VernierDrumOrientation.VERTICAL
-                                            ) {
-                                                -rawDp
-                                            } else {
-                                                rawDp
-                                            }
-                                        val gear = if (count >= 2) OmniTrackpadMath.VERNIER_FACTOR else 1f
-                                        val appliedDp = signedDp * gear
-
-                                        // cumulative travel + 4.dp detent accumulator (on raw travel)
-                                        drag.travelDp += kotlin.math.abs(signedDp)
-                                        drag.remainderDp += kotlin.math.abs(signedDp)
-                                        val detents = (drag.remainderDp / VERNIER_DETENT_DP).toInt()
-                                        if (detents > 0) {
-                                            drag.remainderDp -= detents * VERNIER_DETENT_DP
-                                            val speedDpPerSec = kotlin.math.abs(signedDp) / dtSec
-                                            val intensity = OmniTrackpadMath.detentIntensity(speedDpPerSec)
-                                            repeat(detents) { currentHaptics.tickVernierDetent(intensity) }
-                                        }
-
-                                        if (appliedDp != 0f) {
-                                            val newValue = current + appliedDp * currentStep * 0.25f
-                                            current = newValue
-                                            currentOnValueChange(newValue)
-                                        }
-                                    }
-                                }
-
-                                PointerEventType.Release -> {
-                                    if (count == 0) {
-                                        currentOnCommit(current)
-                                        drag.travelDp = 0f
-                                        drag.remainderDp = 0f
-                                        drag.count = 0
+                .pointerInput(Unit) {
+                    try {
+                        awaitPointerEventScope {
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val pressed = event.changes.filter { it.pressed }
+                                val count = pressed.size
+                                val change = event.changes.firstOrNull() ?: continue
+                                val posPx =
+                                    if (currentOrientation ==
+                                        VernierDrumOrientation.VERTICAL
+                                    ) {
+                                        change.position.y
                                     } else {
-                                        // finger lifted, others remain: re-anchor
+                                        change.position.x
+                                    }
+
+                                when (event.type) {
+                                    PointerEventType.Press -> {
+                                        change.consume()
+                                        currentValueProvider?.invoke()?.let { current = it }
                                         drag.lastPosPx = posPx
                                         drag.lastUptimeMs = change.uptimeMillis
                                         drag.count = count
+                                        // 2nd finger re-anchors (zero jump); pointer count change resets gear baseline
+                                        if (count != 1) drag.lastPosPx = posPx
                                     }
-                                }
 
-                                else -> {}
+                                    PointerEventType.Move -> {
+                                        change.consume()
+                                        val countChanged = count != drag.count
+                                        drag.count = count
+                                        if (countChanged) {
+                                            // re-anchor on pointer-count transition, no jump
+                                            drag.lastPosPx = posPx
+                                            drag.lastUptimeMs = change.uptimeMillis
+                                        } else if (count > 0) {
+                                            val deltaPx = posPx - drag.lastPosPx
+                                            val dtSec =
+                                                ((change.uptimeMillis - drag.lastUptimeMs).coerceAtLeast(1L)) / 1000f
+                                            drag.lastPosPx = posPx
+                                            drag.lastUptimeMs = change.uptimeMillis
+
+                                            // px -> dp; 2-finger = 0.1x fine gear
+                                            val rawDp = deltaPx / density
+                                            // vertical drum: drag down = increase (like a physical scroll wheel); invert for natural feel
+                                            val signedDp =
+                                                if (currentOrientation ==
+                                                    VernierDrumOrientation.VERTICAL
+                                                ) {
+                                                    -rawDp
+                                                } else {
+                                                    rawDp
+                                                }
+                                            val gear = if (count >= 2) OmniTrackpadMath.VERNIER_FACTOR else 1f
+                                            val appliedDp = signedDp * gear
+
+                                            // cumulative travel + 4.dp detent accumulator (on raw travel)
+                                            drag.travelDp += kotlin.math.abs(signedDp)
+                                            drag.remainderDp += kotlin.math.abs(signedDp)
+                                            val detents = (drag.remainderDp / VERNIER_DETENT_DP).toInt()
+                                            if (detents > 0) {
+                                                drag.remainderDp -= detents * VERNIER_DETENT_DP
+                                                val speedDpPerSec = kotlin.math.abs(signedDp) / dtSec
+                                                val intensity = OmniTrackpadMath.detentIntensity(speedDpPerSec)
+                                                repeat(detents) { currentHaptics.tickVernierDetent(intensity) }
+                                            }
+
+                                            if (appliedDp != 0f) {
+                                                val newValue = current + appliedDp * currentStep * 0.25f
+                                                current = newValue
+                                                currentOnValueChange(newValue)
+                                            }
+                                        }
+                                    }
+
+                                    PointerEventType.Release -> {
+                                        if (count == 0) {
+                                            currentOnCommit(current)
+                                            drag.travelDp = 0f
+                                            drag.remainderDp = 0f
+                                            drag.count = 0
+                                        } else {
+                                            // finger lifted, others remain: re-anchor
+                                            drag.lastPosPx = posPx
+                                            drag.lastUptimeMs = change.uptimeMillis
+                                            drag.count = count
+                                        }
+                                    }
+
+                                    else -> {}
+                                }
                             }
                         }
+                    } finally {
+                        drag.travelDp = 0f
+                        drag.remainderDp = 0f
+                        drag.count = 0
                     }
                 },
         contentAlignment = Alignment.Center,

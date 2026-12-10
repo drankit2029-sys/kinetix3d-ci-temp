@@ -386,4 +386,151 @@ class ClipTransformMathTest {
         assertFloatNear(-45f, ClipTransformMath.extractRotationZDeg(zRotation(-45f)))
         assertFloatNear(30f, ClipTransformMath.extractRotationZDeg(zRotation(30f)))
     }
+
+    @Test
+    fun animatedCurvesEvaluateAndOverridePrecedence() {
+        val base =
+            TransformBlock(
+                curves =
+                    mapOf(
+                        "posX" to
+                            com.kinetix3d.model.KeyframeCurve(
+                                listOf(
+                                    com.kinetix3d.model.Keyframe(0L, 0f),
+                                    com.kinetix3d.model.Keyframe(2_000_000L, 1f),
+                                ),
+                            ),
+                        "opacity" to
+                            com.kinetix3d.model.KeyframeCurve(
+                                listOf(
+                                    com.kinetix3d.model.Keyframe(0L, 1f),
+                                    com.kinetix3d.model.Keyframe(2_000_000L, 0f),
+                                ),
+                            ),
+                        "scaleX" to
+                            com.kinetix3d.model.KeyframeCurve(
+                                listOf(
+                                    com.kinetix3d.model.Keyframe(0L, 1f),
+                                    com.kinetix3d.model.Keyframe(2_000_000L, 2f),
+                                ),
+                            ),
+                    ),
+            )
+        val atMid = ClipTransformMath.resolveTransform(base, TransientOverrideMap.EMPTY, "c", 1_000_000L)
+        assertFloatNear(0.5f, atMid.posX)
+        assertFloatNear(0.5f, atMid.opacity)
+        assertFloatNear(1.5f, atMid.scaleX)
+        val overridden =
+            ClipTransformMath.resolveTransform(
+                base,
+                TransientOverrideMap.of(
+                    mapOf(OverrideKey("c", ClipTransformMath.PROP_POS_X) to 0.9f),
+                ),
+                "c",
+                1_000_000L,
+            )
+        assertFloatNear(0.9f, overridden.posX)
+        assertFalse(ClipTransformMath.isIdentity(atMid))
+    }
+
+    @Test
+    fun identityFalseForOpacityFlipEdge() {
+        assertFalse(ClipTransformMath.isIdentity(ResolvedClipTransform(opacity = 0.5f)))
+        assertFalse(ClipTransformMath.isIdentity(ResolvedClipTransform(flipH = true)))
+        assertFalse(ClipTransformMath.isIdentity(ResolvedClipTransform(flipV = true)))
+        assertFalse(ClipTransformMath.isIdentity(ResolvedClipTransform(edgeMode = 2)))
+    }
+
+    @Test
+    fun flipMirrorsWithoutCollapsingScale() {
+        val m = ClipTransformMath.buildUvMatrix(ResolvedClipTransform(scaleX = 2f, flipH = true))
+        // center maps to center; left/right mirrored
+        assertNear(0.5f, 0.5f, apply(m, 0.5f, 0.5f))
+        val left = apply(m, 0f, 0.5f)
+        val right = apply(m, 1f, 0.5f)
+        assertTrue(kotlin.math.abs(left.first - right.first) > 0.4f)
+    }
+
+    @Test
+    fun fullFrameTileSamplesExactSubregion() {
+        val t = ResolvedClipTransform()
+        val full = ClipTransformMath.buildUvMatrix(t, tileOffsetX = 0.5f, tileScaleX = 0.5f, sourceIsFullFrame = true)
+        // tile-local (0,0) -> full (0.5,0)
+        assertNear(0.5f, 0f, apply(full, 0f, 0f))
+        assertNear(1f, 1f, apply(full, 1f, 1f))
+    }
+
+    @Test
+    fun applyCommittedOpacityClampAndAutoKeyframe() {
+        val base =
+            TransformBlock(
+                curves =
+                    mapOf(
+                        "posX" to
+                            com.kinetix3d.model.KeyframeCurve(
+                                listOf(
+                                    com.kinetix3d.model.Keyframe(0L, 0f),
+                                    com.kinetix3d.model.Keyframe(2_000_000L, 0f),
+                                ),
+                            ),
+                    ),
+            )
+        val committed =
+            TransientOverrideMap.of(
+                mapOf(
+                    OverrideKey("c", ClipTransformMath.PROP_POS_X) to 0.3f,
+                    OverrideKey("c", ClipTransformMath.PROP_OPACITY) to 1.5f,
+                ),
+            )
+        val out = ClipTransformMath.applyCommittedOverrides(base, committed, "c", 1_000_000L)
+        assertFloatNear(1f, out.opacity)
+        val curve = out.curves["posX"]!!
+        assertTrue(curve.keyframes.any { it.timeUs == 1_000_000L && kotlin.math.abs(it.value - 0.3f) < 1e-4f })
+        assertTrue(curve.keyframes.zipWithNext().all { it.second.timeUs > it.first.timeUs })
+    }
+
+    @Test
+    fun selectOverlaySpillsToV3() {
+        fun clip(
+            id: String,
+            track: String,
+            start: Long,
+            dur: Long,
+            payload: com.kinetix3d.model.ClipPayload,
+            asset: String?,
+        ) = com.kinetix3d.model.ClipNode(
+            clipId = id,
+            trackId = track,
+            timelineInUs = start,
+            timelineOutUs = start + dur,
+            assetId = asset,
+            payload = payload,
+        )
+
+        fun track(id: String) = com.kinetix3d.model.TrackNode(trackId = id, type = com.kinetix3d.model.TrackType.VIDEO)
+        val comp =
+            com.kinetix3d.model.CompositionGraph(
+                compositionId = "main",
+                name = "Main",
+                settings = com.kinetix3d.model.CompSettings(1280, 720, 30.0),
+                clips =
+                    kotlinx.collections.immutable.persistentMapOf(
+                        "v1" to clip("v1", "V1", 0L, 6_000_000L, com.kinetix3d.model.VideoClipPayload, "a1"),
+                        "title" to
+                            clip(
+                                "title",
+                                "V2",
+                                2_000_000L,
+                                4_000_000L,
+                                com.kinetix3d.model.TextClipPayload(com.kinetix3d.model.TextSource("T")),
+                                null,
+                            ),
+                        "vid" to clip("vid", "V3", 2_000_000L, 3_000_000L, com.kinetix3d.model.VideoClipPayload, "a2"),
+                    ),
+                tracks = kotlinx.collections.immutable.persistentListOf(track("V1"), track("V2"), track("V3")),
+            )
+        assertEquals("vid", selectOverlayVideoClip(comp, 3_000_000L)?.clipId)
+        assertEquals("title", selectOverlayVideoClip(comp, 5_500_000L)?.clipId)
+        assertEquals("title", selectOverlayVideoClip(comp, 10_000_000L, "title")?.clipId)
+    }
 }

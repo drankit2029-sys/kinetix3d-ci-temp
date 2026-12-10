@@ -15,15 +15,29 @@ import com.kinetix3d.model.KeyframeCurve
 import com.kinetix3d.model.KinetixOperatorCatalog
 import com.kinetix3d.model.NodeGraph
 import com.kinetix3d.model.NodeSchemaIds
+import com.kinetix3d.model.OverrideKey
 import com.kinetix3d.model.ParamChannel
 import com.kinetix3d.model.ParamSpec
 import com.kinetix3d.model.ProjectState
 import com.kinetix3d.model.TimeRemapSpec
+import com.kinetix3d.model.TransformBlock
+import com.kinetix3d.render.ClipTransformMath
+import com.kinetix3d.render.TransformCurveKeys
+
+enum class CurveTargetKind { NODE_PARAM, TRANSFORM_CHANNEL }
+
+data class CurveValueBounds(
+    val min: Float,
+    val max: Float,
+    val unit: String = "",
+)
 
 data class CurveParamTarget(
     val nodeId: String,
     val paramKey: String,
     val label: String,
+    val kind: CurveTargetKind = CurveTargetKind.NODE_PARAM,
+    val bounds: CurveValueBounds = CurveValueBounds(-1f, 1f),
 )
 
 object CurveGraphBinding {
@@ -42,12 +56,20 @@ object CurveGraphBinding {
             val displayName = schema?.displayName ?: node.schemaId
             if (node.params.isNotEmpty()) {
                 for (key in node.params.keys) {
-                    out += CurveParamTarget(node.nodeId, key, "$displayName · $key")
+                    val spec = schema?.params?.firstOrNull { it.key == key } as? ParamSpec.FloatParam
+                    val bounds = if (spec != null) CurveValueBounds(spec.min, spec.max) else CurveValueBounds(0f, 1f)
+                    out += CurveParamTarget(node.nodeId, key, "$displayName · $key", bounds = bounds)
                 }
             } else if (schema != null) {
                 for (spec in schema.params) {
                     if (spec is ParamSpec.FloatParam) {
-                        out += CurveParamTarget(node.nodeId, spec.key, "$displayName · ${spec.key}")
+                        out +=
+                            CurveParamTarget(
+                                node.nodeId,
+                                spec.key,
+                                "$displayName · ${spec.key}",
+                                bounds = CurveValueBounds(spec.min, spec.max),
+                            )
                     }
                 }
             }
@@ -104,6 +126,133 @@ object CurveGraphBinding {
                 flatSpeedCurve(sanitizeRate(remap.rate), clip.durationUs)
             }
         }
+
+    fun listTransformTargets(clipId: String): List<CurveParamTarget> =
+        listOf(
+            CurveParamTarget(
+                clipId,
+                TransformCurveKeys.POS_X,
+                "Position X",
+                CurveTargetKind.TRANSFORM_CHANNEL,
+                CurveValueBounds(-1f, 1f, ""),
+            ),
+            CurveParamTarget(
+                clipId,
+                TransformCurveKeys.POS_Y,
+                "Position Y",
+                CurveTargetKind.TRANSFORM_CHANNEL,
+                CurveValueBounds(-1f, 1f, ""),
+            ),
+            CurveParamTarget(
+                clipId,
+                TransformCurveKeys.SCALE_X,
+                "Scale X",
+                CurveTargetKind.TRANSFORM_CHANNEL,
+                CurveValueBounds(0.05f, 4f, "×"),
+            ),
+            CurveParamTarget(
+                clipId,
+                TransformCurveKeys.SCALE_Y,
+                "Scale Y",
+                CurveTargetKind.TRANSFORM_CHANNEL,
+                CurveValueBounds(0.05f, 4f, "×"),
+            ),
+            CurveParamTarget(
+                clipId,
+                TransformCurveKeys.ROTATION_DEG,
+                "Rotation",
+                CurveTargetKind.TRANSFORM_CHANNEL,
+                CurveValueBounds(-360f, 360f, "°"),
+            ),
+            CurveParamTarget(
+                clipId,
+                TransformCurveKeys.ANCHOR_X,
+                "Anchor X",
+                CurveTargetKind.TRANSFORM_CHANNEL,
+                CurveValueBounds(-0.5f, 0.5f, ""),
+            ),
+            CurveParamTarget(
+                clipId,
+                TransformCurveKeys.ANCHOR_Y,
+                "Anchor Y",
+                CurveTargetKind.TRANSFORM_CHANNEL,
+                CurveValueBounds(-0.5f, 0.5f, ""),
+            ),
+            CurveParamTarget(
+                clipId,
+                TransformCurveKeys.OPACITY,
+                "Opacity",
+                CurveTargetKind.TRANSFORM_CHANNEL,
+                CurveValueBounds(0f, 1f, "%"),
+            ),
+        )
+
+    fun overrideKeyFor(param: CurveParamTarget): OverrideKey =
+        when (param.kind) {
+            CurveTargetKind.TRANSFORM_CHANNEL -> {
+                OverrideKey(
+                    param.nodeId,
+                    TransformCurveKeys.toOverridePropertyPath(param.paramKey) ?: param.paramKey,
+                )
+            }
+
+            CurveTargetKind.NODE_PARAM -> {
+                OverrideKey(param.nodeId, param.paramKey)
+            }
+        }
+
+    fun resolveTransformCurve(
+        transform: TransformBlock,
+        channelKey: String,
+        clipDurationUs: Long,
+    ): KeyframeCurve<Float> {
+        val existing = transform.curves[channelKey]
+        if (existing != null && existing.keyframes.size >= 2) return existing
+        val staticVal =
+            when (channelKey) {
+                TransformCurveKeys.POS_X -> transform.position.x
+                TransformCurveKeys.POS_Y -> transform.position.y
+                TransformCurveKeys.SCALE_X -> transform.scale.x
+                TransformCurveKeys.SCALE_Y -> transform.scale.y
+                TransformCurveKeys.ROTATION_DEG -> ClipTransformMath.extractRotationZDeg(transform.rotation)
+                TransformCurveKeys.ANCHOR_X -> transform.anchor.x
+                TransformCurveKeys.ANCHOR_Y -> transform.anchor.y
+                TransformCurveKeys.OPACITY -> transform.opacity
+                else -> 0f
+            }
+        val safe = if (staticVal.isFinite()) staticVal else 0f
+        val endUs = clipDurationUs.coerceAtLeast(1_000_000L)
+        return KeyframeCurve(
+            listOf(
+                Keyframe(0L, safe, Easing.Linear),
+                Keyframe(endUs, safe, Easing.Linear),
+            ),
+        )
+    }
+
+    fun commitTransformCurve(
+        state: ProjectState,
+        clipId: String,
+        channelKey: String,
+        curve: KeyframeCurve<Float>,
+    ): ProjectState =
+        updateClip(state, clipId) { clip ->
+            clip.copy(transform = clip.transform.copy(curves = clip.transform.curves + (channelKey to curve)))
+        }
+
+    fun applyEasingToSegment(
+        curve: KeyframeCurve<Float>,
+        segmentIndex: Int,
+        easing: Easing,
+    ): KeyframeCurve<Float> {
+        if (segmentIndex !in curve.keyframes.indices || curve.keyframes.size < 2) return curve
+        val keys = curve.keyframes.toMutableList()
+        keys[segmentIndex] = keys[segmentIndex].copy(easing = easing)
+        if (segmentIndex == keys.lastIndex - 1 && easing == Easing.Linear) {
+            keys[keys.lastIndex] = keys[keys.lastIndex].copy(easing = Easing.Linear)
+        }
+        return curve.copy(keyframes = keys)
+    }
 
     /** Returns a copy of [curve] with every keyframe carrying [easing]. */
     fun applyEasingToCurve(

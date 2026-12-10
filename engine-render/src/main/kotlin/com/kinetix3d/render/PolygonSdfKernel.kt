@@ -40,10 +40,27 @@ class PolygonSdfKernel {
         width: Int = 1,
         height: Int = 1,
         outputFramebuffer: Int = 0,
+        sourceTexture: Int = 0,
+        mode: Int = 0,
+        invert: Boolean = false,
+        featherOverride: Float? = null,
+        strokeWidth: Float = 0.01f,
+        tileOffsetX: Float = 0f,
+        tileOffsetY: Float = 0f,
+        tileScaleX: Float = 1f,
+        tileScaleY: Float = 1f,
     ) {
         if (!ensureCreated()) return
-        val (segments, feathers) = flatten(shape)
-        val (segments2, feathers2) = if (second != null) flatten(second) else Pair(emptyList(), emptyList())
+        val effectiveFeather = (featherOverride ?: shape.feather).coerceAtLeast(0f)
+        val (segments, feathers) = flatten(shape, effectiveFeather)
+        val (segments2, feathers2) =
+            if (second !=
+                null
+            ) {
+                flatten(second, effectiveFeather)
+            } else {
+                Pair(emptyList(), emptyList())
+            }
         val segCount = min(MAX_SEGMENTS, segments.size)
         val segCount2 = min(MAX_SEGMENTS - segCount, segments2.size)
 
@@ -113,14 +130,29 @@ class PolygonSdfKernel {
             1f,
             shape.opacity.coerceIn(0f, 1f),
         )
-        GLES20.glUniform1f(GLES20.glGetUniformLocation(quad.programId, "uFeather"), shape.feather.coerceAtLeast(0f))
-        GLES20.glUniform1i(GLES20.glGetUniformLocation(quad.programId, "uMode"), 0) // fill default
-        GLES20.glUniform1f(GLES20.glGetUniformLocation(quad.programId, "uStrokeWidth"), 0.01f)
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(quad.programId, "uFeather"), effectiveFeather)
+        GLES20.glUniform1i(GLES20.glGetUniformLocation(quad.programId, "uMode"), mode.coerceIn(0, 2))
+        GLES20.glUniform1f(
+            GLES20.glGetUniformLocation(quad.programId, "uStrokeWidth"),
+            strokeWidth.coerceAtLeast(0.001f),
+        )
         GLES20.glUniform1i(GLES20.glGetUniformLocation(quad.programId, "uUseSecond"), if (segCount2 > 0) 1 else 0)
         GLES20.glUniform1i(GLES20.glGetUniformLocation(quad.programId, "uCsgOp"), shape.booleanOp.ordinal)
+        GLES20.glUniform1i(GLES20.glGetUniformLocation(quad.programId, "uInvert"), if (invert) 1 else 0)
+        GLES20.glUniform2f(GLES20.glGetUniformLocation(quad.programId, "uTileOffset"), tileOffsetX, tileOffsetY)
+        GLES20.glUniform2f(GLES20.glGetUniformLocation(quad.programId, "uTileScale"), tileScaleX, tileScaleY)
+        val hasSource = sourceTexture != 0
+        GLES20.glUniform1i(GLES20.glGetUniformLocation(quad.programId, "uHasSource"), if (hasSource) 1 else 0)
+        if (hasSource) {
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, sourceTexture)
+            GLES20.glUniform1i(GLES20.glGetUniformLocation(quad.programId, "uSource"), 0)
+        }
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, outputFramebuffer)
         GLES20.glViewport(0, 0, width, height)
         quad.draw()
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
         GLES30.glBindBufferBase(GLES30.GL_UNIFORM_BUFFER, 0, 0)
         GLES30.glBindBuffer(GLES30.GL_UNIFORM_BUFFER, 0)
     }
@@ -134,7 +166,10 @@ class PolygonSdfKernel {
         ready = false
     }
 
-    private fun flatten(shape: PolygonShape): Pair<List<FloatArray>, List<FloatArray>> {
+    internal fun flatten(
+        shape: PolygonShape,
+        feather: Float = shape.feather,
+    ): Pair<List<FloatArray>, List<FloatArray>> {
         val verts = shape.vertices
         if (verts.size < 2) return Pair(emptyList(), emptyList())
         val segs = ArrayList<FloatArray>(verts.size * 4)
@@ -144,7 +179,7 @@ class PolygonSdfKernel {
         for (i in 0 until last) {
             val a = verts[i]
             val b = verts[(i + 1) % count]
-            appendSegment(segs, feathers, a, b, shape.feather)
+            appendSegment(segs, feathers, a, b, feather.coerceAtLeast(0f))
         }
         return Pair(segs.take(MAX_SEGMENTS), feathers.take(MAX_SEGMENTS))
     }

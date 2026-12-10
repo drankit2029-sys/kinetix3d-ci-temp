@@ -816,6 +816,7 @@ class CompositeKernel {
     private var opacityExt = -1
     private var matrixExt = -1
     private var blendModeExt = -1
+    private var premul2d = -1
 
     fun initialize(): Boolean {
         if (!quad2d.create(FRAGMENT_SHADER_2D)) return false
@@ -825,6 +826,7 @@ class CompositeKernel {
         opacity2d = GLES20.glGetUniformLocation(quad2d.programId, "uOpacity")
         matrix2d = GLES20.glGetUniformLocation(quad2d.programId, "uOverlayMatrix")
         blendMode2d = GLES20.glGetUniformLocation(quad2d.programId, "uBlendMode")
+        premul2d = GLES20.glGetUniformLocation(quad2d.programId, "uOverlayPremultiplied")
         baseExt = GLES20.glGetUniformLocation(quadExternal.programId, "uBase")
         overlayExt = GLES20.glGetUniformLocation(quadExternal.programId, "uOverlay")
         opacityExt = GLES20.glGetUniformLocation(quadExternal.programId, "uOpacity")
@@ -843,6 +845,7 @@ class CompositeKernel {
         overlayExternal: Boolean,
         overlayMatrix: FloatArray?,
         blendMode: Int = 0,
+        overlayPremultiplied: Boolean = false,
     ) {
         val quad = if (overlayExternal) quadExternal else quad2d
         val baseLoc = if (overlayExternal) baseExt else base2d
@@ -865,6 +868,7 @@ class CompositeKernel {
         GLES20.glUniform1f(opacityLoc, opacity)
         GLES20.glUniformMatrix4fv(matrixLoc, 1, false, overlayMatrix ?: IDENTITY, 0)
         GLES20.glUniform1i(blendLoc, blendMode)
+        if (!overlayExternal && premul2d >= 0) GLES20.glUniform1i(premul2d, if (overlayPremultiplied) 1 else 0)
         quad.draw()
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
@@ -910,6 +914,7 @@ class CompositeKernel {
             uniform float uOpacity;
             uniform mat4 uOverlayMatrix;
             uniform int uBlendMode;
+            uniform int uOverlayPremultiplied;
             vec3 blend(vec3 base, vec3 overlay) {
                 if (uBlendMode == 1) return 1.0 - (1.0 - base) * (1.0 - overlay);
                 if (uBlendMode == 2) return base * overlay;
@@ -920,8 +925,16 @@ class CompositeKernel {
                 vec4 base = texture2D(uBase, vUv);
                 vec2 uv = (uOverlayMatrix * vec4(vUv, 0.0, 1.0)).xy;
                 vec4 overlay = texture2D(uOverlay, uv);
-                vec3 blended = blend(base.rgb, overlay.rgb);
-                gl_FragColor = vec4(mix(base.rgb, blended, overlay.a * uOpacity), 1.0);
+                float effAlpha = clamp(overlay.a * uOpacity, 0.0, 1.0);
+                if (uOverlayPremultiplied == 1 && uBlendMode == 0) {
+                    gl_FragColor = vec4(overlay.rgb * uOpacity + base.rgb * (1.0 - effAlpha), 1.0);
+                } else {
+                    vec3 straightOverlay = (uOverlayPremultiplied == 1 && overlay.a > 1e-4)
+                        ? clamp(overlay.rgb / overlay.a, 0.0, 1.0)
+                        : overlay.rgb;
+                    vec3 blended = blend(base.rgb, straightOverlay);
+                    gl_FragColor = vec4(mix(base.rgb, blended, effAlpha), 1.0);
+                }
             }
         """
 
