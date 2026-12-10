@@ -328,14 +328,14 @@ val_b=$(find_node_bounds "VALUE") || { echo "UI_NODE_NOT_FOUND needle=VALUE"; ex
 read -r vx1 vy1 vx2 vy2 <<< "$val_b"
 ge_x=$(( (vx1 + vx2) / 2 ))
 ge_y=$(( (vy1 + vy2) / 2 ))
-adb -s "$PHONE" shell input swipe "$ge_x" "$ge_y" "$ge_x" $(( ge_y - 260 )) 260
+adb -s "$PHONE" shell input swipe "$ge_x" "$ge_y" "$ge_x" $(( ge_y - 520 )) 400
 sleep 0.5
 tap_node "Position X"
 tap_node "Snap Out"
 # Scroll back up from "Position X" row so "+ Key" and "curve_graph_canvas" are fully onscreen
 px_b=$(find_node_bounds "Position X") || { echo "UI_NODE_NOT_FOUND needle=Position X"; exit 1; }
 read -r px1 py1 px2 py2 <<< "$px_b"
-adb -s "$PHONE" shell input swipe $(( (px1 + px2) / 2 )) $(( (py1 + py2) / 2 )) $(( (px1 + px2) / 2 )) $(( (py1 + py2) / 2 + 260 )) 260
+adb -s "$PHONE" shell input swipe $(( (px1 + px2) / 2 )) $(( (py1 + py2) / 2 )) $(( (px1 + px2) / 2 )) $(( (py1 + py2) / 2 + 520 )) 400
 sleep 0.5
 tap_node "+ Key"
 gc_b=$(find_node_bounds "curve_graph_canvas") || { echo "UI_NODE_NOT_FOUND needle=curve_graph_canvas"; exit 1; }
