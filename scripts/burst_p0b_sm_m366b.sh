@@ -263,6 +263,12 @@ read -r dx1 dy1 dx2 dy2 <<< "$del_b"
 pill_row_y=$(( (dy1 + dy2) / 2 ))
 adb -s "$PHONE" shell input swipe $(( D0_W * 85 / 100 )) "$pill_row_y" $(( D0_W * 20 / 100 )) "$pill_row_y" 250
 sleep 0.5
+# Harness adaptation (documented): pill-row swipe can overshoot the Mask pill by
+# ~100px on this device (pill widths differ from reference); swipe back once if needed.
+if ! find_node_bounds "Timeline Mask" >/dev/null 2>&1; then
+  adb -s "$PHONE" shell input swipe $(( D0_W * 20 / 100 )) "$pill_row_y" $(( D0_W * 45 / 100 )) "$pill_row_y" 250
+  sleep 0.5
+fi
 tap_node "Timeline Mask"
 tap_node "Ellipse"
 fb=$(find_node_bounds "Feather") || { echo "UI_NODE_NOT_FOUND needle=Feather"; exit 1; }
