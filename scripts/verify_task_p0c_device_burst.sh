@@ -339,38 +339,41 @@ def main():
         tap_at(display, x, y)
         return
     if mode == "tap-result-row":
-        # Screenshot-guided: scan the card's right padding column (x = w-80) so
-        # result text glyphs never split the band. Tap the first tall card band
-        # below the filter chips.
-        shot = subprocess.run(["adb", "-s", PHONE, "exec-out", "screencap", "-p"], capture_output=True, timeout=60)
-        png = shot.stdout
-        if not png:
-            print("screencap empty", file=sys.stderr); sys.exit(2)
-        import io
-        from PIL import Image
-        im = Image.open(io.BytesIO(png)).convert("RGB")
-        w, h = im.size
-        x = w - 80
-        def close(px, target, tol=9):
-            return all(abs(px[i] - target[i]) <= tol for i in range(3))
-        card = (26, 31, 40)
-        bands = []
-        y = 900
-        while y < h:
-            if close(im.getpixel((x, y)), card):
-                top = y
-                while y < h and close(im.getpixel((x, y)), card):
-                    y += 1
-                if y - top >= 100:
-                    bands.append((top, y))
-            else:
-                y += 1
-        if not bands:
-            print(f"result row band not found (x={x}, bands<100px discarded)", file=sys.stderr); sys.exit(2)
-        top, bottom = bands[0]
-        ty = (top + bottom) // 2
-        print(f"TAP(result-row) at {w // 2},{ty} band {top}-{bottom}")
-        tap_at(display, w // 2, ty)
+        # tap-result-row <needle> -- tap the first search result below the
+        # search field. The typed query itself also carries the needle text
+        # (inside the field bounds), so candidates must sit below the field.
+        needle = args[0] if args else ""
+        xml = dump_xml(display)
+        field_bottom = None
+        for m in re.finditer(r'<node[^>]*>', xml):
+            tag = m.group(0)
+            d = re.search(r'content-desc="([^"]*)"', tag)
+            if d and d.group(1) == "Operator search field":
+                bm = re.search(r'bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', tag)
+                if bm:
+                    field_bottom = int(bm.group(4))
+                    break
+        exact, sub = [], []
+        for m in re.finditer(r'<node[^>]*>', xml):
+            tag = m.group(0)
+            t = re.search(r'text="([^"]*)"', tag)
+            bm = re.search(r'bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', tag)
+            if not t or not bm:
+                continue
+            val = html.unescape(t.group(1))
+            x1, y1, x2, y2 = map(int, bm.groups())
+            if field_bottom is not None and y1 < field_bottom + 20:
+                continue
+            if val == needle:
+                exact.append(((x1 + x2) // 2, (y1 + y2) // 2))
+            elif needle and needle in val:
+                sub.append(((x1 + x2) // 2, (y1 + y2) // 2))
+        cands = exact or sub
+        if not cands:
+            print(f"result row not found for {needle!r}", file=sys.stderr); sys.exit(2)
+        cx, cy = cands[0]
+        print(f"TAP(result-row) {needle!r} at {cx},{cy}")
+        tap_at(display, cx, cy)
         return
     if mode == "tap-text-dy":
         # tap-text-dy <text> <dy> -- tap dump center offset in y (IME layout shifts).
@@ -452,7 +455,7 @@ ui_insert_operator() {
   sleep 3
   # 1) Screenshot-guided row tap (card padding column, past any text).
   if python3 "$UI_PY" "$PHONE" has-text "Add Operator" 2>/dev/null; then
-    if python3 "$UI_PY" "$PHONE" tap-result-row >/dev/null 2>&1; then
+    if python3 "$UI_PY" "$PHONE" tap-result-row "$2" >/dev/null 2>&1; then
       sleep 3
     else
       ui_tap_text "$2"
