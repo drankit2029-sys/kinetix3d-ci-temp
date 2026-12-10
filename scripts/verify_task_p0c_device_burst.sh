@@ -429,6 +429,17 @@ ui_insert_operator() {
     sleep 3
   fi
   if python3 "$UI_PY" "$PHONE" has-text "Add Operator" 2>/dev/null; then
+    # Last resort: grid-tap the first-result row band (visual center is stable
+    # ~1150 with IME open; grid guarantees a hit inside the row span).
+    for gy in 1000 1100 1150 1200 1300; do
+      adb_phone shell input tap 540 "$gy" >/dev/null 2>&1 || true
+      sleep 2
+      if ! python3 "$UI_PY" "$PHONE" has-text "Add Operator" 2>/dev/null; then
+        break
+      fi
+    done
+  fi
+  if python3 "$UI_PY" "$PHONE" has-text "Add Operator" 2>/dev/null; then
     fail "insert failed for $2 (search sheet still open)"
   fi
 }
