@@ -402,19 +402,19 @@ ui_swipe_text_rel() {
 }
 
 ui_swipe_text_rel_soft() {
-  python3 "$UI_PY" "$PHONE" swipe-text-rel "$1" "$2" "$3" "$4" "$5" "$6" >/dev/null 2>&1
+  python3 "$UI_PY" "$PHONE" swipe-text-rel "$1" "$2" "$3" "$4" "$5" "$6" >/dev/null 2>&1 || true
 }
 
 ui_tap_text_soft() {
-  python3 "$UI_PY" "$PHONE" tap-text "$1" >/dev/null 2>&1
+  python3 "$UI_PY" "$PHONE" tap-text "$1" >/dev/null 2>&1 || true
 }
 
 ui_tap_desc_soft() {
-  python3 "$UI_PY" "$PHONE" tap-desc "$1" >/dev/null 2>&1
+  python3 "$UI_PY" "$PHONE" tap-desc "$1" >/dev/null 2>&1 || true
 }
 
 ui_swipe_text_soft() {
-  python3 "$UI_PY" "$PHONE" swipe-text "$1" "$2" "$3" "$4" >/dev/null 2>&1
+  python3 "$UI_PY" "$PHONE" swipe-text "$1" "$2" "$3" "$4" >/dev/null 2>&1 || true
 }
 
 ui_tap_text_d() {
@@ -423,7 +423,7 @@ ui_tap_text_d() {
 }
 
 ui_tap_text_d_soft() {
-  python3 "$UI_PY" "$PHONE" tap-text "display=$1" "$2" >/dev/null 2>&1
+  python3 "$UI_PY" "$PHONE" tap-text "display=$1" "$2" >/dev/null 2>&1 || true
 }
 
 ui_center_of_text() {
