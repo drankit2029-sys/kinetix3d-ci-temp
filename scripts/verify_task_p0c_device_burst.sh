@@ -487,7 +487,9 @@ ui_scroll_until_text() {
     if python3 "$UI_PY" "$PHONE" has-text "$1" 2>/dev/null; then
       return 0
     fi
-    adb_phone shell input swipe 540 1800 540 900 400 >/dev/null 2>&1 || true
+    # Swipe from the left padding column: a start point on a slider would
+    # drag the control instead of scrolling the sheet.
+    adb_phone shell input swipe 60 1800 60 900 400 >/dev/null 2>&1 || true
     sleep 1
     tries=$((tries + 1))
   done
@@ -747,10 +749,16 @@ dismiss_sheets
 # ---------------------------------------------------------------------------
 open_keyer_sheet() {
   open_fx_sheet
-  if ! python3 "$UI_PY" "$PHONE" has-text "Tolerance" 2>/dev/null; then
+  # "Chroma Key" is the top mode chip of the expanded keyer inspector; the
+  # Keyer stack chip toggles expansion, so retry the toggle before giving up.
+  local i
+  for i in 1 2 3; do
+    if python3 "$UI_PY" "$PHONE" has-text "Chroma Key" 2>/dev/null; then
+      return 0
+    fi
     ui_tap_text_soft "Keyer" || true
     sleep 1
-  fi
+  done
 }
 
 adb_phone shell am force-stop "$PACKAGE" >/dev/null 2>&1 || true
