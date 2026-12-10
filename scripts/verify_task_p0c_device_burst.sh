@@ -883,6 +883,7 @@ assert_zero_gl_errors
 # ---------------------------------------------------------------------------
 # Check 3: Text2D styled title over live video.
 # ---------------------------------------------------------------------------
+relaunch_app
 open_fx_sheet
 ui_tap_text "+ Text"
 sleep 2
