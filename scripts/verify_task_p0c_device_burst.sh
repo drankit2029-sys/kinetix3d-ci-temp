@@ -639,7 +639,11 @@ open_fx_sheet() {
   if python3 "$UI_PY" "$PHONE" has-text "FX Stack" 2>/dev/null; then
     return 0
   fi
-  ui_tap_text "FX"
+  # Prefer the bottom-dock icon by content-desc: a plain text match can hit the
+  # inspector's top "FX" tab instead of the dock.
+  if ! python3 "$UI_PY" "$PHONE" tap-desc "FX" >/dev/null 2>&1; then
+    ui_tap_text "FX"
+  fi
   sleep 1
 }
 
