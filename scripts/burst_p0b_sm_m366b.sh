@@ -33,12 +33,12 @@ stop_vd() {
     kill -TERM "$SCRCPY_PID" 2>/dev/null || true
     local _i _st=""
     for _i in $(seq 1 20); do
-      _st=$(ps -o stat= -p "$SCRCPY_PID" 2>/dev/null | tr -d ' ')
+      _st=$(ps -o stat= -p "$SCRCPY_PID" 2>/dev/null | tr -d ' ' || true)
       [ -z "$_st" ] && break
       case "$_st" in Z*) break ;; esac
       sleep 0.25
     done
-    _st=$(ps -o stat= -p "$SCRCPY_PID" 2>/dev/null | tr -d ' ')
+    _st=$(ps -o stat= -p "$SCRCPY_PID" 2>/dev/null | tr -d ' ' || true)
     if [ -n "$_st" ]; then
       case "$_st" in Z*) ;; *) kill -9 "$SCRCPY_PID" 2>/dev/null || true ;; esac
     fi
