@@ -5,9 +5,74 @@
 
 package com.kinetix3d.model
 
+import kotlin.math.roundToLong
+
 const val MIN_CLIP_DURATION_US: Long = 100_000L
 
 object ProjectEditor {
+    private fun finiteMediaDurationUs(
+        state: ProjectState,
+        clip: ClipNode,
+    ): Long? {
+        if (clip.assetId == null) return null
+        if (clip.payload !is VideoClipPayload && clip.payload !is AudioClipPayload) return null
+        val asset = state.mediaPool[clip.assetId] ?: return null
+        if (asset.kind == AssetKind.IMAGE || asset.durationUs <= 0L) return null
+        return asset.durationUs
+    }
+
+    private fun finiteMediaDurationForAsset(
+        state: ProjectState,
+        assetId: String?,
+        @Suppress("UNUSED_PARAMETER") isAudio: Boolean,
+    ): Long? {
+        if (assetId == null) return null
+        val asset = state.mediaPool[assetId] ?: return null
+        if (asset.kind == AssetKind.IMAGE || asset.durationUs <= 0L) return null
+        return asset.durationUs
+    }
+
+    private fun linkedGroup(
+        composition: CompositionGraph,
+        clip: ClipNode,
+    ): List<ClipNode> =
+        if (clip.linkGroupId == null) {
+            listOf(clip)
+        } else {
+            composition.clips.values.filter { it.linkGroupId == clip.linkGroupId }
+        }
+
+    private fun uniqueLinkGroupId(
+        composition: CompositionGraph,
+        base: String,
+    ): String {
+        val used =
+            composition.clips.values
+                .mapNotNull { it.linkGroupId }
+                .toSet()
+        if (base !in used) return base
+        var index = 2
+        while ("$base-$index" in used) index++
+        return "$base-$index"
+    }
+
+    private fun computeSplitSourceOutUs(
+        clip: ClipNode,
+        atUs: Long,
+    ): Long? {
+        val sourceSpan = clip.sourceOutUs - clip.sourceInUs
+        val timelineSpan = clip.durationUs
+        if (sourceSpan < 2L || timelineSpan <= 0L) return null
+        if (sourceSpan == timelineSpan) {
+            return (clip.sourceInUs + (atUs - clip.timelineInUs)).coerceIn(clip.sourceInUs + 1L, clip.sourceOutUs - 1L)
+        }
+        val proportional =
+            clip.sourceInUs +
+                (((atUs - clip.timelineInUs).toDouble() / timelineSpan.toDouble()) * sourceSpan.toDouble())
+                    .roundToLong()
+        return proportional.coerceIn(clip.sourceInUs + 1L, clip.sourceOutUs - 1L)
+    }
+
     /**
      * Splits [clipId] at [atUs]. The left half keeps the original id; the right
      * half gets a unique `<id>-b` (then `-c`, …) id. Returns the original state
@@ -22,25 +87,69 @@ object ProjectEditor {
         val clip = composition.clips[clipId] ?: return state
         if (atUs <= clip.timelineInUs + MIN_CLIP_DURATION_US) return state
         if (atUs >= clip.timelineOutUs - MIN_CLIP_DURATION_US) return state
-        val leftSourceOut = clip.sourceInUs + (atUs - clip.timelineInUs)
+        val primaryLeftSourceOut = computeSplitSourceOutUs(clip, atUs) ?: return state
+        val leftLinkGroup = clip.linkGroupId
+        var clips = composition.clips
         val left =
             clip.copy(
                 timelineOutUs = atUs,
-                sourceOutUs = leftSourceOut.coerceAtMost(clip.sourceOutUs),
+                sourceOutUs = primaryLeftSourceOut,
+                linkGroupId = leftLinkGroup,
             )
+        val rightLinkGroup =
+            leftLinkGroup?.let { uniqueLinkGroupId(composition, "$it-r") }
         val right =
             clip.copy(
                 clipId = uniqueClipId(composition, clipId),
                 timelineInUs = atUs,
-                sourceInUs = left.sourceOutUs,
+                sourceInUs = primaryLeftSourceOut,
+                linkGroupId = rightLinkGroup,
             )
-        val updatedComposition =
-            composition.copy(
-                clips =
-                    composition.clips
-                        .putting(left.clipId, left)
-                        .putting(right.clipId, right),
-            )
+        clips = clips.putting(left.clipId, left).putting(right.clipId, right)
+        if (leftLinkGroup != null) {
+            val companions =
+                composition.clips.values.filter { it.clipId != clipId && it.linkGroupId == leftLinkGroup }
+            for (c in companions) {
+                val spans =
+                    atUs > c.timelineInUs + MIN_CLIP_DURATION_US && atUs < c.timelineOutUs - MIN_CLIP_DURATION_US
+                when {
+                    spans -> {
+                        val cLeftSourceOut = computeSplitSourceOutUs(c, atUs)
+                        if (cLeftSourceOut != null) {
+                            val cLeft =
+                                c.copy(
+                                    timelineOutUs = atUs,
+                                    sourceOutUs = cLeftSourceOut,
+                                    linkGroupId = leftLinkGroup,
+                                )
+                            val cRight =
+                                c.copy(
+                                    clipId = uniqueClipId(composition.copy(clips = clips), c.clipId),
+                                    timelineInUs = atUs,
+                                    sourceInUs = cLeftSourceOut,
+                                    linkGroupId = rightLinkGroup,
+                                )
+                            clips = clips.putting(cLeft.clipId, cLeft).putting(cRight.clipId, cRight)
+                        } else {
+                            clips = clips.putting(c.clipId, c.copy(linkGroupId = null))
+                        }
+                    }
+
+                    c.timelineOutUs <= atUs -> {
+                        clips = clips.putting(c.clipId, c.copy(linkGroupId = leftLinkGroup))
+                    }
+
+                    c.timelineInUs >= atUs -> {
+                        clips = clips.putting(c.clipId, c.copy(linkGroupId = rightLinkGroup))
+                    }
+
+                    else -> {
+                        clips = clips.putting(c.clipId, c.copy(linkGroupId = null))
+                    }
+                }
+            }
+        }
+        val updatedComposition = composition.copy(clips = clips)
         return state.copy(
             compositions = state.compositions.putting(composition.compositionId, updatedComposition),
         )
@@ -60,6 +169,98 @@ object ProjectEditor {
         return ids.fold(state) { current, id -> splitClip(current, id, atUs) }
     }
 
+    fun trimClip(
+        state: ProjectState,
+        clipId: String,
+        newInUs: Long,
+        newOutUs: Long,
+    ): ProjectState {
+        val composition = state.activeComposition()
+        val clip = composition.clips[clipId] ?: return state
+        val group = linkedGroup(composition, clip)
+        val groupIds = group.map { it.clipId }.toSet()
+        val reqDeltaIn = newInUs - clip.timelineInUs
+        val reqDeltaOut = newOutUs - clip.timelineOutUs
+        var minDeltaIn = Long.MIN_VALUE
+        var maxDeltaIn = Long.MAX_VALUE
+        var minDeltaOut = Long.MIN_VALUE
+        var maxDeltaOut = Long.MAX_VALUE
+        for (m in group) {
+            val onTrack =
+                composition.clips.values.filter { it.trackId == m.trackId && it.clipId !in groupIds }
+            val leftNeighbor =
+                onTrack.filter { it.timelineOutUs <= m.timelineInUs }.maxByOrNull { it.timelineOutUs }
+            val rightNeighbor =
+                onTrack.filter { it.timelineInUs >= m.timelineOutUs }.minByOrNull { it.timelineInUs }
+            val sourceSpan = (m.sourceOutUs - m.sourceInUs).coerceAtLeast(1L)
+            val memberMinDeltaIn =
+                maxOf(
+                    -m.timelineInUs,
+                    -m.sourceInUs,
+                    leftNeighbor?.let { it.timelineOutUs - m.timelineInUs } ?: Long.MIN_VALUE,
+                )
+            val memberMaxDeltaIn = minOf(m.durationUs - MIN_CLIP_DURATION_US, sourceSpan - 1L)
+            val memberMinDeltaOut =
+                maxOf(MIN_CLIP_DURATION_US - m.durationUs, -(sourceSpan - 1L))
+            val memberMaxDeltaOut =
+                minOf(
+                    rightNeighbor?.let { it.timelineInUs - m.timelineOutUs } ?: Long.MAX_VALUE,
+                    finiteMediaDurationUs(state, m)?.let { it - m.sourceOutUs } ?: Long.MAX_VALUE,
+                )
+            minDeltaIn = maxOf(minDeltaIn, memberMinDeltaIn)
+            maxDeltaIn = minOf(maxDeltaIn, memberMaxDeltaIn)
+            minDeltaOut = maxOf(minDeltaOut, memberMinDeltaOut)
+            maxDeltaOut = minOf(maxDeltaOut, memberMaxDeltaOut)
+        }
+        if (minDeltaIn > maxDeltaIn || minDeltaOut > maxDeltaOut) return state
+        var deltaIn = 0L
+        var deltaOut = 0L
+        when {
+            reqDeltaIn != 0L && reqDeltaOut == 0L -> {
+                deltaIn = reqDeltaIn.coerceIn(minDeltaIn, maxDeltaIn)
+            }
+
+            reqDeltaOut != 0L && reqDeltaIn == 0L -> {
+                deltaOut = reqDeltaOut.coerceIn(minDeltaOut, maxDeltaOut)
+            }
+
+            reqDeltaIn != 0L && reqDeltaOut != 0L -> {
+                deltaIn = reqDeltaIn.coerceIn(minDeltaIn, maxDeltaIn)
+                val adjMinDeltaOut =
+                    group.maxOf { m ->
+                        maxOf(
+                            MIN_CLIP_DURATION_US - (m.durationUs - deltaIn),
+                            -((m.sourceOutUs - (m.sourceInUs + deltaIn)) - 1L),
+                        )
+                    }
+                if (adjMinDeltaOut > maxDeltaOut) return state
+                deltaOut = reqDeltaOut.coerceIn(adjMinDeltaOut, maxDeltaOut)
+            }
+
+            else -> {
+                return state
+            }
+        }
+        if (deltaIn == 0L && deltaOut == 0L) return state
+        var clips = composition.clips
+        for (m in group) {
+            clips =
+                clips.putting(
+                    m.clipId,
+                    m.copy(
+                        timelineInUs = m.timelineInUs + deltaIn,
+                        timelineOutUs = m.timelineOutUs + deltaOut,
+                        sourceInUs = m.sourceInUs + deltaIn,
+                        sourceOutUs = m.sourceOutUs + deltaOut,
+                    ),
+                )
+        }
+        val updatedComposition = composition.copy(clips = clips)
+        return state.copy(
+            compositions = state.compositions.putting(composition.compositionId, updatedComposition),
+        )
+    }
+
     /**
      * Trims the clip's out point and shifts every later clip on the same track
      * by the same delta, closing or opening the gap.
@@ -71,28 +272,52 @@ object ProjectEditor {
     ): ProjectState {
         val composition = state.activeComposition()
         val clip = composition.clips[clipId] ?: return state
-        val clampedOut = newOutUs.coerceAtLeast(clip.timelineInUs + MIN_CLIP_DURATION_US)
-        val delta = clampedOut - clip.timelineOutUs
+        val group = linkedGroup(composition, clip)
+        val groupIds = group.map { it.clipId }.toSet()
+        val reqDelta = newOutUs - clip.timelineOutUs
+        if (reqDelta == 0L) return state
+        var minDelta = Long.MIN_VALUE
+        var maxDelta = Long.MAX_VALUE
+        for (m in group) {
+            minDelta = maxOf(minDelta, MIN_CLIP_DURATION_US - m.durationUs, 1L - (m.sourceOutUs - m.sourceInUs))
+            maxDelta =
+                minOf(maxDelta, finiteMediaDurationUs(state, m)?.let { it - m.sourceOutUs } ?: Long.MAX_VALUE)
+            for (d in composition.clips.values) {
+                if (d.clipId in groupIds || d.trackId != m.trackId) continue
+                if (d.timelineInUs >= m.timelineOutUs) {
+                    // Downstream shifts by the same delta, preserving its gap to
+                    // m's new out point; only the >= 0 timeline bound can bind.
+                    minDelta = maxOf(minDelta, -d.timelineInUs)
+                }
+            }
+        }
+        if (minDelta > maxDelta) return state
+        val delta = reqDelta.coerceIn(minDelta, maxDelta)
         if (delta == 0L) return state
-        val trimmed =
-            clip.copy(
-                timelineOutUs = clampedOut,
-                sourceOutUs = (clip.sourceOutUs + delta).coerceAtLeast(clip.sourceInUs),
-            )
-        var updatedClips = composition.clips.putting(clipId, trimmed)
-        composition.clips.forEach { (id, other) ->
-            if (id != clipId && other.trackId == clip.trackId && other.timelineInUs >= clip.timelineOutUs) {
-                updatedClips =
-                    updatedClips.putting(
-                        id,
-                        other.copy(
-                            timelineInUs = (other.timelineInUs + delta).coerceAtLeast(0L),
-                            timelineOutUs = (other.timelineOutUs + delta).coerceAtLeast(MIN_CLIP_DURATION_US),
+        var clips = composition.clips
+        for (m in group) {
+            clips =
+                clips.putting(
+                    m.clipId,
+                    m.copy(timelineOutUs = m.timelineOutUs + delta, sourceOutUs = m.sourceOutUs + delta),
+                )
+        }
+        for (d in composition.clips.values) {
+            if (d.clipId in groupIds) continue
+            val isDownstreamOfGroup =
+                group.any { it.trackId == d.trackId && d.timelineInUs >= it.timelineOutUs }
+            if (isDownstreamOfGroup) {
+                clips =
+                    clips.putting(
+                        d.clipId,
+                        d.copy(
+                            timelineInUs = (d.timelineInUs + delta).coerceAtLeast(0L),
+                            timelineOutUs = d.timelineOutUs + delta,
                         ),
                     )
             }
         }
-        val updatedComposition = composition.copy(clips = updatedClips)
+        val updatedComposition = composition.copy(clips = clips)
         return state.copy(
             compositions = state.compositions.putting(composition.compositionId, updatedComposition),
         )
@@ -112,7 +337,7 @@ object ProjectEditor {
         if (clip.payload !is VideoClipPayload) return state
         if (clip.linkGroupId != null) return state
         val audioTrackId = nextAudioTrackId(composition)
-        val linkGroup = "link-$clipId"
+        val linkGroup = uniqueLinkGroupId(composition, "link-$clipId")
         val audioClip =
             clip.copy(
                 clipId = uniqueClipId(composition, "$clipId-audio"),
@@ -169,9 +394,31 @@ object ProjectEditor {
         val composition = state.activeComposition()
         val track = composition.tracks.firstOrNull { it.trackId == trackId } ?: return state
         if (track.type != TrackType.VIDEO) return state
-        val start = startUs.coerceAtLeast(0L)
-        val duration = durationUs.coerceAtLeast(MIN_CLIP_DURATION_US)
         val sourceIn = sourceInUs.coerceAtLeast(0L)
+        val duration =
+            run {
+                val mediaMax = finiteMediaDurationForAsset(state, assetId, isAudio = false)
+                if (mediaMax != null) {
+                    if (sourceIn + MIN_CLIP_DURATION_US > mediaMax) return state
+                    durationUs.coerceIn(MIN_CLIP_DURATION_US, mediaMax - sourceIn)
+                } else {
+                    durationUs.coerceAtLeast(MIN_CLIP_DURATION_US)
+                }
+            }
+        var candidateStart = startUs.coerceAtLeast(0L)
+        val existing =
+            composition.clips.values
+                .filter { it.trackId == trackId }
+                .sortedBy { it.timelineInUs }
+        for (other in existing) {
+            if (other.timelineOutUs <= candidateStart) continue
+            if (other.timelineInUs < candidateStart + duration) {
+                candidateStart = other.timelineOutUs
+            } else {
+                break
+            }
+        }
+        val start = candidateStart
         val clip =
             ClipNode(
                 clipId = uniqueClipId(composition, "clip-${composition.clips.size + 1}"),
@@ -228,8 +475,17 @@ object ProjectEditor {
         val targetType = if (isAudio) TrackType.AUDIO else TrackType.VIDEO
         val payload: ClipPayload = if (isAudio) AudioClipPayload else VideoClipPayload
         val safeStart = startUs.coerceAtLeast(0L)
-        val safeDur = durationUs.coerceAtLeast(MIN_CLIP_DURATION_US)
         val safeSourceIn = sourceInUs.coerceAtLeast(0L)
+        val safeDur =
+            run {
+                val mediaMax = finiteMediaDurationForAsset(state, assetId, isAudio = isAudio)
+                if (mediaMax != null) {
+                    if (safeSourceIn + MIN_CLIP_DURATION_US > mediaMax) return state
+                    durationUs.coerceIn(MIN_CLIP_DURATION_US, mediaMax - safeSourceIn)
+                } else {
+                    durationUs.coerceAtLeast(MIN_CLIP_DURATION_US)
+                }
+            }
         val safeEnd = safeStart + safeDur
 
         fun hasOverlap(trackId: String): Boolean =
@@ -346,9 +602,12 @@ object ProjectEditor {
         val composition = state.activeComposition()
         val clip = composition.clips[clipId] ?: return state
         if (deltaUs == 0L) return state
-        val newIn = (clip.sourceInUs + deltaUs).coerceAtLeast(0L)
-        val actualDelta = newIn - clip.sourceInUs
+        val minDelta = -clip.sourceInUs
+        val maxDelta = finiteMediaDurationUs(state, clip)?.let { it - clip.sourceOutUs } ?: Long.MAX_VALUE
+        if (minDelta > maxDelta) return state
+        val actualDelta = deltaUs.coerceIn(minDelta, maxDelta)
         if (actualDelta == 0L) return state
+        val newIn = clip.sourceInUs + actualDelta
         val slipped =
             clip.copy(
                 sourceInUs = newIn,
@@ -380,9 +639,24 @@ object ProjectEditor {
         if (index < 0) return state
         val previous = trackClips.getOrNull(index - 1)
         val next = trackClips.getOrNull(index + 1)
-        val newStart = (clip.timelineInUs + deltaUs).coerceAtLeast(0L)
-        val actualDelta = newStart - clip.timelineInUs
+        val minDelta =
+            maxOf(
+                -clip.timelineInUs,
+                previous?.let { (it.timelineInUs + MIN_CLIP_DURATION_US) - it.timelineOutUs } ?: Long.MIN_VALUE,
+                previous?.let { -((it.sourceOutUs - it.sourceInUs) - 1L) } ?: Long.MIN_VALUE,
+                next?.let { n -> if (finiteMediaDurationUs(state, n) != null) -n.sourceInUs else Long.MIN_VALUE }
+                    ?: Long.MIN_VALUE,
+            )
+        val maxDelta =
+            minOf(
+                next?.let { (it.timelineOutUs - MIN_CLIP_DURATION_US) - it.timelineInUs } ?: Long.MAX_VALUE,
+                next?.let { (it.sourceOutUs - it.sourceInUs) - 1L } ?: Long.MAX_VALUE,
+                previous?.let { p -> finiteMediaDurationUs(state, p)?.let { it - p.sourceOutUs } } ?: Long.MAX_VALUE,
+            )
+        if (minDelta > maxDelta) return state
+        val actualDelta = deltaUs.coerceIn(minDelta, maxDelta)
         if (actualDelta == 0L) return state
+        val newStart = clip.timelineInUs + actualDelta
         var updated = composition.clips
         updated =
             updated.putting(
@@ -393,17 +667,35 @@ object ProjectEditor {
                 ),
             )
         if (previous != null) {
-            val previousOut =
-                (previous.timelineOutUs + actualDelta)
-                    .coerceAtLeast(previous.timelineInUs + MIN_CLIP_DURATION_US)
-            updated = updated.putting(previous.clipId, previous.copy(timelineOutUs = previousOut))
+            updated =
+                updated.putting(
+                    previous.clipId,
+                    previous.copy(
+                        timelineOutUs = previous.timelineOutUs + actualDelta,
+                        sourceOutUs = (previous.sourceOutUs + actualDelta).coerceAtLeast(previous.sourceInUs + 1L),
+                    ),
+                )
         }
         if (next != null) {
-            val nextIn =
-                (next.timelineInUs + actualDelta)
-                    .coerceAtMost(next.timelineOutUs - MIN_CLIP_DURATION_US)
-                    .coerceAtLeast(0L)
-            updated = updated.putting(next.clipId, next.copy(timelineInUs = nextIn))
+            val nextCopy =
+                if (finiteMediaDurationUs(state, next) != null) {
+                    next.copy(
+                        timelineInUs = next.timelineInUs + actualDelta,
+                        sourceInUs = next.sourceInUs + actualDelta,
+                    )
+                } else {
+                    val nextSourceIn = (next.sourceInUs + actualDelta).coerceAtLeast(0L)
+                    val nextSourceOut = maxOf(next.sourceOutUs, nextSourceIn + 1L)
+                    next.copy(
+                        timelineInUs = next.timelineInUs + actualDelta,
+                        sourceInUs = nextSourceIn,
+                        sourceOutUs = nextSourceOut,
+                    )
+                }
+            // Preserve sourceOut delta for finite case via copy above (timelineIn shifted);
+            // for unbounded case sourceOut stays as computed.
+            updated = updated.putting(next.clipId, nextCopy)
+            // NOTE: finite-case sourceOut shift is applied in copy; unbounded preserves max.
         }
         val updatedComposition = composition.copy(clips = updated)
         return state.copy(
@@ -419,14 +711,72 @@ object ProjectEditor {
     ): ProjectState {
         val composition = state.activeComposition()
         val clip = composition.clips[clipId] ?: return state
-        val start = newStartUs.coerceAtLeast(0L)
-        if (start == clip.timelineInUs) return state
-        val delta = start - clip.timelineInUs
-        val linkGroup = clip.linkGroupId
+        val group = linkedGroup(composition, clip)
+        val groupIds = group.map { it.clipId }.toSet()
+        val minTimelineDelta = -group.minOf { it.timelineInUs }
+        val rawDelta = (newStartUs - clip.timelineInUs).coerceAtLeast(minTimelineDelta)
+        if (rawDelta == 0L) return state
+
+        fun isGroupDeltaCollisionFree(delta: Long): Boolean {
+            for (m in group) {
+                val mStart = m.timelineInUs + delta
+                val mEnd = m.timelineOutUs + delta
+                for (other in composition.clips.values) {
+                    if (other.clipId in groupIds || other.trackId != m.trackId) continue
+                    if (other.timelineInUs < mEnd && other.timelineOutUs > mStart) return false
+                }
+            }
+            return true
+        }
+
+        val finalDelta =
+            when {
+                isGroupDeltaCollisionFree(rawDelta) -> {
+                    rawDelta
+                }
+
+                rawDelta > 0L -> {
+                    var maxRightDelta = rawDelta
+                    for (m in group) {
+                        val nearest =
+                            composition.clips.values
+                                .filter {
+                                    it.clipId !in groupIds && it.trackId == m.trackId &&
+                                        it.timelineInUs >= m.timelineOutUs
+                                }.minByOrNull { it.timelineInUs }
+                        if (nearest != null) {
+                            maxRightDelta = minOf(maxRightDelta, nearest.timelineInUs - m.timelineOutUs)
+                        }
+                    }
+                    if (maxRightDelta >= 0L && isGroupDeltaCollisionFree(maxRightDelta)) maxRightDelta else 0L
+                }
+
+                rawDelta < 0L -> {
+                    var maxLeftDelta = rawDelta
+                    for (m in group) {
+                        val nearest =
+                            composition.clips.values
+                                .filter {
+                                    it.clipId !in groupIds && it.trackId == m.trackId &&
+                                        it.timelineOutUs <= m.timelineInUs
+                                }.maxByOrNull { it.timelineOutUs }
+                        if (nearest != null) {
+                            maxLeftDelta = maxOf(maxLeftDelta, nearest.timelineOutUs - m.timelineInUs)
+                        }
+                    }
+                    if (maxLeftDelta <= 0L && isGroupDeltaCollisionFree(maxLeftDelta)) maxLeftDelta else 0L
+                }
+
+                else -> {
+                    0L
+                }
+            }
+        if (finalDelta == 0L) return state
+        val delta = finalDelta
         var updatedClips = composition.clips
         composition.clips.values.forEach { other ->
-            if (other.clipId == clipId || (linkGroup != null && other.linkGroupId == linkGroup)) {
-                val movedStart = (other.timelineInUs + delta).coerceAtLeast(0L)
+            if (other.clipId in groupIds) {
+                val movedStart = other.timelineInUs + delta
                 updatedClips =
                     updatedClips.putting(
                         other.clipId,
@@ -469,21 +819,30 @@ object ProjectEditor {
         val clip = composition.clips[clipId] ?: return state
         val shiftUs = clip.durationUs
         var updatedClips = composition.clips.remove(clipId)
-        composition.clips.forEach { (id, other) ->
-            if (id != clipId &&
-                other.timelineInUs >= clip.timelineOutUs &&
-                (syncAllTracks || other.trackId == clip.trackId)
-            ) {
-                val dur = other.durationUs.coerceAtLeast(MIN_CLIP_DURATION_US)
-                val newIn = (other.timelineInUs - shiftUs).coerceAtLeast(0L)
-                updatedClips =
-                    updatedClips.putting(
-                        id,
-                        other.copy(
-                            timelineInUs = newIn,
-                            timelineOutUs = newIn + dur,
-                        ),
-                    )
+        val affectedTracks =
+            composition.clips.values
+                .filter { it.clipId != clipId && (syncAllTracks || it.trackId == clip.trackId) }
+                .map { it.trackId }
+                .distinct()
+        for (trackId in affectedTracks) {
+            val onTrack =
+                composition.clips.values
+                    .filter { it.clipId != clipId && it.trackId == trackId }
+                    .sortedBy { it.timelineInUs }
+            var barrierUs = 0L
+            for (other in onTrack) {
+                if (other.timelineInUs < clip.timelineOutUs) {
+                    barrierUs = maxOf(barrierUs, other.timelineOutUs)
+                } else {
+                    val newIn = (other.timelineInUs - shiftUs).coerceAtLeast(barrierUs)
+                    val newOut = newIn + other.durationUs
+                    updatedClips =
+                        updatedClips.putting(
+                            other.clipId,
+                            other.copy(timelineInUs = newIn, timelineOutUs = newOut),
+                        )
+                    barrierUs = newOut
+                }
             }
         }
         val updatedComposition = composition.copy(clips = updatedClips)

@@ -1264,7 +1264,8 @@ internal fun StudioCurveEditorHost(
                             "KinetixWorkflow",
                             "event=paste_curve kind=$currentKind targetClipId=$targetClipId " +
                                 "targetDurationUs=$targetDurationUs keyCount=${pasted.keyframes.size} " +
-                                "minTimeUs=${pasted.keyframes.first().timeUs} maxTimeUs=${pasted.keyframes.last().timeUs} " +
+                                "minTimeUs=${pasted.keyframes.first().timeUs} " +
+                                "maxTimeUs=${pasted.keyframes.last().timeUs} " +
                                 "easings=$easings",
                         )
                     }
@@ -1549,7 +1550,63 @@ internal fun StudioTimelinePanel(
             timeline.commitGesture(timeline.trimBefore, timeline.demoState, null)
             timeline.trimBefore = null
         },
-        onRippleTrimClip = { id, _ -> timeline.rippleTrim(id, KEY_SEEK_STEP_US) },
+        onRippleTrimClip = { id, newOutUs -> timeline.rippleTrimTo(id, newOutUs) },
+        onTrimCommit = { id, newInUs, newOutUs ->
+            timeline.commitTrim(id, newInUs, newOutUs, ripple = holder.rippleModeState.value)
+        },
+        onMoveCommit = { id, newStartUs -> timeline.commitMove(id, newStartUs) },
+        previewTrimBounds = { clipId, newInUs, newOutUs ->
+            val before = timeline.demoState
+            val updated = ProjectEditor.trimClip(before, clipId, newInUs, newOutUs)
+            val target = updated.activeComposition().clips[clipId]
+            if (target != null) {
+                val peers =
+                    updated
+                        .activeComposition()
+                        .clips.values
+                        .filter { it.clipId != clipId }
+                        .mapNotNull { c ->
+                            val orig = before.activeComposition().clips[c.clipId]
+                            if (orig != null &&
+                                (orig.timelineInUs != c.timelineInUs || orig.timelineOutUs != c.timelineOutUs)
+                            ) {
+                                c.clipId to (c.timelineInUs to c.timelineOutUs)
+                            } else {
+                                null
+                            }
+                        }.toMap()
+                TimelineDragBounds(target.timelineInUs, target.timelineOutUs, peers)
+            } else {
+                null
+            }
+        },
+        previewMoveBounds = { clipId, newStartUs ->
+            val before = timeline.demoState
+            val updated = ProjectEditor.moveClip(before, clipId, newStartUs)
+            val target = updated.activeComposition().clips[clipId]
+            if (target != null) {
+                val peers =
+                    updated
+                        .activeComposition()
+                        .clips.values
+                        .filter { it.clipId != clipId }
+                        .mapNotNull { c ->
+                            val orig = before.activeComposition().clips[c.clipId]
+                            if (orig != null &&
+                                (orig.timelineInUs != c.timelineInUs || orig.timelineOutUs != c.timelineOutUs)
+                            ) {
+                                c.clipId to (c.timelineInUs to c.timelineOutUs)
+                            } else {
+                                null
+                            }
+                        }.toMap()
+                TimelineDragBounds(target.timelineInUs, target.timelineOutUs, peers)
+            } else {
+                null
+            }
+        },
+        overlapCountProvider = { timeline.overlapCount() },
+        undoStackDepthProvider = { timeline.undoStackDepth },
         onSlipClip = { id, delta -> timeline.slipClip(id, delta) },
         onSlideClip = { id, delta -> timeline.slideClip(id, delta) },
         onSplitClip = { id -> timeline.splitClip(id, holder.playheadUsState.longValue) },
@@ -1559,6 +1616,10 @@ internal fun StudioTimelinePanel(
                 ripple = holder.rippleModeState.value,
                 syncAllTracks = holder.syncLockState.value,
             )
+            val maxUs = timeline.demoState.activeComposition().durationUs()
+            if (holder.playheadUsState.longValue > maxUs) {
+                holder.playback.onPlayheadChange(maxUs)
+            }
         },
         onDetachAudio = { id -> timeline.detachAudio(id) },
         // TASK-009A §1.4: BOTH the pill and Key.D share the same real extraction

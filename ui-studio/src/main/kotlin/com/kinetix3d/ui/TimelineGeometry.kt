@@ -8,10 +8,41 @@ package com.kinetix3d.ui
 
 import com.kinetix3d.model.TimelineMarker
 import kotlin.math.abs
+import kotlin.math.min
+import kotlin.math.roundToInt
+import kotlin.math.roundToLong
 
 internal const val MIN_CLIP_DURATION_US = 100_000L
 internal const val TRIM_EDGE_HIT_DP = 48f
 internal const val MARKER_HIT_DP = 16f
+internal const val TRIM_EDGE_INNER_HIT_DP = 24f
+internal const val TRIM_EDGE_OUTER_HIT_DP = 20f
+internal const val TRIM_EDGE_MIN_TOTAL_HIT_DP = 44f
+internal const val CLIP_MOVE_HOLD_MS = 250L
+
+internal fun computePinchZoomScrollPx(
+    oldPxPerSecond: Float,
+    newPxPerSecond: Float,
+    oldScrollPx: Float,
+    focalXInViewportPx: Float,
+): Int {
+    if (oldPxPerSecond <= 0f || !oldPxPerSecond.isFinite() || !newPxPerSecond.isFinite()) {
+        return oldScrollPx.toInt().coerceAtLeast(0)
+    }
+    val scale = (newPxPerSecond / oldPxPerSecond).coerceAtLeast(0.01f)
+    val focalTimelinePx = (oldScrollPx + focalXInViewportPx).coerceAtLeast(0f)
+    return (focalTimelinePx * scale - focalXInViewportPx).roundToInt().coerceAtLeast(0)
+}
+
+internal fun deltaPxToUs(
+    deltaPx: Float,
+    pxPerSecond: Float,
+    density: Float,
+): Long {
+    val pxPerUs = (pxPerSecond * density) / 1_000_000f
+    if (pxPerUs <= 0f || !pxPerUs.isFinite() || !deltaPx.isFinite()) return 0L
+    return (deltaPx / pxPerUs).roundToLong()
+}
 
 internal enum class ClipEdge { START, END }
 
@@ -48,7 +79,65 @@ internal fun hitTestClipEdge(
     trackPx: Float,
     durationUs: Long,
     edgeHitPx: Float,
+    selectedClipId: String? = null,
+    outerEdgeHitPx: Float = 0f,
 ): ClipEdgeHit? {
+    if (selectedClipId != null && outerEdgeHitPx > 0f) {
+        if (y < rulerPx || widthPx <= 0f || trackPx <= 0f || durationUs <= 0L) return null
+        val trackIndex = ((y - rulerPx) / trackPx).toInt()
+        val touchedTrack = project.tracks.getOrNull(trackIndex) ?: return null
+        val selectedClip = touchedTrack.clips.firstOrNull { it.id == selectedClipId } ?: return null
+        val leftSel = (selectedClip.startUs.toFloat() / durationUs.toFloat()) * widthPx
+        val rightSel = ((selectedClip.startUs + selectedClip.durationUs).toFloat() / durationUs.toFloat()) * widthPx
+        val clipWidthSel = (rightSel - leftSel).coerceAtLeast(0f)
+        val sorted = touchedTrack.clips.sortedBy { it.startUs }
+        val selIndex = sorted.indexOfFirst { it.id == selectedClipId }
+        val leftNeighbor = sorted.getOrNull(selIndex - 1)
+        val rightNeighbor = sorted.getOrNull(selIndex + 1)
+        val leftNeighborGapPx =
+            if (leftNeighbor == null) {
+                Float.POSITIVE_INFINITY
+            } else {
+                val lnRight =
+                    ((leftNeighbor.startUs + leftNeighbor.durationUs).toFloat() / durationUs.toFloat()) * widthPx
+                (leftSel - lnRight).coerceAtLeast(0f)
+            }
+        val rightNeighborGapPx =
+            if (rightNeighbor == null) {
+                Float.POSITIVE_INFINITY
+            } else {
+                val rnLeft = (rightNeighbor.startUs.toFloat() / durationUs.toFloat()) * widthPx
+                (rnLeft - rightSel).coerceAtLeast(0f)
+            }
+        val actualLeftOuterPx =
+            if (leftSel <= 0.5f) 0f else minOf(outerEdgeHitPx, leftSel, leftNeighborGapPx * 0.5f)
+        val actualRightOuterPx = minOf(outerEdgeHitPx, rightNeighborGapPx * 0.5f)
+        val minTotalHitPx = edgeHitPx + outerEdgeHitPx
+        val leftInnerHitPx = minOf((minTotalHitPx - actualLeftOuterPx).coerceAtLeast(edgeHitPx), clipWidthSel * 0.4f)
+        val rightInnerHitPx = minOf((minTotalHitPx - actualRightOuterPx).coerceAtLeast(edgeHitPx), clipWidthSel * 0.4f)
+        val startMatch = x in (leftSel - actualLeftOuterPx)..(leftSel + leftInnerHitPx)
+        val endMatch = x in (rightSel - rightInnerHitPx)..(rightSel + actualRightOuterPx)
+        return when {
+            startMatch && endMatch -> {
+                ClipEdgeHit(
+                    clip = selectedClip,
+                    edge = if (abs(x - leftSel) <= abs(x - rightSel)) ClipEdge.START else ClipEdge.END,
+                )
+            }
+
+            startMatch -> {
+                ClipEdgeHit(selectedClip, ClipEdge.START)
+            }
+
+            endMatch -> {
+                ClipEdgeHit(selectedClip, ClipEdge.END)
+            }
+
+            else -> {
+                null
+            }
+        }
+    }
     val clip = hitTestClip(x, y, project, widthPx, rulerPx, trackPx, durationUs) ?: return null
     val left = (clip.startUs.toFloat() / durationUs.toFloat()) * widthPx
     val right = ((clip.startUs + clip.durationUs).toFloat() / durationUs.toFloat()) * widthPx

@@ -134,27 +134,9 @@ fun ProjectState.trimClip(
     clipId: String,
     newInUs: Long,
     newOutUs: Long,
-): ProjectState {
-    val composition = activeComposition()
-    val clip = composition.clips[clipId] ?: return this
-    val newIn = newInUs.coerceAtLeast(0L)
-    val newOut = newOutUs.coerceAtLeast(newIn + MIN_CLIP_DURATION_US)
-    val deltaIn = newIn - clip.timelineInUs
-    val deltaOut = newOut - clip.timelineOutUs
-    val newSourceIn = (clip.sourceInUs + deltaIn).coerceAtLeast(0L)
-    val newSourceOut = (clip.sourceOutUs + deltaOut).coerceAtLeast(newSourceIn)
-    val updated =
-        clip.copy(
-            timelineInUs = newIn,
-            timelineOutUs = newOut,
-            sourceInUs = newSourceIn,
-            sourceOutUs = newSourceOut,
-        )
-    val updatedComposition = composition.copy(clips = composition.clips.putting(clipId, updated))
-    return copy(
-        compositions = compositions.putting(composition.compositionId, updatedComposition),
-    )
-}
+): ProjectState =
+    com.kinetix3d.model.ProjectEditor
+        .trimClip(this, clipId, newInUs, newOutUs)
 
 private const val MIN_IMAGE_CLIP_US = 3_000_000L
 private const val MIN_BOUND_CLIP_US = 1_000_000L
@@ -280,6 +262,10 @@ internal fun appendV1ClipForAsset(
     val duration =
         if (asset.kind == AssetKind.IMAGE || asset.durationUs <= 0L) {
             MIN_IMAGE_CLIP_US
+        } else if (asset.kind == AssetKind.VIDEO) {
+            asset.durationUs
+                .coerceAtLeast(com.kinetix3d.model.MIN_CLIP_DURATION_US)
+                .coerceAtMost(asset.durationUs)
         } else {
             asset.durationUs.coerceAtLeast(MIN_BOUND_CLIP_US)
         }
@@ -296,6 +282,68 @@ internal fun appendV1ClipForAsset(
             sourceInUs = 0L,
             sourceOutUs = duration,
             assetId = asset.assetId,
+        )
+    val updatedComp = comp.copy(clips = comp.clips.putting(clipId, clip))
+    val updated =
+        withTrack.copy(
+            mediaPool = withTrack.mediaPool.putting(asset.assetId, asset),
+            compositions = withTrack.compositions.putting(comp.compositionId, updatedComp),
+        )
+    return updated to startUs
+}
+
+internal fun appendClipNonOverlappingForAsset(
+    state: ProjectState,
+    asset: MediaAssetDescriptor,
+): Pair<ProjectState, Long> {
+    if (asset.kind != AssetKind.AUDIO) {
+        return appendV1ClipForAsset(state, asset)
+    }
+    val composition = state.activeComposition()
+    val hasA1 = composition.tracks.any { it.trackId == "A1" && it.type == TrackType.AUDIO }
+    val withTrack =
+        if (hasA1) {
+            state
+        } else {
+            val tracks = composition.tracks.add(TrackNode("A1", TrackType.AUDIO))
+            state.copy(
+                compositions =
+                    state.compositions.putting(
+                        composition.compositionId,
+                        composition.copy(tracks = tracks),
+                    ),
+            )
+        }
+    val comp = withTrack.activeComposition()
+    val a1Clips = comp.clips.values.filter { it.trackId == "A1" }
+    val startUs = maxOf(0L, a1Clips.maxOfOrNull { it.timelineOutUs } ?: 0L)
+    val timelineDurationUs =
+        if (asset.durationUs > 0L) {
+            asset.durationUs.coerceAtLeast(com.kinetix3d.model.MIN_CLIP_DURATION_US)
+        } else {
+            MIN_BOUND_CLIP_US
+        }
+    val sourceOutUs =
+        if (asset.durationUs > 0L) {
+            asset.durationUs
+        } else {
+            timelineDurationUs
+        }
+    val safeTimelineDurationUs = timelineDurationUs
+    val clipId =
+        generateSequence(1) { it + 1 }
+            .map { "a1-append-${asset.assetId}-$it" }
+            .first { it !in comp.clips }
+    val clip =
+        ClipNode(
+            clipId = clipId,
+            trackId = "A1",
+            timelineInUs = startUs,
+            timelineOutUs = startUs + safeTimelineDurationUs,
+            sourceInUs = 0L,
+            sourceOutUs = sourceOutUs,
+            assetId = asset.assetId,
+            payload = AudioClipPayload,
         )
     val updatedComp = comp.copy(clips = comp.clips.putting(clipId, clip))
     val updated =

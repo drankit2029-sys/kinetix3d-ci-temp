@@ -464,8 +464,8 @@ fun KinetixStudioApp(
             if (uri != null) importedGlbUri = uri.toString()
         }
     val importLauncher =
-        rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-            if (uri != null) media.handleImportUri(uri)
+        rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+            if (uris.isNotEmpty()) media.handleImportUris(uris)
         }
 
     // ---- Coordinator wiring (idempotent; refreshes captured composition values) ----
@@ -494,7 +494,7 @@ fun KinetixStudioApp(
             }
         }
         media.latestStateSetter = { timeline.demoState = it }
-        media.launchImport = { importLauncher.launch(arrayOf("video/*", "image/*")) }
+        media.launchImport = { importLauncher.launch(arrayOf("video/*", "image/*", "audio/*")) }
         media.launchGlbImport = { glbImportLauncher.launch(arrayOf("*/*")) }
         media.launchKpresetImport = { kpresetImportLauncher.launch(arrayOf("*/*")) }
         media.launchKpresetExport = { name -> kpresetExportLauncher.launch(name) }
@@ -780,7 +780,7 @@ fun KinetixStudioApp(
         val importUri = debugAutomation?.importUri ?: return@LaunchedEffect
         media.handleImportUri(
             Uri.parse(importUri),
-            appendToV1 = debugAutomation?.importMode == "append",
+            appendToV1 = debugAutomation.importMode != "replace",
         )
     }
 
