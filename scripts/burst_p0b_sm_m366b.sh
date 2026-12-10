@@ -219,7 +219,12 @@ sleep 2
 # OmniTrackpadDeck vertical scroll after a gizmo commit recomposition is dropped;
 # one up/down scroll cycle anchored on OMNI before the gizmo swipe primes the
 # scrollable so the scripted post-gizmo scroll lands reliably. Gate intent unchanged.
-prime_b=$(find_node_bounds "OMNI" 2>/dev/null || true)
+prime_b=""
+for _try in 1 2 3 4 5 6 7 8 9 10; do
+  prime_b=$(find_node_bounds "OMNI" 2>/dev/null || true)
+  [ -n "${prime_b:-}" ] && break
+  sleep 1
+done
 if [ -n "${prime_b:-}" ]; then
   read -r pmx1 pmy1 pmx2 pmy2 <<< "$prime_b"
   pmx=$(( (pmx1 + pmx2) / 2 ))
@@ -244,7 +249,7 @@ else
   END_Y=$(( D0_H * 24 / 100 ))
 fi
 adb -s "$PHONE" shell input swipe "$TR_X" "$TR_Y" "$END_X" "$END_Y" 320
-sleep 0.8
+sleep 2.5
 # Scroll OmniTrackpadDeck down to Opacity row from non-consuming Row 1 ("OMNI" header) so OmniPlanarPad/VernierDrumRoller never swallow the scroll
 omni_b=$(find_node_bounds "OMNI") || { echo "UI_NODE_NOT_FOUND needle=OMNI"; exit 1; }
 read -r omx1 omy1 omx2 omy2 <<< "$omni_b"
@@ -252,7 +257,13 @@ omni_x=$(( (omx1 + omx2) / 2 ))
 omni_y=$(( (omy1 + omy2) / 2 ))
 adb -s "$PHONE" shell input swipe "$omni_x" "$omni_y" "$omni_x" $(( omni_y - 360 )) 300
 sleep 0.6
-op_b=$(find_node_bounds "Opacity") || { echo "UI_NODE_NOT_FOUND needle=Opacity"; exit 1; }
+op_b=$(find_node_bounds "Opacity" 2>/dev/null || true)
+if [ -z "${op_b:-}" ]; then
+  echo "OPACITY_RETRY after first post-gizmo scroll (device drops first post-commit scroll)"
+  adb -s "$PHONE" shell input swipe "$omni_x" "$omni_y" "$omni_x" $(( omni_y - 360 )) 300
+  sleep 0.6
+  op_b=$(find_node_bounds "Opacity") || { echo "UI_NODE_NOT_FOUND needle=Opacity"; exit 1; }
+fi
 read -r ox1 oy1 ox2 oy2 <<< "$op_b"
 adb -s "$PHONE" shell input swipe $(( D0_W * 58 / 100 )) $(( (oy1 + oy2) / 2 )) $(( D0_W * 35 / 100 )) $(( (oy1 + oy2) / 2 )) 300
 sleep 1
