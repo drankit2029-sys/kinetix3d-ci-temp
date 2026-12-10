@@ -153,13 +153,13 @@ cleanup() {
   adb -s "$PHONE" shell "content delete --uri 'content://media/external/video/media?includePending=1' --where \"_display_name LIKE 'kinetix_%' OR _display_name LIKE 'p0c_%'\"" >/dev/null 2>&1
   adb -s "$PHONE" shell "content delete --uri 'content://media/external/downloads?includePending=1' --where \"_display_name LIKE 'kinetix_%' OR _display_name LIKE 'p0c_%'\"" >/dev/null 2>&1
   adb -s "$PHONE" shell "content delete --uri 'content://media/external/images/media?includePending=1' --where \"_display_name LIKE 'kinetix_%' OR _display_name LIKE 'p0c_%'\"" >/dev/null 2>&1
-  rm -f /tmp/p0c_share_card.png
+  rm -f "$OUT_DIR/p0c_share_card.png"
 
   local hygiene_fail=0
   [ -n "$(adb -s "$PHONE" shell "run-as com.kinetix3d.studio sh -c 'ls -A cache/share_cards 2>/dev/null || true'" | tr -d '\r')" ] && hygiene_fail=1
   [ -n "$(adb -s "$PHONE" shell "ls -A /sdcard/Android/data/com.kinetix3d.studio/files/kinetix-import-*.mp4 /sdcard/Android/data/com.kinetix3d.studio/files/proxies 2>/dev/null || true" | tr -d '\r')" ] && hygiene_fail=1
   [ -n "$(adb -s "$PHONE" shell "ls -A /sdcard/Movies/KinetixTest /sdcard/Movies/p0c_*.mp4 /sdcard/Download/p0c_* 2>/dev/null || true" | tr -d '\r')" ] && hygiene_fail=1
-  [ -e /tmp/p0c_share_card.png ] && hygiene_fail=1
+  [ -e "$OUT_DIR/p0c_share_card.png" ] && hygiene_fail=1
   [ -n "$(pgrep -x scrcpy 2>/dev/null || true)" ] && hygiene_fail=1
   for uri in \
     "content://media/external/video/media?includePending=1" \
@@ -677,6 +677,10 @@ relaunch_app() {
     --es kinetix_import_path "$FIXTURE_DEVICE" \
     --el kinetix_seek_us 2000000 "$@" >/dev/null 2>&1 || true
   sleep 10
+  # Pause playback so the playhead is deterministic during authoring: a live
+  # playhead drifts past short Text/GLSL clips before the capture.
+  python3 "$UI_PY" "$PHONE" tap-desc "Pause" >/dev/null 2>&1 || true
+  sleep 1
 }
 
 open_fx_sheet() {
@@ -1011,10 +1015,10 @@ ui_tap_text "Share Card PNG"
 sleep 3
 CARD_PATH="$(adb_phone shell "run-as $PACKAGE sh -c 'ls -1t cache/share_cards/kinetix_preset_*.png 2>/dev/null | head -n 1'" | tr -d '\r\n')"
 [ -n "$CARD_PATH" ] || fail "no preset share card PNG found"
-adb_phone exec-out run-as "$PACKAGE" cat "$CARD_PATH" > /tmp/p0c_share_card.png
+adb_phone exec-out run-as "$PACKAGE" cat "$CARD_PATH" > "$OUT_DIR/p0c_share_card.png"
 python3 - <<'PY' || fail "share card PNG validation failed"
 import struct, pathlib
-p = pathlib.Path("/tmp/p0c_share_card.png")
+p = pathlib.Path(""$OUT_DIR/p0c_share_card.png"")
 data = p.read_bytes()
 assert len(data) > 20 * 1024, f"share card too small: {len(data)}"
 assert data[:8] == b"\x89PNG\r\n\x1a\n", "share card bad PNG magic"
@@ -1026,11 +1030,11 @@ PY
 LOGCAT_URI="$(adb_phone logcat -d -s KinetixWorkflow:I 2>/dev/null | grep -Eo 'share_card_png_exported url=[^ ]+' | tail -n 1 | sed 's/.*url=//' || true)"
 DECODED_URI=""
 if command -v zbarimg >/dev/null 2>&1; then
-  DECODED_URI="$(zbarimg -q /tmp/p0c_share_card.png 2>/dev/null | head -n 1 || true)"
+  DECODED_URI="$(zbarimg -q "$OUT_DIR/p0c_share_card.png" 2>/dev/null | head -n 1 || true)"
 elif python3 -c 'import cv2' >/dev/null 2>&1; then
   DECODED_URI="$(python3 - <<'PY'
 import cv2
-img = cv2.imread("/tmp/p0c_share_card.png")
+img = cv2.imread(""$OUT_DIR/p0c_share_card.png"")
 det = cv2.QRCodeDetector()
 val, _, _ = det.detectAndDecode(img)
 print(val or "")
