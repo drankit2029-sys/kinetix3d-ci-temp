@@ -245,12 +245,16 @@ def dump_xml(display=None):
     else:
         subprocess.run(["adb", "-s", PHONE, "shell", "uiautomator", "dump", path],
                        capture_output=True, text=True, timeout=60)
-    for _attempt in range(3):
+    for _attempt in range(4):
         r = subprocess.run(["adb", "-s", PHONE, "exec-out", "cat", path], capture_output=True, text=True, timeout=60)
         xml = html.unescape(r.stdout or "")
-        if "<node" in xml:
+        if "<node" in xml and 'package="com.kinetix3d.studio"' in xml:
             return xml
+        # Foreign overlay window won the dump: bring Kinetix back to front.
         time.sleep(1)
+        subprocess.run(["adb", "-s", PHONE, "shell", "am", "start", "-n", "com.kinetix3d.studio/.MainActivity"],
+                       capture_output=True, text=True, timeout=60)
+        time.sleep(2)
         subprocess.run(["adb", "-s", PHONE, "shell", "uiautomator", "dump", path],
                        capture_output=True, text=True, timeout=60)
     return xml
