@@ -82,13 +82,13 @@ class ProjectEditorRippleDeleteTest {
         assertTrue("v1b" !in clips)
         // v1b was 2s..5s (3s). Downstream on every track shifts left by 3s.
         assertEquals(2_000_000L, clips.getValue("v1c").timelineInUs)
-        // v2b 5s..9s -> 2s..6s (duration preserved).
-        assertEquals(2_000_000L, clips.getValue("v2b").timelineInUs)
-        assertEquals(6_000_000L, clips.getValue("v2b").timelineOutUs)
+        // v2b 5s..9s shifts left 3s to 2s..6s but clamps flush against v2a (0..4s): 4s..8s.
+        assertEquals(4_000_000L, clips.getValue("v2b").timelineInUs)
+        assertEquals(8_000_000L, clips.getValue("v2b").timelineOutUs)
         assertEquals(4_000_000L, clips.getValue("v2b").durationUs)
-        // a1b 6s..10s -> 3s..7s.
-        assertEquals(3_000_000L, clips.getValue("a1b").timelineInUs)
-        assertEquals(7_000_000L, clips.getValue("a1b").timelineOutUs)
+        // a1b 6s..10s shifts left 3s to 3s..7s but clamps flush against a1a (0..4s): 4s..8s.
+        assertEquals(4_000_000L, clips.getValue("a1b").timelineInUs)
+        assertEquals(8_000_000L, clips.getValue("a1b").timelineOutUs)
         assertEquals(4_000_000L, clips.getValue("a1b").durationUs)
         // Upstream / non-downstream clips untouched.
         assertEquals(0L, clips.getValue("v2a").timelineInUs)

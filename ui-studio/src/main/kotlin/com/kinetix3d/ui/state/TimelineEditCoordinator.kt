@@ -78,6 +78,69 @@ class TimelineEditCoordinator(
     val canUndo: Boolean get() = undoStack.isNotEmpty()
     val canRedo: Boolean get() = redoStack.isNotEmpty()
 
+    val undoStackDepth: Int get() = undoStack.size
+
+    fun overlapCount(): Int {
+        val clips = demoState.activeComposition().clips.values
+        var count = 0
+        val byTrack = clips.groupBy { it.trackId }
+        for ((_, trackClips) in byTrack) {
+            val sorted = trackClips.sortedBy { it.timelineInUs }
+            for (i in sorted.indices) {
+                for (j in i + 1 until sorted.size) {
+                    if (sorted[i].timelineOutUs > sorted[j].timelineOutUs &&
+                        sorted[j].timelineInUs < sorted[i].timelineOutUs &&
+                        sorted[i].timelineInUs < sorted[j].timelineOutUs
+                    ) {
+                        count++
+                    } else if (sorted[j].timelineInUs >= sorted[i].timelineOutUs) {
+                        break
+                    }
+                }
+            }
+        }
+        return count
+    }
+
+    fun commitTrim(
+        clipId: String,
+        newInUs: Long,
+        newOutUs: Long,
+        ripple: Boolean = false,
+    ) {
+        val clip = demoState.activeComposition().clips[clipId] ?: return
+        val onlyOutChanged = newInUs == clip.timelineInUs && newOutUs != clip.timelineOutUs
+        val updated =
+            if (ripple && onlyOutChanged) {
+                ProjectEditor.rippleTrimOut(demoState, clipId, newOutUs)
+            } else {
+                ProjectEditor.trimClip(demoState, clipId, newInUs, newOutUs)
+            }
+        if (updated == demoState) return
+        applyEdit(updated)
+        onPersistQuiet(updated)
+    }
+
+    fun commitMove(
+        clipId: String,
+        newStartUs: Long,
+    ) {
+        val updated = ProjectEditor.moveClip(demoState, clipId, newStartUs)
+        if (updated == demoState) return
+        applyEdit(updated)
+        onPersist(updated, "moved")
+    }
+
+    fun rippleTrimTo(
+        id: String,
+        newOutUs: Long,
+    ) {
+        val updated = ProjectEditor.rippleTrimOut(demoState, id, newOutUs)
+        if (updated == demoState) return
+        applyEdit(updated)
+        onPersist(updated, "ripple saved")
+    }
+
     /** Records one edit with the 50-entry undo ceiling; no-op for identical state. */
     fun applyEdit(updated: ProjectState) {
         if (updated != demoState) {
@@ -98,6 +161,8 @@ class TimelineEditCoordinator(
     }
 
     fun undo() {
+        trimBefore = null
+        moveBefore = null
         val previous = undoStack.removeLastOrNull() ?: return
         redoStack.add(demoState)
         demoState = previous
@@ -108,6 +173,8 @@ class TimelineEditCoordinator(
     }
 
     fun redo() {
+        trimBefore = null
+        moveBefore = null
         val next = redoStack.removeLastOrNull() ?: return
         undoStack.add(demoState)
         demoState = next
