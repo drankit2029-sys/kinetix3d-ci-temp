@@ -215,7 +215,7 @@ assert_zero_gl_errors() {
   app_pid="$(adb_phone shell pidof -s "$PACKAGE" | tr -d '\r')"
   [ -n "$app_pid" ] || fail "app pid empty while scanning GL errors"
   local hits
-  hits="$(adb_phone logcat -d --pid="$app_pid" 2>/dev/null | grep -E 'glGetError|GL_INVALID_|GL error|KinetixFboPool|KinetixFullscreenQuad|KinetixDag' | grep -E ':[WWE] ' | wc -l | tr -d ' ')"
+  hits="$(adb_phone logcat -d --pid="$app_pid" 2>/dev/null | grep -E 'glGetError|GL_INVALID_|GL error|KinetixFboPool|KinetixFullscreenQuad|KinetixDag' | grep -E ':[WWE] ' | wc -l | tr -d ' ' || true)"
   echo "GL error lines (pid $app_pid): ${hits:-0}"
   [ "${hits:-0}" = "0" ] || fail "GL errors present in app logcat"
 }
