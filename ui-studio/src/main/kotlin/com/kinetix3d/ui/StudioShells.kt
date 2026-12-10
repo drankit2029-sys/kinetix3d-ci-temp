@@ -80,6 +80,8 @@ fun StudioShellRouter(
     bottomDockSlot: (@Composable (Modifier) -> Unit)? = null,
     workspaceMode: StudioWorkspaceMode = StudioWorkspaceMode.TIMELINE,
     nodeStudioSlot: @Composable (Modifier) -> Unit = {},
+    showLandscapeFxDrawer: Boolean = false,
+    onShowLandscapeFxDrawerChange: ((Boolean) -> Unit)? = null,
 ) {
     val compactChrome = useCompactTimelineChrome(layoutMode, heightDp)
     val nodeStudioActive = workspaceMode == StudioWorkspaceMode.NODE_STUDIO
@@ -123,6 +125,8 @@ fun StudioShellRouter(
                 timelineSlot = effectiveTimelineSlot,
                 sidePanelSlot = sidePanelSlot,
                 topBarSlot = topBarSlot,
+                showLandscapeFxDrawer = showLandscapeFxDrawer,
+                onShowLandscapeFxDrawerChange = onShowLandscapeFxDrawerChange,
             )
         }
 
@@ -178,12 +182,17 @@ fun CompactLandscapeShell(
     timelineSlot: @Composable (Modifier) -> Unit,
     sidePanelSlot: @Composable (Modifier) -> Unit,
     topBarSlot: @Composable (Modifier) -> Unit = {},
+    showLandscapeFxDrawer: Boolean = false,
+    onShowLandscapeFxDrawerChange: ((Boolean) -> Unit)? = null,
 ) {
     val weights =
         AdaptiveViewportLayoutMath.weightsFor(StudioLayoutMode.COMPACT_LANDSCAPE, focusMode)
-    // TASK-008E §4.1: side panel becomes a dismissible overlay drawer, so
-    // Modifier.weight(0f) can NEVER execute in the main column.
-    var showLandscapeFxDrawer by rememberSaveable { mutableStateOf(false) }
+    var localShowDrawer by rememberSaveable { mutableStateOf(false) }
+    val effectiveShowDrawer = if (onShowLandscapeFxDrawerChange != null) showLandscapeFxDrawer else localShowDrawer
+
+    fun setShowDrawer(v: Boolean) {
+        if (onShowLandscapeFxDrawerChange != null) onShowLandscapeFxDrawerChange(v) else localShowDrawer = v
+    }
     Box(
         modifier =
             Modifier
@@ -206,21 +215,6 @@ fun CompactLandscapeShell(
                         .weight(weights.previewHeightWeight),
             ) {
                 previewSlot(Modifier.fillMaxSize())
-                // >= 48.dp FX pill replaces the crushed side panel in the preview row.
-                Box(
-                    modifier =
-                        Modifier
-                            .align(Alignment.TopEnd)
-                            .padding(6.dp)
-                            .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
-                            .clip(RoundedCornerShape(999.dp))
-                            .background(ObsidianPanel, RoundedCornerShape(999.dp))
-                            .clickable { showLandscapeFxDrawer = true }
-                            .padding(horizontal = 12.dp, vertical = 6.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text("FX", color = KinetixCyan)
-                }
             }
             HDivider()
             timelineSlot(
@@ -229,7 +223,7 @@ fun CompactLandscapeShell(
                     .weight(weights.timelineHeightWeight),
             )
         }
-        if (showLandscapeFxDrawer) {
+        if (effectiveShowDrawer) {
             // Overlay scrim + drawer inside the root Box (zero DialogWindow ->
             // KinetixRecomp == 0). Tapping the scrim dismisses.
             Box(
@@ -237,7 +231,7 @@ fun CompactLandscapeShell(
                     Modifier
                         .fillMaxSize()
                         .background(Color(0x99000000))
-                        .clickable { showLandscapeFxDrawer = false },
+                        .clickable { setShowDrawer(false) },
             )
             Box(
                 modifier =

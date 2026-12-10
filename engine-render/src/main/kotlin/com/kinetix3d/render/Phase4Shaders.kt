@@ -23,6 +23,11 @@ uniform float uStrokeWidth;
 uniform int uUseSecond;
 uniform int uCsgOp; // 0=NONE 1=UNION 2=SUBTRACT 3=INTERSECT 4=XOR
 uniform int uSegmentCount2;
+uniform sampler2D uSource;
+uniform int uHasSource;
+uniform int uInvert;
+uniform vec2 uTileOffset;
+uniform vec2 uTileScale;
 
 float sdSegment(vec2 p, vec2 a, vec2 b, out float tOut) {
   vec2 pa = p - a;
@@ -83,7 +88,7 @@ float csg(float d1, float d2, int op) {
 }
 
 void main() {
-  vec2 p = vUv;
+  vec2 p = uTileOffset + vUv * uTileScale;
   float feather1 = uFeather;
   float d1 = sdPolygon(p, 0, uSegmentCount, feather1);
   float d = d1;
@@ -101,18 +106,22 @@ void main() {
   float edge = max(effFeather, aa);
   float alpha = 1.0 - smoothstep(-edge, edge, d);
 
+  float maskAlpha = (uInvert == 1) ? (1.0 - alpha) : alpha;
   if (uMode == 2) { // stroke
     float hw = max(uStrokeWidth * 0.5, aa);
     float stroke = 1.0 - smoothstep(hw - aa, hw + aa, abs(d));
-    alpha = stroke;
-  }
-
-  if (uMode == 1) {
-    // mask mode: white mask
-    outColor = vec4(alpha, alpha, alpha, alpha);
-  } else {
-    float a = clamp(alpha * uColor.a, 0.0, 1.0);
-    // premultiplied alpha in working linear space
+    float a = clamp(stroke * uColor.a, 0.0, 1.0);
+    outColor = vec4(uColor.rgb * a, a);
+  } else if (uMode == 1) { // mask mode: alpha-masked source video (premultiplied)
+    if (uHasSource == 0) {
+      outColor = vec4(0.0, 0.0, 0.0, 0.0);
+    } else {
+      vec4 src = texture(uSource, vUv);
+      float finalA = clamp(maskAlpha * uColor.a, 0.0, 1.0);
+      outColor = vec4(src.rgb * finalA, src.a * finalA);
+    }
+  } else { // fill mode
+    float a = clamp(maskAlpha * uColor.a, 0.0, 1.0);
     outColor = vec4(uColor.rgb * a, a);
   }
 }

@@ -76,7 +76,13 @@ data class KeyframeCurve<T>(
     fun segmentEasing(segmentIndex: Int): Easing {
         val from = keyframes[segmentIndex]
         val to = keyframes[segmentIndex + 1]
-        return if (from.easing != Easing.Linear) from.easing else to.easing
+        return if (from.easing != Easing.Linear) {
+            from.easing
+        } else if (segmentIndex == keyframes.lastIndex - 1) {
+            to.easing
+        } else {
+            Easing.Linear
+        }
     }
 
     companion object {

@@ -8,6 +8,7 @@
 
 package com.kinetix3d.ui
 
+import android.util.Log
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -28,6 +29,7 @@ import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
@@ -45,12 +47,15 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -62,6 +67,7 @@ import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.zIndex
 import com.kinetix3d.media.DecoderPool
 import com.kinetix3d.model.DeviceCapabilityProfile
 import com.kinetix3d.model.NodeGraph
@@ -72,7 +78,10 @@ import com.kinetix3d.model.displayName
 import com.kinetix3d.render.KinetixRenderView
 import com.kinetix3d.render.LoupeSpec
 import com.kinetix3d.render.OnionSkinConfig
+import com.kinetix3d.render.PolygonMaskMath
 import com.kinetix3d.render.RenderStats
+import com.kinetix3d.render.ViewportPoint2D
+import com.kinetix3d.render.computeLetterboxViewport
 import com.kinetix3d.ui.state.StudioStateHolder
 import com.kinetix3d.ui.theme.InkPrimary
 import com.kinetix3d.ui.theme.InkSecondary
@@ -83,6 +92,8 @@ import com.kinetix3d.ui.theme.ObsidianCard
 import com.kinetix3d.ui.theme.ObsidianElevated
 import com.kinetix3d.ui.theme.ObsidianHairline
 import com.kinetix3d.ui.theme.ObsidianIconButton
+import com.kinetix3d.ui.theme.ObsidianPanel
+import com.kinetix3d.ui.theme.ObsidianPillBadge
 import com.kinetix3d.ui.theme.ObsidianSegmentedBar
 import com.kinetix3d.ui.theme.PreviewTelemetryPill
 import com.kinetix3d.ui.theme.StudioIcons
@@ -147,6 +158,7 @@ internal fun StudioViewportContainer(
             .clips.keys
             .firstOrNull()
     },
+    layoutMode: StudioLayoutMode = StudioLayoutMode.COMPACT_PORTRAIT,
 ) {
     // Leaf read (TASK-007I-C §1.2): the root passes a provider so playhead-
     // derived path changes never recompose KinetixStudioApp.
@@ -163,6 +175,24 @@ internal fun StudioViewportContainer(
     val loupeContainerSize = holder.loupeContainerSizeState.value
     val previewAxisLock = holder.previewAxisLockState.value
     val transientMutationManager = holder.nodeGraph.transientMutationManager
+    val landscapeDrawerBlocking =
+        layoutMode == StudioLayoutMode.COMPACT_LANDSCAPE && holder.showLandscapeFxDrawerState.value
+    val density = androidx.compose.ui.platform.LocalDensity.current.density
+    val activeCompForRect = holder.timeline.demoState.activeComposition()
+    val letterboxRect =
+        if (loupeContainerSize.width > 0f && loupeContainerSize.height > 0f) {
+            val lb =
+                computeLetterboxViewport(
+                    activeCompForRect.settings.width,
+                    activeCompForRect.settings.height,
+                    loupeContainerSize.width.toInt(),
+                    loupeContainerSize.height.toInt(),
+                )
+            Rect(lb.x.toFloat(), lb.y.toFloat(), (lb.x + lb.width).toFloat(), (lb.y + lb.height).toFloat())
+        } else {
+            null
+        }
+    val compositionRect = letterboxRect
     val stage3DCameraAccumulator = holder.nodeGraph.stage3DCameraAccumulator
     // TASK-008A §2: latest POLYGON_PEN enablement for the pointer observer
     // below (plain taps outside POLYGON_PEN must never raise the loupe).
@@ -192,7 +222,7 @@ internal fun StudioViewportContainer(
                         }
                     // Phase 5D 0x0 parking: when preview hidden (or the phone IME is up),
                     // measure 0x0 but keep SurfaceView mounted (zero detach / EGL teardown).
-                    val previewVisible = previewVisibleState.value && !imeVisible
+                    val previewVisible = previewVisibleState.value && !imeVisible && !landscapeDrawerBlocking
                     val w =
                         if (!previewVisible) 0 else target.width.coerceIn(0, constraints.maxWidth)
                     val h =
@@ -206,30 +236,6 @@ internal fun StudioViewportContainer(
                     holder.loupeContainerSizeState.value =
                         androidx.compose.ui.geometry
                             .Size(size.width.toFloat(), size.height.toFloat())
-                }.pointerInput(Unit) {
-                    // non-consuming observer: drive offset-loupe anchor without stealing touch.
-                    // TASK-008A §2: loupeActive is gated strictly to POLYGON_PEN —
-                    // default/split/stage3d preview taps clear it (never raise LoupeSpec).
-                    awaitPointerEventScope {
-                        while (true) {
-                            val event = awaitPointerEvent()
-                            val change = event.changes.firstOrNull() ?: continue
-                            when (event.type) {
-                                PointerEventType.Press, PointerEventType.Move -> {
-                                    holder.loupeAnchorPxState.value = change.position
-                                    holder.loupeActiveState.value =
-                                        shouldActivateLoupe(currentViewportOverlayMode, change.pressed) &&
-                                        currentPolygonPenEnabled
-                                }
-
-                                PointerEventType.Release -> {
-                                    holder.loupeActiveState.value = false
-                                }
-
-                                else -> {}
-                            }
-                        }
-                    }
                 },
     ) {
         AndroidView(
@@ -362,6 +368,7 @@ internal fun StudioViewportContainer(
             MagneticAxisGuide(
                 axisLock = previewAxisLock,
                 modifier = Modifier.matchParentSize(),
+                compositionRect = compositionRect,
             )
         }
         // Phase 7A: 9:16 creator safe-zone overlay (non-interactive; excluded from export).
@@ -369,7 +376,27 @@ internal fun StudioViewportContainer(
             SafeZoneOverlay(
                 preset = holder.safeZonePresetState.value,
                 modifier = Modifier.matchParentSize(),
+                compositionRect = compositionRect,
+                clearBottomQuickTools = layoutMode != StudioLayoutMode.COMPACT_PORTRAIT,
+                polygonPenEnabled = polygonPenEnabled,
             )
+            compositionRect?.let { rect ->
+                Box(
+                    modifier =
+                        Modifier
+                            .absoluteOffset { IntOffset(rect.left.toInt(), rect.top.toInt()) }
+                            .size(
+                                with(LocalDensity.current) {
+                                    androidx.compose.ui.unit
+                                        .Dp(rect.width / density)
+                                },
+                                with(LocalDensity.current) {
+                                    androidx.compose.ui.unit
+                                        .Dp(rect.height / density)
+                                },
+                            ).semantics { contentDescription = "preview_viewport_rect" },
+                )
+            }
         }
         // Phase 6D: unified ViewportOverlayMode.STAGE_3D_CAMERA camera gestures.
         // 120 Hz deltas are forwarded imperatively (KinetixRecomp == 0).
@@ -417,15 +444,173 @@ internal fun StudioViewportContainer(
                 },
             )
         }
-        // TASK-008A §2: no matchParentSize (it inflated the 110.dp loupe to a
-        // stray oversized circle); the overlay's own .offset{}.size(diameterDp)
-        // now measures cleanly at 110.dp x 110.dp and tracks the finger.
+        // PolygonPenOverlay (seeded from existing mask) — mounted before loupe so loupe draws above
+        val penClipId = holder.selectedClipIdState.value ?: currentActiveClipIdProvider() ?: ""
+        val penClip =
+            holder.timeline.demoState
+                .activeComposition()
+                .clips[penClipId]
+        val existingShape: com.kinetix3d.model.PolygonShape? =
+            run {
+                val polyNode =
+                    penClip
+                        ?.nodeGraph
+                        ?.nodes
+                        ?.values
+                        ?.firstOrNull { it.schemaId == "kinetix.polygon" }
+                val targetId =
+                    (
+                        polyNode?.inputs?.get(
+                            "targetPolygonId",
+                        ) as? com.kinetix3d.model.NodeInput.Literal
+                    )?.value
+                if (targetId != null) {
+                    holder.timeline.demoState
+                        .activeComposition()
+                        .polygons[targetId]
+                } else {
+                    holder.timeline.demoState
+                        .activeComposition()
+                        .polygons.values
+                        .firstOrNull()
+                }
+            }
+        // Passive dashed contour preview when mask exists and not in pen mode
+        if (!polygonPenEnabled && existingShape != null && compositionRect != null && previewVisibleState.value) {
+            Canvas(modifier = Modifier.matchParentSize()) {
+                val pts =
+                    PolygonMaskMath.toViewportPoints(
+                        existingShape,
+                        compositionRect!!.left,
+                        compositionRect.top,
+                        compositionRect.width,
+                        compositionRect.height,
+                    )
+                if (pts.size >= 2) {
+                    val path =
+                        androidx.compose.ui.graphics
+                            .Path()
+                    path.moveTo(pts.first().x, pts.first().y)
+                    for (i in 1 until pts.size) path.lineTo(pts[i].x, pts[i].y)
+                    if (existingShape.closed) path.close()
+                    drawPath(
+                        path,
+                        KinetixCyan,
+                        style =
+                            androidx.compose.ui.graphics.drawscope.Stroke(
+                                width = 1.5.dp.toPx(),
+                                pathEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 6f)),
+                            ),
+                    )
+                }
+            }
+        }
+        PolygonPenOverlay(
+            modifier = Modifier.matchParentSize(),
+            enabled = polygonPenEnabled && !previewFullscreen && previewVisibleState.value && !viewerSplitEnabled,
+            initialVertices =
+                if (existingShape != null && compositionRect != null) {
+                    PolygonMaskMath
+                        .toViewportPoints(
+                            existingShape,
+                            compositionRect!!.left,
+                            compositionRect.top,
+                            compositionRect.width,
+                            compositionRect.height,
+                        ).map { vp ->
+                            PenVertex(
+                                position = Offset(vp.x, vp.y),
+                                inHandle = Offset(vp.inX, vp.inY),
+                                outHandle = Offset(vp.outX, vp.outY),
+                            )
+                        }
+                } else {
+                    emptyList()
+                },
+            initialClosed = existingShape?.closed ?: false,
+            seedKey = if (penClipId.isNotEmpty()) "$penClipId:${existingShape?.polygonId ?: ""}" else "",
+            compositionRect = compositionRect,
+            onPointerPositionChanged = { active, posPx ->
+                holder.loupeActiveState.value = active
+                if (active) holder.loupeAnchorPxState.value = posPx
+            },
+            onContourChanged = { verts, closedFlag ->
+                if (compositionRect != null && penClipId.isNotEmpty()) {
+                    val polygonId = existingShape?.polygonId ?: "mask-$penClipId"
+                    val vps =
+                        verts.map { v ->
+                            ViewportPoint2D(
+                                v.position.x,
+                                v.position.y,
+                                v.inHandle.x,
+                                v.inHandle.y,
+                                v.outHandle.x,
+                                v.outHandle.y,
+                            )
+                        }
+                    val shape =
+                        PolygonMaskMath.toNormalizedPolygon(
+                            polygonId,
+                            vps,
+                            compositionRect!!.left,
+                            compositionRect.top,
+                            compositionRect.width,
+                            compositionRect.height,
+                            closed = closedFlag,
+                            feather =
+                                existingShape?.feather ?: 0f,
+                        )
+                    holder.renderViewState.value?.setPolygons(mapOf(polygonId to shape))
+                }
+            },
+            onContourCommit = { verts, closedFlag ->
+                if (compositionRect != null && penClipId.isNotEmpty()) {
+                    val polygonId = existingShape?.polygonId ?: "mask-$penClipId"
+                    val vps =
+                        verts.map { v ->
+                            ViewportPoint2D(
+                                v.position.x,
+                                v.position.y,
+                                v.inHandle.x,
+                                v.inHandle.y,
+                                v.outHandle.x,
+                                v.outHandle.y,
+                            )
+                        }
+                    val shape =
+                        PolygonMaskMath.toNormalizedPolygon(
+                            polygonId,
+                            vps,
+                            compositionRect!!.left,
+                            compositionRect.top,
+                            compositionRect.width,
+                            compositionRect.height,
+                            closed = closedFlag,
+                            feather =
+                                existingShape?.feather ?: 0f,
+                        )
+                    val committedOk = holder.timeline.commitPolygonContour(penClipId, shape)
+                    if (committedOk) {
+                        holder.renderViewState.value?.setPolygons(emptyMap())
+                        val updatedClip =
+                            holder.timeline.demoState
+                                .activeComposition()
+                                .clips[penClipId]
+                        if (updatedClip != null && penClipId == holder.selectedClipIdState.value) {
+                            syncNodeGraphFromClip(holder.nodeGraph, updatedClip.nodeGraph)
+                        }
+                    }
+                }
+                holder.viewportOverlayModeState.value = ViewportOverlayMode.NONE
+                holder.renderViewState.value?.setPolygons(emptyMap())
+            },
+        )
         OffsetLoupeOverlay(
             anchorXPx = loupeAnchorPx.x,
             anchorYPx = loupeAnchorPx.y,
             containerWidthPx = loupeContainerSize.width,
             containerHeightPx = loupeContainerSize.height,
-            modifier = Modifier,
+            modifier = Modifier.zIndex(2f),
             visible = polygonPenEnabled && loupeActive && !viewerSplitEnabled && previewVisibleState.value,
             active = polygonPenEnabled && loupeActive && !viewerSplitEnabled,
             onLoupeStateChanged = { loupeState ->
@@ -441,12 +626,6 @@ internal fun StudioViewportContainer(
                     ),
                 )
             },
-        )
-        PolygonPenOverlay(
-            modifier = Modifier.matchParentSize(),
-            enabled =
-                polygonPenEnabled && !previewFullscreen && previewVisibleState.value && !viewerSplitEnabled,
-            onContourChanged = { _, _ -> },
         )
         // Layer-1 ViewerSplitOverlay (matchParentSize): mutually exclusive with
         // PolygonPenOverlay / OffsetLoupeOverlay; hidden when !previewVisibleState.value.
@@ -469,90 +648,66 @@ internal fun StudioViewportContainer(
             !previewFullscreen &&
             previewVisibleState.value &&
             !imeVisible &&
+            !landscapeDrawerBlocking &&
             activeSourcePath != null &&
-            mediaError == null
+            mediaError == null &&
+            compositionRect != null
         ) {
-            Box(
-                modifier =
-                    Modifier
-                        .matchParentSize()
-                        .pointerInput(Unit) {
-                            awaitEachGesture {
-                                val down = awaitFirstDown(requireUnconsumed = false)
-                                val downPos = down.position
-                                val downTimeMs = down.uptimeMillis
-                                var lastEventTimeMs = downTimeMs
-                                var transformed = false
-                                var maxPointers = 1
-                                var releasedCleanly = false
-                                var transforming = false
-                                val clipId = holder.selectedClipIdState.value ?: currentActiveClipIdProvider() ?: ""
-                                val initialBlock =
-                                    holder.timeline.demoState
-                                        .activeComposition()
-                                        .clips[clipId]
-                                        ?.transform ?: TransformBlock()
-                                var state = PreviewCanvasTransformMath.fromTransformBlock(initialBlock)
-                                try {
-                                    while (true) {
-                                        val event = awaitPointerEvent()
-                                        lastEventTimeMs =
-                                            event.changes.maxOfOrNull { it.uptimeMillis } ?: lastEventTimeMs
-                                        maxPointers = maxOf(maxPointers, event.changes.count { it.pressed })
-                                        val firstPos = event.changes.firstOrNull()?.position
-                                        if (maxPointers >= 2 ||
-                                            (
-                                                firstPos != null &&
-                                                    (firstPos - downPos).getDistance() > viewConfiguration.touchSlop
-                                            )
-                                        ) {
-                                            transforming = true
-                                        }
-                                        if (transforming && clipId.isNotEmpty()) {
-                                            transformed = true
-                                            val pan = event.calculatePan()
-                                            val zoom = event.calculateZoom()
-                                            val rot = event.calculateRotation()
-                                            event.changes.forEach { it.consume() }
-                                            val result =
-                                                PreviewCanvasTransformMath.applyGestureDelta(
-                                                    state,
-                                                    pan.x,
-                                                    pan.y,
-                                                    zoom,
-                                                    rot,
-                                                    size.width.toFloat(),
-                                                    size.height.toFloat(),
-                                                )
-                                            state = result.state
-                                            if (holder.previewAxisLockState.value != result.axisLock) {
-                                                holder.previewAxisLockState.value = result.axisLock
-                                            }
-                                            transientMutationManager.setBatch(
-                                                PreviewCanvasTransformMath.toOverrideMap(clipId, state),
-                                            )
-                                            holder.renderViewState.value?.setTransientOverrides(
-                                                transientMutationManager.snapshot(),
-                                            )
-                                        }
-                                        if (event.changes.none { it.pressed }) break
-                                    }
-                                    releasedCleanly = true
-                                } finally {
-                                    holder.previewAxisLockState.value = AxisLock.NONE
-                                    if (transformed && clipId.isNotEmpty()) {
-                                        val committed = TransientOverrideMap.of(transientMutationManager.commit())
-                                        holder.timeline.updateClipTransform(clipId, committed)
-                                        holder.renderViewState.value?.setTransientOverrides(TransientOverrideMap.EMPTY)
-                                    } else if (releasedCleanly && !transformed && maxPointers == 1 &&
-                                        (lastEventTimeMs - downTimeMs) < 300L
-                                    ) {
-                                        holder.playback.isPlayingState.value = !holder.playback.isPlayingState.value
-                                    }
-                                }
-                            }
-                        },
-            )
+            val gizmoClipId = holder.selectedClipIdState.value ?: currentActiveClipIdProvider() ?: ""
+            val gizmoClip =
+                holder.timeline.demoState
+                    .activeComposition()
+                    .clips[gizmoClipId]
+            if (gizmoClip != null) {
+                ViewportTransformGizmoOverlay(
+                    compRect = compositionRect!!,
+                    viewportBounds = Rect(0f, 0f, loupeContainerSize.width, loupeContainerSize.height),
+                    clipTransform = gizmoClip.transform,
+                    clipId = gizmoClipId,
+                    transientMutationManager = transientMutationManager,
+                    playheadUsProvider = {
+                        val c =
+                            holder.timeline.demoState
+                                .activeComposition()
+                                .clips[gizmoClipId]
+                        if (c != null) {
+                            // playhead read only inside pointer/draw scopes via provider invocation there;
+                            // provider itself is invoked from those scopes, not composition.
+                            (holder.playheadUsState.longValue - c.timelineInUs).coerceIn(0L, c.durationUs)
+                        } else {
+                            0L
+                        }
+                    },
+                    allowAnchorDrag = holder.activeTrackpadModeState.value == OmniTrackpadMode.PIVOT,
+                    onCommit = { updatedTransform, clipLocalUs ->
+                        // Commit via updateClipTransform with a constructed override map is complex;
+                        // gizmo already committed transient manager internally via onCommit(updatedTransform).
+                        // Persist updatedTransform directly in 1 Undo step:
+                        val before = holder.timeline.demoState
+                        val compBefore = before.activeComposition()
+                        val clipBefore = compBefore.clips[gizmoClipId]
+                        if (clipBefore != null) {
+                            val updatedComp =
+                                compBefore.copy(
+                                    clips =
+                                        compBefore.clips.putting(
+                                            gizmoClipId,
+                                            clipBefore.copy(transform = updatedTransform),
+                                        ),
+                                )
+                            val updatedState =
+                                before.copy(
+                                    compositions = before.compositions.putting(compBefore.compositionId, updatedComp),
+                                )
+                            holder.timeline.applyEdit(updatedState)
+                            holder.timeline.onPersist(updatedState, "clip transform saved")
+                            runCatching { Log.i("KinetixWorkflow", "event=transform_commit clipId=$gizmoClipId") }
+                        }
+                        holder.renderViewState.value?.setTransientOverrides(TransientOverrideMap.EMPTY)
+                    },
+                    modifier = Modifier.matchParentSize(),
+                )
+            }
         }
         if (!previewFullscreen && previewVisibleState.value) {
             Box(
@@ -561,6 +716,48 @@ internal fun StudioViewportContainer(
                         .matchParentSize()
                         .border(1.dp, ObsidianHairline),
             )
+        }
+        // COMPACT_LANDSCAPE FX drawer trigger (single unoccluded, inside container above shell)
+        if (layoutMode == StudioLayoutMode.COMPACT_LANDSCAPE && !previewFullscreen && previewVisibleState.value &&
+            !landscapeDrawerBlocking
+        ) {
+            Box(
+                modifier =
+                    Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(6.dp)
+                        .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                        .background(ObsidianPanel.copy(alpha = 0.9f), RoundedCornerShape(999.dp))
+                        .border(1.dp, ObsidianHairline, RoundedCornerShape(999.dp))
+                        .clickable(role = Role.Button) { holder.showLandscapeFxDrawerState.value = true },
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = "FX",
+                    color = InkPrimary,
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                    softWrap = false,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                )
+            }
+        }
+        // Landscape/Foldable/Tablet/Desktop quick tools
+        if (layoutMode != StudioLayoutMode.COMPACT_PORTRAIT && !previewFullscreen && previewVisibleState.value &&
+            !landscapeDrawerBlocking &&
+            !polygonPenEnabled
+        ) {
+            ViewportQuickToolsBar(
+                holder = holder,
+                layoutMode = layoutMode,
+                modifier = Modifier.align(Alignment.BottomEnd).padding(6.dp),
+            )
+        }
+    }
+
+    LaunchedEffect(activeCompForRect.polygons, polygonPenEnabled) {
+        if (!polygonPenEnabled) {
+            holder.renderViewState.value?.setPolygons(emptyMap())
         }
     }
 
@@ -677,18 +874,23 @@ private fun CalibratedViewportGrid(modifier: Modifier = Modifier) {
 private fun MagneticAxisGuide(
     axisLock: AxisLock,
     modifier: Modifier = Modifier,
+    compositionRect: Rect? = null,
 ) {
     if (axisLock == AxisLock.NONE) return
     Canvas(modifier = modifier) {
         val w = size.width
         val h = size.height
+        val left = compositionRect?.left ?: 0f
+        val top = compositionRect?.top ?: 0f
+        val right = compositionRect?.right ?: w
+        val bottom = compositionRect?.bottom ?: h
         val guide = KinetixCyan.copy(alpha = 0.85f)
         when (axisLock) {
             AxisLock.LOCKED_X -> {
                 drawLine(
                     guide,
-                    Offset(0f, h / 2f),
-                    Offset(w, h / 2f),
+                    Offset(left, (top + bottom) / 2f),
+                    Offset(right, (top + bottom) / 2f),
                     strokeWidth = 2.dp.toPx(),
                 )
             }
@@ -696,8 +898,8 @@ private fun MagneticAxisGuide(
             AxisLock.LOCKED_Y -> {
                 drawLine(
                     guide,
-                    Offset(w / 2f, 0f),
-                    Offset(w / 2f, h),
+                    Offset((left + right) / 2f, top),
+                    Offset((left + right) / 2f, bottom),
                     strokeWidth = 2.dp.toPx(),
                 )
             }
@@ -850,6 +1052,175 @@ internal fun StudioTopBar(
     }
 }
 
+@Composable
+internal fun TelemetryStatusPillLeaf(
+    holder: StudioStateHolder,
+    displayName: String,
+    isProxy: Boolean,
+) {
+    val stats = holder.renderStatsState.value
+    val fps = stats.fps.toInt().coerceAtLeast(0)
+    val quality = if (isProxy) "PROXY" else "LIVE"
+    val label = "${displayName.take(22)} · $fps fps · $quality"
+    val statusColor =
+        if (fps >= 50) {
+            KinetixCyan
+        } else if (fps > 0) {
+            com.kinetix3d.ui.theme.KinetixAmber
+        } else {
+            InkSecondary
+        }
+    Box(
+        modifier =
+            Modifier
+                .heightIn(min = 44.dp)
+                .widthIn(max = 120.dp)
+                .clip(RoundedCornerShape(999.dp))
+                .clickable(role = Role.Button) {
+                    holder.sidePanelTabState.intValue = 3
+                    holder.showPortraitSheetState.value = true
+                },
+        contentAlignment = Alignment.Center,
+    ) {
+        ObsidianPillBadge(text = label, statusColor = statusColor, onClick = null)
+    }
+}
+
+@Composable
+internal fun ViewportToolPill(
+    text: String,
+    selected: Boolean,
+    minHeight: Dp,
+    onClick: () -> Unit,
+) {
+    Box(
+        modifier =
+            Modifier
+                .defaultMinSize(minWidth = 44.dp, minHeight = minHeight)
+                .clip(RoundedCornerShape(999.dp))
+                .background(ObsidianElevated, RoundedCornerShape(999.dp))
+                .border(1.dp, if (selected) KinetixCyan else ObsidianHairline, RoundedCornerShape(999.dp))
+                .clickable(role = Role.Button) { onClick() }
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = text,
+            color = if (selected) KinetixCyan else InkPrimary,
+            fontSize = 10.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            softWrap = false,
+            overflow = androidx.compose.ui.text.style.TextOverflow.Clip,
+        )
+    }
+}
+
+internal fun toggleABMode(holder: StudioStateHolder) {
+    val enabling = holder.viewportOverlayModeState.value != ViewportOverlayMode.VIEWER_SPLIT
+    if (enabling) {
+        holder.viewportOverlayModeState.value = ViewportOverlayMode.VIEWER_SPLIT
+        if (holder.compareNodeIdState.value ==
+            null
+        ) {
+            holder.compareNodeIdState.value = com.kinetix3d.model.NodeSchemaIds.GROUP_INPUT
+        }
+    } else {
+        holder.viewportOverlayModeState.value = ViewportOverlayMode.NONE
+    }
+    runCatching { Log.i("KinetixWorkflow", "event=viewport_toggle tool=ab_split enabled=$enabling") }
+}
+
+internal fun toggleOnion(holder: StudioStateHolder) {
+    holder.onionSkinEnabledState.value = !holder.onionSkinEnabledState.value
+    runCatching {
+        Log.i("KinetixWorkflow", "event=viewport_toggle tool=onion_skin enabled=${holder.onionSkinEnabledState.value}")
+    }
+}
+
+internal fun toggleMaskViewport(
+    holder: StudioStateHolder,
+    layoutMode: StudioLayoutMode,
+) {
+    if (layoutMode == StudioLayoutMode.COMPACT_LANDSCAPE) {
+        holder.sidePanelTabState.intValue = MASK_TAB
+        holder.showLandscapeFxDrawerState.value = true
+        runCatching { Log.i("KinetixWorkflow", "event=viewport_toggle tool=mask enabled=true") }
+        return
+    }
+    val enabling = holder.viewportOverlayModeState.value != ViewportOverlayMode.POLYGON_PEN
+    holder.viewportOverlayModeState.value = if (enabling) ViewportOverlayMode.POLYGON_PEN else ViewportOverlayMode.NONE
+    if (enabling) {
+        when (layoutMode) {
+            StudioLayoutMode.COMPACT_PORTRAIT -> holder.lowerDeckTabState.intValue = LOWER_DECK_MASK
+            else -> holder.sidePanelTabState.intValue = MASK_TAB
+        }
+    }
+    runCatching { Log.i("KinetixWorkflow", "event=viewport_toggle tool=mask enabled=$enabling") }
+}
+
+internal fun toggleSafeZone(holder: StudioStateHolder) {
+    holder.safeZonePresetState.value = SafeZoneMath.nextPreset(holder.safeZonePresetState.value)
+    runCatching {
+        Log.i(
+            "KinetixWorkflow",
+            "event=viewport_toggle tool=safe_zone enabled=${holder.safeZonePresetState.value != SafeZonePreset.OFF}",
+        )
+    }
+}
+
+@Composable
+internal fun ViewportQuickToolsBar(
+    holder: StudioStateHolder,
+    layoutMode: StudioLayoutMode,
+    modifier: Modifier = Modifier,
+) {
+    val minH = if (layoutMode == StudioLayoutMode.COMPACT_LANDSCAPE) 32.dp else 44.dp
+    val viewportOverlayMode = holder.viewportOverlayModeState.value
+    Row(
+        modifier =
+            modifier
+                .horizontalScroll(
+                    rememberScrollState(),
+                ).background(
+                    ObsidianPanel.copy(alpha = 0.92f),
+                    RoundedCornerShape(999.dp),
+                ).border(1.dp, ObsidianHairline, RoundedCornerShape(999.dp))
+                .padding(4.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        ViewportToolPill("A/B", viewportOverlayMode == ViewportOverlayMode.VIEWER_SPLIT, minH) { toggleABMode(holder) }
+        ViewportToolPill("Onion", holder.onionSkinEnabledState.value, minH) { toggleOnion(holder) }
+        ViewportToolPill("Mask", viewportOverlayMode == ViewportOverlayMode.POLYGON_PEN, minH) {
+            toggleMaskViewport(holder, layoutMode)
+        }
+        ViewportToolPill(
+            "Safe",
+            holder.safeZonePresetState.value != SafeZonePreset.OFF,
+            minH,
+        ) { toggleSafeZone(holder) }
+        ViewportToolPill(
+            CanvasAspectPreset
+                .fromDimensions(
+                    holder.timeline.demoState.settings.width,
+                    holder.timeline.demoState.settings.height,
+                ).label,
+            false,
+            minH,
+        ) {
+            val s = holder.timeline.demoState.settings
+            val next = CanvasAspectPreset.nextPreset(CanvasAspectPreset.fromDimensions(s.width, s.height))
+            holder.timeline.applySettings(next.width, next.height, s.fps)
+        }
+        ViewportToolPill(
+            "Full",
+            holder.previewFullscreenState.value,
+            minH,
+        ) { holder.previewFullscreenState.value = true }
+    }
+}
+
 /** Preview telemetry strip (renders in a leaf scope). */
 @Composable
 internal fun StudioTelemetryBar(
@@ -859,16 +1230,13 @@ internal fun StudioTelemetryBar(
     activeSourcePathProvider: () -> String?,
     minTouchTarget: Dp,
 ) {
-    // Leaf reads (TASK-007I-C §1.2): providers keep the root recomposition-free.
     val originalSourcePath = originalSourcePathProvider()
     val activeSourcePath = activeSourcePathProvider()
-    val renderStatsState = holder.renderStatsState
     Row(
         modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        // Leaf read of renderStatsState to keep KinetixRecomp == 0 at root.
         val demoState = holder.timeline.demoState
         val matchedAsset =
             demoState.mediaPool.values.firstOrNull {
@@ -881,72 +1249,41 @@ internal fun StudioTelemetryBar(
                 ?: "Procedural"
         val cleanDisplayName = sanitizeTelemetryDisplayName(rawName)
         val isProxy = activeSourcePath != null && activeSourcePath != originalSourcePath
-        PreviewTelemetryPill(
-            statsProvider = { renderStatsState.value },
-            displayName = cleanDisplayName,
-            isProxy = isProxy,
-            onClick = {
-                holder.sidePanelTabState.intValue = 3
-                holder.showPortraitSheetState.value = true
-            },
-            modifier = Modifier.weight(1f, fill = false),
-        )
-        Spacer(Modifier.weight(1f))
-        val currentPreset = CanvasAspectPreset.fromDimensions(demoState.settings.width, demoState.settings.height)
-        Box(
-            modifier =
-                Modifier
-                    .defaultMinSize(minWidth = 44.dp, minHeight = 44.dp)
-                    .clip(RoundedCornerShape(999.dp))
-                    .background(ObsidianElevated, RoundedCornerShape(999.dp))
-                    .border(1.dp, ObsidianHairline, RoundedCornerShape(999.dp))
-                    .semantics { contentDescription = "Canvas aspect ratio ${currentPreset.label}" }
-                    .clickable(role = Role.Button) {
-                        val settings = holder.timeline.demoState.settings
-                        val next =
-                            CanvasAspectPreset.nextPreset(
-                                CanvasAspectPreset.fromDimensions(settings.width, settings.height),
-                            )
-                        holder.timeline.applySettings(next.width, next.height, settings.fps)
-                    }.padding(horizontal = 10.dp, vertical = 6.dp),
-            contentAlignment = Alignment.Center,
+        TelemetryStatusPillLeaf(holder = holder, displayName = cleanDisplayName, isProxy = isProxy)
+        Row(
+            modifier = Modifier.weight(1f).horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(
-                text = currentPreset.label,
-                color = InkPrimary,
-                fontSize = 10.sp,
-                fontWeight = FontWeight.Medium,
-                maxLines = 1,
+            val currentPreset = CanvasAspectPreset.fromDimensions(demoState.settings.width, demoState.settings.height)
+            // A/B
+            ViewportToolPill("A/B", holder.viewportOverlayModeState.value == ViewportOverlayMode.VIEWER_SPLIT, 44.dp) {
+                toggleABMode(holder)
+            }
+            ViewportToolPill("Onion", holder.onionSkinEnabledState.value, 44.dp) { toggleOnion(holder) }
+            ViewportToolPill("Mask", holder.viewportOverlayModeState.value == ViewportOverlayMode.POLYGON_PEN, 44.dp) {
+                toggleMaskViewport(holder, StudioLayoutMode.COMPACT_PORTRAIT)
+            }
+            ViewportToolPill(currentPreset.label, false, 44.dp) {
+                val settings = holder.timeline.demoState.settings
+                val next =
+                    CanvasAspectPreset.nextPreset(
+                        CanvasAspectPreset.fromDimensions(settings.width, settings.height),
+                    )
+                holder.timeline.applySettings(next.width, next.height, settings.fps)
+            }
+            ViewportToolPill(
+                holder.safeZonePresetState.value.label,
+                holder.safeZonePresetState.value != SafeZonePreset.OFF,
+                44.dp,
+            ) { toggleSafeZone(holder) }
+            ObsidianIconButton(
+                icon = StudioIcons.Fullscreen,
+                contentDescription = "Fullscreen",
+                onClick = { holder.previewFullscreenState.value = true },
+                minTouchTarget = minTouchTarget,
             )
         }
-        // Phase 7A: compact safe-zone preset toggle pill (>= 44.dp Obsidian).
-        Box(
-            modifier =
-                Modifier
-                    .defaultMinSize(minWidth = 44.dp, minHeight = 44.dp)
-                    .clip(RoundedCornerShape(999.dp))
-                    .background(ObsidianElevated, RoundedCornerShape(999.dp))
-                    .border(1.dp, ObsidianHairline, RoundedCornerShape(999.dp))
-                    .clickable(role = Role.Button) {
-                        holder.safeZonePresetState.value =
-                            SafeZoneMath.nextPreset(holder.safeZonePresetState.value)
-                    }.padding(horizontal = 10.dp, vertical = 6.dp),
-            contentAlignment = Alignment.Center,
-        ) {
-            Text(
-                text = holder.safeZonePresetState.value.label,
-                color = InkPrimary,
-                fontSize = 10.sp,
-                fontWeight = FontWeight.Medium,
-                maxLines = 1,
-            )
-        }
-        ObsidianIconButton(
-            icon = StudioIcons.Fullscreen,
-            contentDescription = "Fullscreen",
-            onClick = { holder.previewFullscreenState.value = true },
-            minTouchTarget = minTouchTarget,
-        )
     }
 }
 
@@ -1007,6 +1344,9 @@ internal fun StudioRenderViewEffects(
     LaunchedEffect(renderView, deviceProfile) {
         val view = renderView ?: return@LaunchedEffect
         view.setDeviceProfile(deviceProfile ?: DeviceCapabilityProfile.tier2Default())
+    }
+    LaunchedEffect(renderView, holder.selectedClipIdState.value) {
+        renderView?.setSelectedClipId(holder.selectedClipIdState.value)
     }
     // Phase 5D: Node Studio edits flow into the same render graph; workspace swaps never reset it.
     LaunchedEffect(renderView, holder.timeline.demoState, effectiveNodeGraph, previewScale) {

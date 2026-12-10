@@ -109,6 +109,10 @@ class NodePassContext {
     var overrides: TransientOverrideMap = TransientOverrideMap.EMPTY
     var clipTransform: TransformBlock = TransformBlock()
     var activeClipId: String = ""
+    var clipLocalPtsUs: Long = 0L
+    var overlayClipTransform: TransformBlock = TransformBlock()
+    var overlayClipId: String = ""
+    var overlayClipLocalPtsUs: Long = 0L
     lateinit var profile: DeviceCapabilityProfile
     var export: Boolean = false
     var currentTexture: Int = 0
@@ -123,14 +127,14 @@ class NodePassContext {
         nodeId: String,
         key: String,
         default: Float,
-    ): Float = DagParamResolver.resolve(graph, nodeId, key, default, ptsUs, overrides)
+    ): Float = DagParamResolver.resolve(graph, nodeId, key, default, clipLocalPtsUs, overrides)
 
     /** Resolve the Y component of a vec2 node parameter. */
     fun paramY(
         nodeId: String,
         key: String,
         default: Float,
-    ): Float = DagParamResolver.resolveY(graph, nodeId, key, default, ptsUs, overrides)
+    ): Float = DagParamResolver.resolveY(graph, nodeId, key, default, clipLocalPtsUs, overrides)
 }
 
 /** Immutable schema dispatch table; unknown schema IDs are no-ops. */
