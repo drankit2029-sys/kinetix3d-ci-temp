@@ -550,7 +550,7 @@ adb_phone shell pm grant "$PACKAGE" android.permission.POST_NOTIFICATIONS >/dev/
 FIXTURE="$OUT_DIR/p0c_fixture.mp4"
 if [ ! -f "$FIXTURE" ]; then
   command -v ffmpeg >/dev/null 2>&1 || fail "ffmpeg required to generate p0c fixture video"
-  ffmpeg -y -f lavfi -i "testsrc2=size=720x1280:rate=30:duration=6" -c:v libx264 -pix_fmt yuv420p -movflags +faststart "$FIXTURE" >/dev/null 2>&1     || fail "fixture generation failed"
+  ffmpeg -y -f lavfi -i "testsrc2=size=720x1280:rate=30:duration=6" -vf "eq=brightness=0.22:saturation=1.5,format=yuv420p" -c:v libx264 -movflags +faststart "$FIXTURE" >/dev/null 2>&1     || fail "fixture generation failed"
 fi
 FIXTURE_DEVICE="/sdcard/Android/data/$PACKAGE/files/p0c_fixture.mp4"
 adb -s "$PHONE" push "$FIXTURE" "$FIXTURE_DEVICE" >/dev/null || fail "fixture push failed"
@@ -572,8 +572,10 @@ open_fx_sheet
 ui_tap_text "+ Add Effect"
 sleep 1
 ui_insert_operator "Color" "ColorSuite"
-# Drag the inline CDL wheel (below the Lift/Gamma/Gain segmented bar).
-ui_swipe_text_rel "Lift" 260 243 510 143 900
+# Drag the inline CDL wheel (below the Lift/Gamma/Gain segmented bar) to a corner,
+# then push the Gamma master slider high for a measurable grade delta.
+ui_swipe_text_rel "Lift" 260 243 560 120 900
+ui_swipe_text_rel "Gamma Master" 60 120 520 120 1000
 dismiss_sheets
 capture_display0 "$OUT_DIR/tmp_cdl.png"
 mad_gt "$OUT_DIR/tmp_cdl.png" "$OUT_DIR/p0c_01_clean.png" "$RECT" 4.0
