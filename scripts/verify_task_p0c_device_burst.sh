@@ -372,8 +372,6 @@ ui_insert_operator() {
   sleep 2
   ui_tap_text "$2"
   sleep 2
-  adb_phone shell input keyevent KEYCODE_BACK >/dev/null 2>&1 || true
-  sleep 1
 }
 
 ui_tap_edit_text() {
@@ -525,9 +523,24 @@ fi
 
 adb_phone shell pm clear "$PACKAGE" >/dev/null
 adb_phone shell pm grant "$PACKAGE" android.permission.POST_NOTIFICATIONS >/dev/null 2>&1 || true
+
+# Fixture video: without a bound source the preview backend stays EMPTY and
+# no FX pass can change pixels. Generate (once) + push to the app-specific
+# external files dir, launch with the FLAG_DEBUGGABLE import-path extra and
+# a deterministic paused seek (TASK-006F gate pattern).
+FIXTURE="$OUT_DIR/p0c_fixture.mp4"
+if [ ! -f "$FIXTURE" ]; then
+  command -v ffmpeg >/dev/null 2>&1 || fail "ffmpeg required to generate p0c fixture video"
+  ffmpeg -y -f lavfi -i "testsrc2=size=720x1280:rate=30:duration=6" -c:v libx264 -pix_fmt yuv420p -movflags +faststart "$FIXTURE" >/dev/null 2>&1     || fail "fixture generation failed"
+fi
+FIXTURE_DEVICE="/sdcard/Android/data/$PACKAGE/files/p0c_fixture.mp4"
+adb push "$FIXTURE" "$FIXTURE_DEVICE" >/dev/null || fail "fixture push failed"
+echo "Fixture pushed: $FIXTURE_DEVICE"
+
 adb_phone logcat -c >/dev/null 2>&1 || true
-adb_phone shell monkey -p "$PACKAGE" -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1 || true
-sleep 6
+adb_phone shell am force-stop "$PACKAGE" >/dev/null 2>&1 || true
+adb_phone shell am start -n "$PACKAGE/.MainActivity"   --es kinetix_import_path "$FIXTURE_DEVICE"   --el kinetix_seek_us 2000000 >/dev/null 2>&1 || true
+sleep 10
 RECT="$(wait_preview_rect)"
 echo "preview rect: $RECT"
 
