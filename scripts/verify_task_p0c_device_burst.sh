@@ -236,6 +236,7 @@ def adb(*args, display=None):
 
 def dump_xml(display=None):
     path = f"/sdcard/p0c_dump_{display or 0}.xml"
+    subprocess.run(["adb", "-s", PHONE, "shell", "rm", "-f", path], capture_output=True, text=True, timeout=30)
     if display is not None:
         r = subprocess.run(["adb", "-s", PHONE, "shell", "uiautomator", "dump", "--display-id", str(display), path],
                            capture_output=True, text=True, timeout=60)
@@ -424,7 +425,7 @@ ui_insert_operator() {
     sleep 3
   fi
   if python3 "$UI_PY" "$PHONE" has-text "Add Operator" 2>/dev/null; then
-    python3 "$UI_PY" "$PHONE" tap-text-dy "$2" 420 || true
+    python3 "$UI_PY" "$PHONE" tap-text-dy "$2" 340 || true
     sleep 3
   fi
   if python3 "$UI_PY" "$PHONE" has-text "Add Operator" 2>/dev/null; then
