@@ -660,17 +660,17 @@ type_shader() {
   for i in $(seq 1 200); do dels="$dels 67"; done
   # shellcheck disable=SC2086
   adb_phone shell input keyevent $dels >/dev/null 2>&1 || true
-  adb_phone shell input text "//%s@param%sfloat%suGain%s1.0%s0.0%s3.0" >/dev/null 2>&1 || true
+  adb_phone shell "input text '//%s@param%sfloat%suGain%s1.0%s0.0%s3.0'" >/dev/null 2>&1 || true
   adb_phone shell input keyevent 66 >/dev/null 2>&1 || true
-  adb_phone shell input text "void%smain()%s{" >/dev/null 2>&1 || true
+  adb_phone shell "input text 'void%smain()%s{'" >/dev/null 2>&1 || true
   adb_phone shell input keyevent 66 >/dev/null 2>&1 || true
-  adb_phone shell input text "fragColor%s=%stexture(uTexture,%svUv)%s*%suGain;" >/dev/null 2>&1 || true
+  adb_phone shell "input text 'fragColor%s=%stexture(uTexture,%svUv)%s*%suGain;'" >/dev/null 2>&1 || true
   adb_phone shell input keyevent 66 >/dev/null 2>&1 || true
   if [ "$variant" = "error" ]; then
-    adb_phone shell input text "BAD_TOKEN" >/dev/null 2>&1 || true
+    adb_phone shell "input text 'BAD_TOKEN'" >/dev/null 2>&1 || true
     adb_phone shell input keyevent 66 >/dev/null 2>&1 || true
   fi
-  adb_phone shell input text "}" >/dev/null 2>&1 || true
+  adb_phone shell "input text '}'" >/dev/null 2>&1 || true
   sleep 1
 }
 
