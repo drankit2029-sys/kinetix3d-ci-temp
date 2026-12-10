@@ -308,7 +308,7 @@ fun OmniTrackpadDeck(
             onToggleKeyframe = onToggleTransformKeyframe,
         )
         Row(
-            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {

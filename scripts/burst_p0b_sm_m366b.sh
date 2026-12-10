@@ -21,7 +21,7 @@ VISION_REVIEW_JSON="${VISION_REVIEW_JSON:-$OUT_DIR/vision_review.json}"
 FIXTURE_DIR="${P0B_FIXTURE_DIR:-/tmp/kinetix_fixtures}"
 V1_MP4="${P0B_V1_MP4:-$FIXTURE_DIR/v1_base.mp4}"
 V2_MP4="${P0B_V2_MP4:-$FIXTURE_DIR/v2_overlay.mp4}"
-MEDIA_DIR="/sdcard/Movies/KinetixP0B"
+MEDIA_DIR="/sdcard/Android/data/com.kinetix3d.studio/files/KinetixP0B"
 SCRCPY_PID=""
 CLEANED_UP=0
 mkdir -p "$OUT_DIR" "$FIXTURE_DIR"
