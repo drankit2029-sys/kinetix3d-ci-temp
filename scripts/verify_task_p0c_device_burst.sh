@@ -594,11 +594,16 @@ assert_zero_gl_errors
 
 # Window 1A: playback + scrub, KinetixRecomp == 0 across all scopes.
 FRAMES_START="$(adb_phone logcat -d -s KinetixRenderStats:V 2>/dev/null | grep -Eo 'frames=[0-9]+' | tail -n 1 | grep -Eo '[0-9]+' || echo 0)"
-ui_tap_desc_soft "Play"
-sleep 2
 adb_phone logcat -c >/dev/null 2>&1 || true
 sleep 1
-adb_phone shell input swipe 300 1900 800 1900 500 >/dev/null 2>&1 || true
+# Scrub on the timeline ruler (desc "Timeline" when present), not the track lanes.
+RULER_Y="1900"
+RULER_CENTER="$(python3 "$UI_PY" "$PHONE" bounds-desc "Timeline" 2>/dev/null || true)"
+if [ -n "$RULER_CENTER" ]; then
+  RULER_Y="$(echo "$RULER_CENTER" | awk '{print $2}')"
+fi
+echo "Window1A ruler_y=$RULER_Y center=$RULER_CENTER"
+adb_phone shell input swipe 300 "$RULER_Y" 800 "$RULER_Y" 500 >/dev/null 2>&1 || true
 sleep 2
 RECOMP_ALL="$(adb_phone logcat -d -s KinetixRecomp:V 2>/dev/null | grep -c 'scope=' || true)"
 adb_phone logcat -d -s KinetixRecomp:V 2>/dev/null | grep 'scope=' | head -n 10 || true
