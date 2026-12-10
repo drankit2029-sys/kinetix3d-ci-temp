@@ -1145,7 +1145,7 @@ for spec in \
   fi
   BEFORE_IDS="$(vd_screens | tr '\n' ' ')"
   echo "Spawning VD $FF $GEOM@$DENS (before: $BEFORE_IDS)"
-  scrcpy -s "$PHONE" --new-display="$GEOM" --no-audio --no-control --max-fps=60 >/tmp/p0c_scrcpy_${FF}.log 2>&1 &
+  scrcpy -s "$PHONE" --new-display="$GEOM" --no-audio --no-control --max-fps=60 >"$OUT_DIR/p0c_scrcpy_${FF}.log" 2>&1 &
   SCRCPY_PID=$!
   SF_VD_ID="$(resolve_vd_ids $BEFORE_IDS)" || fail "could not resolve SF_VD_ID for $FF"
   LOGICAL_ID="$(resolve_logical_display || true)"
