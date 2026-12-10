@@ -658,35 +658,39 @@ channel_shift_gt() {
 }
 
 dismiss_sheets() {
-  adb_phone shell input keyevent KEYCODE_BACK
-  sleep 1
+  # BACK until the base editor is visible ("TRACKS" is hidden by any sheet
+  # scrim). Stops before ever backing out of the app from the base screen.
+  local i
+  for i in 1 2 3; do
+    if python3 "$UI_PY" "$PHONE" has-text "TRACKS" 2>/dev/null; then
+      return 0
+    fi
+    adb_phone shell input keyevent KEYCODE_BACK >/dev/null 2>&1 || true
+    sleep 1
+  done
 }
 
 open_fx_sheet() {
+  if python3 "$UI_PY" "$PHONE" has-text "+ Add Effect" 2>/dev/null; then
+    return 0
+  fi
   # Normalize to the FX-stack sheet scrolled to its top (+ Add Effect visible):
-  # previous checks can leave the same sheet scrolled far down.
+  # previous checks can leave another sheet open or this one scrolled far down.
+  dismiss_sheets
+  # The inspector header and the dock both expose "FX"; tap the bottom-most.
+  if ! python3 "$UI_PY" "$PHONE" tap-dock-fx >/dev/null 2>&1; then
+    ui_tap_text "FX"
+  fi
+  sleep 1
   local i
   for i in 1 2 3; do
-    if python3 "$UI_PY" "$PHONE" has-text "FX Stack" 2>/dev/null; then
-      if python3 "$UI_PY" "$PHONE" has-text "+ Add Effect" 2>/dev/null; then
-        return 0
-      fi
-      adb_phone shell input swipe 60 900 60 1800 300 >/dev/null 2>&1 || true
-      sleep 1
-      if python3 "$UI_PY" "$PHONE" has-text "+ Add Effect" 2>/dev/null; then
-        return 0
-      fi
-      adb_phone shell input keyevent KEYCODE_BACK >/dev/null 2>&1 || true
-      sleep 1
+    if python3 "$UI_PY" "$PHONE" has-text "+ Add Effect" 2>/dev/null; then
+      return 0
     fi
-    # The inspector header and the dock both expose "FX"; tap the bottom-most.
-    if ! python3 "$UI_PY" "$PHONE" tap-dock-fx >/dev/null 2>&1; then
-      ui_tap_text "FX"
-    fi
+    adb_phone shell input swipe 60 900 60 1800 300 >/dev/null 2>&1 || true
     sleep 1
   done
-  python3 "$UI_PY" "$PHONE" has-text "+ Add Effect" 2>/dev/null \
-    || fail "FX sheet with + Add Effect not reachable"
+  fail "FX sheet with + Add Effect not reachable"
 }
 
 # ---------------------------------------------------------------------------
