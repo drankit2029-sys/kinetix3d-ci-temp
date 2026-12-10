@@ -670,6 +670,15 @@ dismiss_sheets() {
   done
 }
 
+relaunch_app() {
+  # Fresh deterministic app state between checks (extra args appended).
+  adb_phone shell am force-stop "$PACKAGE" >/dev/null 2>&1 || true
+  adb_phone shell am start -n "$PACKAGE/.MainActivity" \
+    --es kinetix_import_path "$FIXTURE_DEVICE" \
+    --el kinetix_seek_us 2000000 "$@" >/dev/null 2>&1 || true
+  sleep 10
+}
+
 open_fx_sheet() {
   if python3 "$UI_PY" "$PHONE" has-text "+ Add Effect" 2>/dev/null; then
     return 0
@@ -811,12 +820,7 @@ open_keyer_sheet() {
   done
 }
 
-adb_phone shell am force-stop "$PACKAGE" >/dev/null 2>&1 || true
-adb_phone shell am start -n "$PACKAGE/.MainActivity" \
-  --es kinetix_import_path "$FIXTURE_DEVICE" \
-  --el kinetix_seek_us 2000000 \
-  --es kinetix_debug_fx keyer >/dev/null 2>&1 || true
-sleep 10
+relaunch_app --es kinetix_debug_fx keyer
 open_keyer_sheet
 ui_scroll_until_text_soft "Tolerance" 3
 ui_swipe_text_rel "Tolerance" 40 120 320 120 900
@@ -928,6 +932,7 @@ assert_zero_gl_errors
 # ---------------------------------------------------------------------------
 # Check 4: Live GLSL @param + error line remap + QR share/deep-link round trip.
 # ---------------------------------------------------------------------------
+relaunch_app
 type_shader() {
   # type_shader <errorToken|valid> -- clears the code field and types a 4-5 line shader.
   local variant="$1"
@@ -1063,6 +1068,7 @@ assert_zero_gl_errors
 # ---------------------------------------------------------------------------
 # Check 5: per-gate VD form-factor captures (non-native sizes only).
 # ---------------------------------------------------------------------------
+relaunch_app
 check_thermal_guard
 
 vd_screens() {
