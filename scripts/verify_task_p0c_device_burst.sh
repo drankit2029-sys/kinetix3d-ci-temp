@@ -338,6 +338,30 @@ def main():
         print(f"TAP(edit) {args[0]!r} at {x},{y}")
         tap_at(display, x, y)
         return
+    if mode == "tap-dock-fx":
+        # The inspector header and the bottom dock both expose "FX"; the dock is
+        # the bottom-most match.
+        xml = dump_xml(display)
+        best = None
+        for m in re.finditer(r'<node[^>]*>', xml):
+            tag = m.group(0)
+            t = re.search(r'text="([^"]*)"', tag)
+            d = re.search(r'content-desc="([^"]*)"', tag)
+            val = (t.group(1) if t else "") or (d.group(1) if d else "")
+            if val != "FX":
+                continue
+            bm = re.search(r'bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', tag)
+            if not bm:
+                continue
+            x1, y1, x2, y2 = map(int, bm.groups())
+            cy = (y1 + y2) // 2
+            if best is None or cy > best[1]:
+                best = ((x1 + x2) // 2, cy)
+        if best is None:
+            print("dock FX not found", file=sys.stderr); sys.exit(2)
+        print(f"TAP(dock-fx) at {best[0]},{best[1]}")
+        tap_at(display, best[0], best[1])
+        return
     if mode == "tap-result-row":
         # tap-result-row <needle> -- tap the first search result below the
         # search field. The typed query itself also carries the needle text
@@ -642,9 +666,8 @@ open_fx_sheet() {
   if python3 "$UI_PY" "$PHONE" has-text "FX Stack" 2>/dev/null; then
     return 0
   fi
-  # Prefer the bottom-dock icon by content-desc: a plain text match can hit the
-  # inspector's top "FX" tab instead of the dock.
-  if ! python3 "$UI_PY" "$PHONE" tap-desc "FX" >/dev/null 2>&1; then
+  # The inspector header and the dock both expose "FX"; tap the bottom-most.
+  if ! python3 "$UI_PY" "$PHONE" tap-dock-fx >/dev/null 2>&1; then
     ui_tap_text "FX"
   fi
   sleep 1
