@@ -5,10 +5,15 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextReplacement
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipeUp
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.kinetix3d.model.TextClipPayload
 import com.kinetix3d.model.TextRangeMode
@@ -24,6 +29,23 @@ import org.junit.runner.RunWith
 class TextAuthoringUiTest {
     @get:Rule
     val composeRule = createAndroidComposeRule<ComponentActivity>()
+
+    private fun scrollUntilDisplayed(assertDisplayed: () -> Unit) {
+        repeat(20) {
+            try {
+                assertDisplayed()
+                return
+            } catch (e: AssertionError) {
+                composeRule.onRoot().performTouchInput {
+                    down(Offset(center.x, center.y * 0.6f))
+                    moveBy(Offset(0f, -center.y * 0.5f))
+                    up()
+                }
+                composeRule.waitForIdle()
+            }
+        }
+        assertDisplayed()
+    }
 
     @Test
     fun addTextCreatesPayloadOnUpperTrackAndWordModeApplies() {
@@ -77,6 +99,8 @@ class TextAuthoringUiTest {
             (clip?.payload as? TextClipPayload)?.textSource?.text == "Kinetix Title"
         }
 
+        composeRule.waitForIdle()
+        scrollUntilDisplayed { composeRule.onNodeWithText("Word").assertIsDisplayed() }
         composeRule.onNodeWithText("Word").performClick()
         composeRule.waitForIdle()
         val payload =

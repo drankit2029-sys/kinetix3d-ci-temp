@@ -53,7 +53,7 @@ class NodeStudioGestureUiTest {
             nodes =
                 persistentMapOf(
                     NodeSchemaIds.GROUP_INPUT to
-                        node(NodeSchemaIds.GROUP_INPUT, NodeSchemaIds.GROUP_INPUT, pos = Vec2(0f, 0f)),
+                        node(NodeSchemaIds.GROUP_INPUT, NodeSchemaIds.GROUP_INPUT, pos = Vec2(-500f, 100f)),
                     "a" to node("a", "kinetix.blur", "clipSource" to NodeSchemaIds.GROUP_INPUT, pos = Vec2(100f, 100f)),
                     "b" to node("b", "kinetix.glow", "clipSource" to "a", pos = Vec2(700f, 100f)),
                     "s" to node("s", "kinetix.vectorify", pos = Vec2(100f, 420f)),
@@ -149,8 +149,8 @@ class NodeStudioGestureUiTest {
         hostGraph(harness)
         // Node S center (~320, 520) -> wire midpoint between A(out) and B(in) (~620, 210).
         composeRule.onNodeWithContentDescription("Node Studio canvas").performTouchInput {
-            moveBy(Offset(320f, 520f))
-            moveBy(Offset(620f, 210f))
+            down(Offset(320f, 520f))
+            moveBy(Offset(620f - 320f, 210f - 520f))
             up()
         }
         composeRule.waitForIdle()
@@ -166,7 +166,7 @@ class NodeStudioGestureUiTest {
         hostGraph(harness)
         // Tap inside node A (no drag beyond touch slop).
         composeRule.onNodeWithContentDescription("Node Studio canvas").performTouchInput {
-            moveBy(Offset(300f, 180f))
+            down(Offset(300f, 180f))
             up()
         }
         composeRule.waitForIdle()
@@ -179,8 +179,8 @@ class NodeStudioGestureUiTest {
         hostGraph(harness)
         // Drag B's output socket (~1140, 210) back onto A's input socket (~100, 210).
         composeRule.onNodeWithContentDescription("Node Studio canvas").performTouchInput {
-            moveBy(Offset(1140f, 210f))
-            moveBy(Offset(100f, 210f))
+            down(Offset(1140f, 210f))
+            moveBy(Offset(100f - 1140f, 0f))
             up()
         }
         composeRule.waitForIdle()

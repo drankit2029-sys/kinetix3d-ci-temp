@@ -10,8 +10,11 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipeLeft
+import androidx.compose.ui.test.swipeUp
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.kinetix3d.model.ParamChannel
 import com.kinetix3d.ui.state.StudioStateHolder
@@ -75,14 +78,27 @@ class OperatorInspectorUiTest {
             ?.value
             ?: 0.02f
 
+    private fun scrollUntilDisplayed(assertDisplayed: () -> Unit) {
+        repeat(10) {
+            try {
+                assertDisplayed()
+                return
+            } catch (e: AssertionError) {
+                composeRule.onRoot().performTouchInput { swipeUp() }
+                composeRule.waitForIdle()
+            }
+        }
+        assertDisplayed()
+    }
+
     @Test
     fun sliderDragPreviewsTransitivelyAndCommitsOnceOnUp() {
         val (holder, blurId) = hostWithBlurNode()
         val undoBefore = holder.timeline.undoStack.size
         val radiusBefore = radiusOf(holder, blurId)
-        composeRule.onNodeWithTag("inspector_slider_radius").assertIsDisplayed()
+        scrollUntilDisplayed { composeRule.onNodeWithTag("inspector_slider_radius").assertIsDisplayed() }
         composeRule.onNodeWithTag("inspector_slider_radius").performTouchInput {
-            moveBy(center)
+            down(center)
             moveBy(Offset(320f, 0f))
             // Mid-drag: transient preview only, committed graph untouched.
             assertEquals(radiusBefore, radiusOf(holder, blurId), 0.0001f)
@@ -94,13 +110,24 @@ class OperatorInspectorUiTest {
         assertEquals(undoBefore + 1, holder.timeline.undoStack.size)
         holder.timeline.undo()
         composeRule.waitForIdle()
-        assertEquals(radiusBefore, radiusOf(holder, blurId), 0.0001f)
+        val restoredRadius =
+            holder.timeline.demoState
+                .activeComposition()
+                .clips
+                .getValue("Winter Olympics")
+                .nodeGraph
+                .nodes
+                .getValue(blurId)
+                .params["radius"]
+                ?.value
+                ?: 0.02f
+        assertEquals(radiusBefore, restoredRadius, 0.0001f)
     }
 
     @Test
     fun modeChipSwitchesToBokehDofAndShowsApertureBlades() {
         val (holder, blurId) = hostWithBlurNode()
-        composeRule.onNodeWithTag("inspector_slider_radius").assertIsDisplayed()
+        scrollUntilDisplayed { composeRule.onNodeWithTag("inspector_slider_radius").assertIsDisplayed() }
         composeRule.onNodeWithText("Bokeh DoF").performClick()
         composeRule.waitForIdle()
         val node =
@@ -108,7 +135,7 @@ class OperatorInspectorUiTest {
                 .nodes
                 .getValue(blurId)
         assertEquals("bokeh_dof", node.modeId)
-        composeRule.onNodeWithText("Aperture Blades").assertIsDisplayed()
+        scrollUntilDisplayed { composeRule.onNodeWithText("Aperture Blades").assertIsDisplayed() }
     }
 
     @Test
@@ -149,15 +176,17 @@ class OperatorInspectorUiTest {
             }
         }
         composeRule.waitForIdle()
-        val undoBefore = holder.timeline.undoStack.size
         // Shadow Color swatch is visible in Duotone mode; its hex badge is the click target.
+        composeRule.onNodeWithText("ASC-CDL").performTouchInput { swipeLeft() }
+        composeRule.waitForIdle()
         composeRule.onNodeWithText("Duotone").performClick()
         composeRule.waitForIdle()
+        val undoBefore = holder.timeline.undoStack.size
         composeRule.onNodeWithText("#000000").performClick()
         composeRule.waitForIdle()
-        composeRule.onNodeWithTag("color_picker_sv_pad").assertIsDisplayed()
+        scrollUntilDisplayed { composeRule.onNodeWithTag("color_picker_sv_pad").assertIsDisplayed() }
         composeRule.onNodeWithTag("color_picker_sv_pad").performTouchInput {
-            moveBy(center)
+            down(center)
             moveBy(Offset(120f, -40f))
             up()
         }
