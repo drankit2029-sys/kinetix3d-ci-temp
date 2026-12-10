@@ -320,6 +320,18 @@ def main():
         print(f"TAP(edit) {args[0]!r} at {x},{y}")
         tap_at(display, x, y)
         return
+    if mode == "tap-text-dy":
+        # tap-text-dy <text> <dy> -- tap dump center offset in y (IME layout shifts).
+        xml = dump_xml(display)
+        found = find_center(xml, "text", args[0])
+        if not found:
+            print(f"NOT_FOUND tap-text-dy {args[0]!r}", file=sys.stderr)
+            sys.exit(2)
+        x, y, _ = found
+        y += int(args[1])
+        print(f"TAP(dy) {args[0]!r} at {x},{y}")
+        tap_at(display, x, y)
+        return
     if mode == "tap-text" or mode == "tap-desc":
         kind = "text" if mode == "tap-text" else "desc"
         xml = dump_xml(display)
@@ -383,10 +395,13 @@ ui_insert_operator() {
   sleep 3
   ui_tap_text "$2"
   sleep 2
-  if python3 "$UI_PY" "$PHONE" has-text "Add Operator" 2>/dev/null; then
-    ui_tap_text "$2"
+  for dy in 320 160 -160; do
+    if ! python3 "$UI_PY" "$PHONE" has-text "Add Operator" 2>/dev/null; then
+      break
+    fi
+    python3 "$UI_PY" "$PHONE" tap-text-dy "$2" "$dy" || true
     sleep 2
-  fi
+  done
   if python3 "$UI_PY" "$PHONE" has-text "Add Operator" 2>/dev/null; then
     fail "insert failed for $2 (search sheet still open)"
   fi
