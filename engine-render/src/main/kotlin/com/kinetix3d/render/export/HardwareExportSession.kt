@@ -511,9 +511,11 @@ class HardwareExportSession(
             // matches the decoder-side assumption for HD sources so saturated
             // primaries round-trip without green-channel matrix compression.
             runCatching {
-                setInteger(MediaFormat.KEY_COLOR_STANDARD, 1) // BT709
-                setInteger(MediaFormat.KEY_COLOR_RANGE, 2) // LIMITED
-                setInteger(MediaFormat.KEY_COLOR_TRANSFER, 1) // BT709
+                setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+                setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+                // SDR video transfer (BT.709 OETF); literal 1 is COLOR_TRANSFER_LINEAR,
+                // which made ffprobe report color_transfer=linear on the exported MP4.
+                setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
             }
             // Real KEY_BITRATE_MODE (TASK-P0D §3.2): VBR/CBR/CRF->CQ gated by capability.
             val wanted = rateControl.toBitrateMode()
