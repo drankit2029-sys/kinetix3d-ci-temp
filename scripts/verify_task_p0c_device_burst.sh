@@ -594,12 +594,14 @@ assert_zero_gl_errors
 
 # Window 1A: playback + scrub, KinetixRecomp == 0 across all scopes.
 FRAMES_START="$(adb_phone logcat -d -s KinetixRenderStats:V 2>/dev/null | grep -Eo 'frames=[0-9]+' | tail -n 1 | grep -Eo '[0-9]+' || echo 0)"
-adb_phone logcat -c >/dev/null 2>&1 || true
 ui_tap_desc_soft "Play"
 sleep 2
+adb_phone logcat -c >/dev/null 2>&1 || true
+sleep 1
 adb_phone shell input swipe 300 1900 800 1900 500 >/dev/null 2>&1 || true
 sleep 2
 RECOMP_ALL="$(adb_phone logcat -d -s KinetixRecomp:V 2>/dev/null | grep -c 'scope=' || true)"
+adb_phone logcat -d -s KinetixRecomp:V 2>/dev/null | grep 'scope=' | head -n 10 || true
 FRAMES_END="$(adb_phone logcat -d -s KinetixRenderStats:V 2>/dev/null | grep -Eo 'frames=[0-9]+' | tail -n 1 | grep -Eo '[0-9]+' || echo 0)"
 echo "Window1A recomp_all=$RECOMP_ALL frames $FRAMES_START -> $FRAMES_END"
 [ "${RECOMP_ALL:-1}" = "0" ] || fail "Window1A KinetixRecomp != 0 (got $RECOMP_ALL)"
