@@ -231,9 +231,16 @@ done
 read -r omx1 omy1 omx2 omy2 <<< "$omni_b"
 omni_x=$(( (omx1 + omx2) / 2 ))
 omni_y=$(( (omy1 + omy2) / 2 ))
-adb -s "$PHONE" shell input swipe "$omni_x" "$omni_y" "$omni_x" $(( omni_y - 360 )) 300
-sleep 0.6
-op_b=$(find_node_bounds "Opacity") || { echo "UI_NODE_NOT_FOUND needle=Opacity"; exit 1; }
+op_b=""
+for _try in 1 2 3; do
+  adb -s "$PHONE" shell input swipe "$omni_x" "$omni_y" "$omni_x" $(( omni_y - 360 )) 300
+  sleep 0.8
+  op_b=$(find_node_bounds "Opacity" 2>/dev/null || true)
+  [ -n "${op_b:-}" ] && break
+  echo "OPACITY_SCROLL_RETRY try=$_try"
+  sleep 1
+done
+[ -n "${op_b:-}" ] || { echo "UI_NODE_NOT_FOUND needle=Opacity"; exit 1; }
 read -r ox1 oy1 ox2 oy2 <<< "$op_b"
 adb -s "$PHONE" shell input swipe $(( D0_W * 58 / 100 )) $(( (oy1 + oy2) / 2 )) $(( D0_W * 35 / 100 )) $(( (oy1 + oy2) / 2 )) 300
 sleep 1
