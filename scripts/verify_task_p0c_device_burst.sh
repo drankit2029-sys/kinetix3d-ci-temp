@@ -586,7 +586,7 @@ sleep 1
 ui_tap_text "Teal & Orange"
 sleep 1
 ui_swipe_text_rel "LUT Intensity" 40 120 320 120 900
-ui_swipe_text_rel "Saturation" 200 120 700 120 1100
+ui_swipe_text_rel "Saturation" 120 120 850 120 1100
 dismiss_sheets
 capture_display0 "$OUT_DIR/p0c_02_color_lut.png"
 mad_gt "$OUT_DIR/p0c_02_color_lut.png" "$OUT_DIR/p0c_01_clean.png" "$RECT" 12.0
