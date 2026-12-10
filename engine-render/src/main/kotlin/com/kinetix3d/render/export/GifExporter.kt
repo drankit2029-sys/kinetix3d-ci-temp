@@ -117,6 +117,157 @@ class GifExporter(
         )
     }
 
+    /**
+     * Bounded-RAM streaming GIF encode (TASK-P0D §3.4): pass 1 samples up to
+     * 16 evenly spaced frames downscaled to <=160px for one global palette;
+     * pass 2 pulls one frame at a time into reused buffers and streams LZW
+     * to [outputStream]. Returns frames written. Peak delta stays < 64 MB.
+     */
+    fun encodeStreaming(
+        width: Int,
+        height: Int,
+        frameCount: Int,
+        fps: Int,
+        outputStream: java.io.OutputStream,
+        isCancelled: () -> Boolean = { false },
+        onProgress: (Int) -> Unit = {},
+        frameProvider: (Int) -> IntArray?,
+    ): Int {
+        require(width > 0 && height > 0) { "frame size must be positive" }
+        require(frameCount > 0) { "frameCount must be positive" }
+        val (w, h) = GifLimits.clampSize(width, height)
+        val clampedFps = GifLimits.clampFps(fps.toDouble())
+        winCheck(w, h)
+
+        // Pass 1: global palette from <=16 evenly spaced downscaled samples.
+        val sampleCount = minOf(16, frameCount)
+        val samples = ArrayList<IntArray>(sampleCount)
+        val sampleScale =
+            minOf(160.0 / w.coerceAtLeast(1), 160.0 / h.coerceAtLeast(1), 1.0)
+        val sampleW = max(1, (w * sampleScale).toInt())
+        val sampleH = max(1, (h * sampleScale).toInt())
+        for (s in 0 until sampleCount) {
+            if (isCancelled()) return 0
+            val index = if (sampleCount == 1) 0 else s * (frameCount - 1) / (sampleCount - 1)
+            val frame = frameProvider(index) ?: continue
+            val clamped = if (w == width && h == height) frame else downscale(frame, width, height, w, h)
+            samples.add(
+                if (sampleW == w &&
+                    sampleH == h
+                ) {
+                    clamped.copyOf()
+                } else {
+                    downscale(clamped, w, h, sampleW, sampleH)
+                },
+            )
+        }
+        val palette =
+            if (samples.isEmpty()) {
+                intArrayOf(0xFF000000.toInt())
+            } else {
+                MedianCutQuantizer.quantize(samples, sampleW * sampleH, maxColors)
+            }
+        samples.clear()
+
+        // Pass 2: stream frames one at a time.
+        val writer = GifWriter()
+        val paletteBits = writer.paletteBits(palette.size)
+        val tableSize = 1 shl paletteBits
+        val out = java.io.BufferedOutputStream(outputStream, 64 * 1024)
+
+        fun writeAscii(text: String) {
+            for (c in text) out.write(c.code)
+        }
+
+        fun writeShortLe(v: Int) {
+            out.write(v and 0xFF)
+            out.write((v ushr 8) and 0xFF)
+        }
+        writeAscii("GIF89a")
+        writeShortLe(w)
+        writeShortLe(h)
+        out.write((1 shl 7) or (7 shl 4) or (paletteBits - 1))
+        out.write(0)
+        out.write(0)
+        for (i in 0 until tableSize) {
+            val c = if (i < palette.size) palette[i] else 0xFF000000.toInt()
+            out.write((c ushr 16) and 0xFF)
+            out.write((c ushr 8) and 0xFF)
+            out.write(c and 0xFF)
+        }
+        // Netscape loop extension.
+        out.write(0x21)
+        out.write(0xFF)
+        out.write(0x0B)
+        writeAscii("NETSCAPE2.0")
+        out.write(0x03)
+        out.write(0x01)
+        writeShortLe(0)
+        out.write(0x00)
+
+        val delay = GifLimits.delayHundredths(clampedFps)
+        val frameScratch = IntArray(w * h)
+        var indexScratch = ByteArray(w * h)
+        var written = 0
+        for (index in 0 until frameCount) {
+            if (isCancelled()) break
+            val src = frameProvider(index) ?: break
+            val frame =
+                when {
+                    w == width && h == height -> {
+                        src
+                    }
+
+                    frameScratch.size == w * h && src.size == width * height -> {
+                        val scaled = downscale(src, width, height, w, h)
+                        System.arraycopy(scaled, 0, frameScratch, 0, w * h)
+                        frameScratch
+                    }
+
+                    else -> {
+                        src
+                    }
+                }
+            if (indexScratch.size < w * h) {
+                // Grow-once scratch; encodeStreaming reuses it across frames.
+                indexScratch = ByteArray(w * h)
+            }
+            MedianCutQuantizer.mapToIndicesInto(frame, w * h, palette, indexScratch)
+            val indices = indexScratch
+            // Graphic Control Extension.
+            out.write(0x21)
+            out.write(0xF9)
+            out.write(0x04)
+            out.write(0x04)
+            writeShortLe(delay)
+            out.write(0)
+            out.write(0x00)
+            // Image Descriptor.
+            out.write(0x2C)
+            writeShortLe(0)
+            writeShortLe(0)
+            writeShortLe(w)
+            writeShortLe(h)
+            out.write(0)
+            val minCodeSize = max(2, paletteBits)
+            out.write(minCodeSize)
+            val compressed = LzwEncoder(minCodeSize).encode(indices)
+            var offset = 0
+            while (offset < compressed.size) {
+                val len = min(255, compressed.size - offset)
+                out.write(len)
+                out.write(compressed, offset, len)
+                offset += len
+            }
+            out.write(0)
+            written++
+            onProgress(written)
+        }
+        out.write(0x3B)
+        out.flush()
+        return written
+    }
+
     private fun winCheck(
         w: Int,
         h: Int,
@@ -174,6 +325,9 @@ class GifExporter(
 object MedianCutQuantizer {
     /** Cap on distinct colors tracked (memory bound on photographic frames). */
     const val MAX_UNIQUE_COLORS: Int = 32_768
+
+    /** Cap on the per-frame nearest-color cache (bounded-RAM streaming GIF). */
+    const val MAX_COLOR_CACHE: Int = 32_768
 
     /**
      * Returns a palette of <= [maxColors] ARGB entries (opaque; alpha folded
@@ -329,18 +483,35 @@ object MedianCutQuantizer {
         palette: IntArray,
     ): ByteArray {
         val out = ByteArray(pixelCount)
+        mapToIndicesInto(pixels, pixelCount, palette, out)
+        return out
+    }
+
+    /** Bounded-RAM variant writing into a caller-owned reused buffer. */
+    fun mapToIndicesInto(
+        pixels: IntArray,
+        pixelCount: Int,
+        palette: IntArray,
+        out: ByteArray,
+    ) {
         val cache = HashMap<Int, Int>()
         val limit = min(pixelCount, pixels.size)
         for (i in 0 until limit) {
             val argb = pixels[i]
             val key = if ((argb ushr 24) == 0) 0 else (argb or (0xFF shl 24))
+            // Bounded cache (TASK-P0D PSS): noisy frames must not grow the
+            // per-frame color cache without limit (heap PSS spike).
+            val cached = cache[key]
             val index =
-                cache.getOrPut(key) {
-                    nearestIndex(key, palette)
+                if (cached != null) {
+                    cached
+                } else {
+                    val computed = nearestIndex(key, palette)
+                    if (cache.size < MAX_COLOR_CACHE) cache[key] = computed
+                    computed
                 }
             out[i] = index.toByte()
         }
-        return out
     }
 
     private fun nearestIndex(

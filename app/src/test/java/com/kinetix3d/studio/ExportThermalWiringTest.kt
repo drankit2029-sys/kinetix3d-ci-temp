@@ -42,15 +42,29 @@ class ExportThermalWiringTest {
     }
 
     @Test
-    fun moderateLevelCapsFpsScalesResolutionAndBitrate() {
+    fun moderateLevelPreservesQualityAndPacesOnly() {
         val adjusted = applyThermalExportProfile(request(), profile(ThermalLevel.MODERATE))
 
-        assertEquals(30.0, adjusted.fps)
-        assertEquals(1632, adjusted.width)
-        assertEquals(918, adjusted.height)
-        assertEquals((12_000_000 * 0.75f).toInt(), adjusted.bitRate)
+        assertEquals(60.0, adjusted.fps)
+        assertEquals(1920, adjusted.width)
+        assertEquals(1080, adjusted.height)
+        assertEquals(12_000_000, adjusted.bitRate)
+        assertEquals(15L, adjusted.interFrameDelayMs)
+        assertTrue(adjusted.thermalWarning)
         assertFalse(adjusted.shouldPause)
         assertNotNull(adjusted.userNotice)
+    }
+
+    @Test
+    fun severeLevelPaces45msAndPreservesQuality() {
+        val adjusted = applyThermalExportProfile(request(), profile(ThermalLevel.SEVERE))
+        assertEquals(1920, adjusted.width)
+        assertEquals(1080, adjusted.height)
+        assertEquals(60.0, adjusted.fps)
+        assertEquals(12_000_000, adjusted.bitRate)
+        assertEquals(45L, adjusted.interFrameDelayMs)
+        assertTrue(adjusted.thermalWarning)
+        assertFalse(adjusted.shouldPause)
     }
 
     @Test

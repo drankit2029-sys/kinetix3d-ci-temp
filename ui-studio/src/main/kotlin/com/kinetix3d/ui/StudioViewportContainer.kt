@@ -919,13 +919,16 @@ internal fun StudioTopBar(
 ) {
     val timeline = holder.timeline
     val isCompactPortrait = layoutMode == StudioLayoutMode.COMPACT_PORTRAIT
+    // Scrollable top bar on portrait + foldable so 673dp foldable never crushes the Project pill.
+    val scrollableTopBar =
+        layoutMode == StudioLayoutMode.COMPACT_PORTRAIT || layoutMode == StudioLayoutMode.MEDIUM_FOLDABLE
     Row(
         modifier =
             modifier
                 .fillMaxWidth()
                 .padding(horizontal = 10.dp)
                 .then(
-                    if (isCompactPortrait) {
+                    if (scrollableTopBar) {
                         Modifier.horizontalScroll(rememberScrollState())
                     } else {
                         Modifier
@@ -997,11 +1000,12 @@ internal fun StudioTopBar(
         }
         // Phase 5D: TIMELINE <-> NODE_STUDIO workspace toggle (clock stays hoisted)
         // TASK-007I-D portrait crash guard: the segmented bar contains its own
-        // horizontalScroll; inside the scrollable portrait top bar it would
-        // otherwise be measured with infinite width (IllegalStateException on
-        // device). A bounded width keeps its natural ~188.dp size finite.
+        // horizontalScroll; inside a scrollable top bar it would otherwise be
+        // measured with infinite width (IllegalStateException on device). A
+        // bounded width keeps its natural ~188.dp size finite. Applies to every
+        // scrollable top bar (compact portrait AND medium foldable 673dp).
         ObsidianSegmentedBar(
-            modifier = if (isCompactPortrait) Modifier.widthIn(max = 200.dp) else Modifier,
+            modifier = if (scrollableTopBar) Modifier.widthIn(max = 200.dp) else Modifier,
             items = listOf("Timeline", "Node Studio"),
             selectedIndex =
                 if (holder.workspaceModeState.value == StudioWorkspaceMode.NODE_STUDIO) {
@@ -1029,16 +1033,25 @@ internal fun StudioTopBar(
             minTouchTarget = minTouchTarget,
             tint = InkSecondary,
         )
+        // Audio Mixer entry (omitted on COMPACT_LANDSCAPE: top bar clamped to 32.dp there;
+        // landscape users open it via the FX drawer Audio tab / Tools EQ).
+        if (layoutMode != StudioLayoutMode.COMPACT_LANDSCAPE) {
+            ObsidianIconButton(
+                icon = StudioIcons.DetachAudio,
+                contentDescription = "Audio Mixer",
+                onClick = { holder.showEqState.value = true },
+                minTouchTarget = minTouchTarget.coerceAtLeast(44.dp),
+                tint = InkSecondary,
+            )
+        }
         Box(
             modifier =
                 Modifier
                     .defaultMinSize(minHeight = minTouchTarget)
                     .background(KinetixCyan, RoundedCornerShape(999.dp))
                     .clickable {
-                        holder.sidePanelTabState.intValue = 2
-                        if (layoutMode == StudioLayoutMode.COMPACT_PORTRAIT) {
-                            holder.showPortraitSheetState.value = true
-                        }
+                        // Unified Export: opens ExportStudioSheet on all 5 form factors.
+                        holder.export.showExportSheetState.value = true
                     }.padding(horizontal = 14.dp, vertical = 8.dp),
             contentAlignment = Alignment.Center,
         ) {

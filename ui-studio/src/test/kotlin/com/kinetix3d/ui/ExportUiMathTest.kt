@@ -67,15 +67,35 @@ class ExportUiMathTest {
     }
 
     @Test
-    fun `wav stem is audio only and falls back to uncompressed default`() {
+    fun `wav stem is audio only at 48k stereo 16-bit rate`() {
+        assertEquals(1_536_000L, WAV_48K_STEREO_16BIT_RATE)
         assertEquals(
-            1_764_000L,
+            1_920_000L,
             estimateFileSizeBytes(10_000_000L, 9_999_999, 1_411_200, ExportFormat.WAV_STEM, 0, 0, 30.0),
         )
         assertEquals(
-            1_764_000L,
+            1_920_000L,
             estimateFileSizeBytes(10_000_000L, 9_999_999, 0, ExportFormat.WAV_STEM, 0, 0, 30.0),
         )
+    }
+
+    @Test
+    fun `aspect aware resolution presets`() {
+        val p916 = exportResolutionPresetsFor(CanvasAspectPreset.RATIO_9_16)
+        assertEquals(1080 to 1920, p916[1].width to p916[1].height)
+        assertEquals(2160 to 3840, p916[2].width to p916[2].height)
+        val p11 = exportResolutionPresetsFor(CanvasAspectPreset.RATIO_1_1)
+        assertEquals(1080 to 1080, p11[1].width to p11[1].height)
+        val p45 = exportResolutionPresetsFor(CanvasAspectPreset.RATIO_4_5)
+        assertEquals(1080 to 1350, p45[1].width to p45[1].height)
+        assertEquals(ExportResolutionPresets, exportResolutionPresetsFor(CanvasAspectPreset.RATIO_16_9))
+    }
+
+    @Test
+    fun `export space guard requires headroom plus floor`() {
+        assertTrue(hasEnoughExportSpace(1_000_000_000L, 100_000_000L))
+        assertFalse(hasEnoughExportSpace(60_000_000L, 100_000_000L))
+        assertFalse(hasEnoughExportSpace(0L, 0L))
     }
 
     @Test

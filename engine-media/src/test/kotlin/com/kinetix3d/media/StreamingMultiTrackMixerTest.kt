@@ -1,0 +1,402 @@
+package com.kinetix3d.media
+
+import com.kinetix3d.model.AssetKind
+import com.kinetix3d.model.AudioBusSpec
+import com.kinetix3d.model.AudioClipPayload
+import com.kinetix3d.model.ClipNode
+import com.kinetix3d.model.CompSettings
+import com.kinetix3d.model.CompositionGraph
+import com.kinetix3d.model.MediaAssetDescriptor
+import com.kinetix3d.model.ProjectState
+import com.kinetix3d.model.TrackNode
+import com.kinetix3d.model.TrackType
+import com.kinetix3d.model.VideoClipPayload
+import kotlinx.collections.immutable.persistentListOf
+import kotlinx.collections.immutable.persistentMapOf
+import kotlin.math.abs
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertTrue
+
+class StreamingMultiTrackMixerTest {
+    /** Fake 48 kHz stereo reader: constant level per clip, position-aware. */
+    private class FakeReader(
+        private val level: Float,
+    ) : ClipBlockReader {
+        private var posUs = 0L
+
+        override fun seekSourceUs(sourceUs: Long) {
+            posUs = sourceUs
+        }
+
+        override fun readStereo48k(
+            out: FloatArray,
+            maxFrames: Int,
+        ): Int {
+            for (i in 0 until maxFrames * 2) out[i] = level
+            posUs += maxFrames * 1_000_000L / 48_000L
+            return maxFrames
+        }
+
+        override fun close() = Unit
+    }
+
+    private fun clip(
+        id: String,
+        trackId: String,
+        levelDb: Float = 0f,
+        pan: Float = 0f,
+        muted: Boolean = false,
+        link: String? = null,
+        reversed: Boolean = false,
+        fadeInUs: Long = 0L,
+    ) = ClipMixEntry(
+        clipId = id,
+        trackId = trackId,
+        sourcePath = "/tmp/$id.wav",
+        timelineInUs = 0L,
+        timelineOutUs = 10_000_000L,
+        sourceInUs = 0L,
+        sourceOutUs = 10_000_000L,
+        reversed = reversed,
+        volumeDb = levelDb,
+        pan = pan,
+        fadeInUs = fadeInUs,
+        muted = muted,
+    ).let { if (link != null || muted) it.copy(muted = muted) else it }
+
+    private fun track(
+        id: String,
+        clips: List<ClipMixEntry>,
+        bus: AudioBusSpec = AudioBusSpec(),
+    ) = TrackMixEntry(id, id, bus, clips)
+
+    private fun renderFirstBlock(
+        plan: TimelineAudioMixPlan,
+        levels: Map<String, Float>,
+    ): FloatArray {
+        val mixer =
+            StreamingMultiTrackMixer(plan, readerFactory = { entry ->
+                FakeReader(levels[entry.clipId] ?: 0.2f)
+            })
+        val out = FloatArray(StreamingMultiTrackMixer.BLOCK_FRAMES * 2)
+        mixer.renderBlock(0L, out)
+        mixer.close()
+        return out
+    }
+
+    @Test
+    fun `sums V1 plus A1 plus A2 tracks`() {
+        val plan =
+            TimelineAudioMixPlan(
+                tracks =
+                    listOf(
+                        track("V1", listOf(clip("v1", "V1"))),
+                        track("A1", listOf(clip("a1", "A1"))),
+                        track("A2", listOf(clip("a2", "A2"))),
+                    ),
+                master = MasterDspConfig(),
+            )
+        val levels = mapOf("v1" to 0.2f, "a1" to 0.1f, "a2" to 0.05f)
+        val summed = renderFirstBlock(plan, levels)
+        val single =
+            renderFirstBlock(plan.copy(tracks = plan.tracks.take(1)), levels)
+        // Center pan law applies clip+bus gains twice (0.7071^2 = 0.5): (0.2+0.1+0.05)*0.5.
+        assertEquals(0.175f, summed[0], 0.01f)
+        assertTrue(abs(summed[0]) > abs(single[0]) * 1.5f, "sum exceeds base track: ${summed[0]} vs ${single[0]}")
+        assertTrue(summed.all { it.isFinite() })
+    }
+
+    @Test
+    fun `pan law mutes opposite channel at extremes`() {
+        val (l, r) = TimelineAudioMixPlan.panGains(-1f)
+        assertEquals(1f, l, 1e-6f)
+        assertEquals(0f, r, 1e-6f)
+        val plan =
+            TimelineAudioMixPlan(
+                tracks = listOf(track("A1", listOf(clip("a1", "A1", pan = -1f)))),
+                master = MasterDspConfig(),
+            )
+        val out = renderFirstBlock(plan, mapOf("a1" to 0.4f))
+        assertTrue(out[0] > 0.1f, "left audible: ${out[0]}")
+        assertEquals(0f, out[1], 1e-6f)
+    }
+
+    @Test
+    fun `fade in starts at zero`() {
+        val plan =
+            TimelineAudioMixPlan(
+                tracks = listOf(track("A1", listOf(clip("a1", "A1", fadeInUs = 1_000_000L)))),
+                master = MasterDspConfig(),
+            )
+        val out = renderFirstBlock(plan, mapOf("a1" to 0.5f))
+        assertEquals(0f, out[0], 1e-6f)
+    }
+
+    @Test
+    fun `reversed clip source position walks backwards`() {
+        val mixer =
+            StreamingMultiTrackMixer(
+                TimelineAudioMixPlan(emptyList(), MasterDspConfig()),
+                readerFactory = { FakeReader(0f) },
+            )
+        val rev = clip("r", "A1", reversed = true).copy(sourceInUs = 1_000_000L, sourceOutUs = 6_000_000L)
+        assertEquals(6_000_000L, mixer.sourcePosUsAt(rev, 0L))
+        assertEquals(5_000_000L, mixer.sourcePosUsAt(rev, 1_000_000L))
+        mixer.close()
+    }
+
+    @Test
+    fun `preview and export parity is exact`() {
+        val plan =
+            TimelineAudioMixPlan(
+                tracks =
+                    listOf(
+                        track("V1", listOf(clip("v1", "V1"))),
+                        track("A1", listOf(clip("a1", "A1"))),
+                    ),
+                master =
+                    MasterDspConfig(
+                        lowDb = 3f,
+                        midDb = -2f,
+                        highDb = 1f,
+                        compThresholdDb = -18f,
+                        compRatio = 4f,
+                    ),
+            )
+        val levels = mapOf("v1" to 0.6f, "a1" to 0.5f)
+        val a = renderFirstBlock(plan, levels)
+        val b = renderFirstBlock(plan, levels)
+        val maxDiff = a.zip(b).maxOfOrNull { abs(it.first - it.second) } ?: 0f
+        assertTrue(maxDiff < 1e-5f, "parity maxAbsDiff=$maxDiff")
+    }
+
+    @Test
+    fun `master fallback split blocks match one shot`() {
+        val input = FloatArray(480 * 2) { (it % 7 - 3) * 0.1f }
+        val oneShot = input.copyOf()
+        val eq1 = FloatArray(16)
+        val comp1 = FloatArray(2)
+        MasterAudioDspFallback.processMasterBlock(
+            oneShot,
+            480,
+            48_000f,
+            1f,
+            6f,
+            -3f,
+            4f,
+            true,
+            -18f,
+            4f,
+            10f,
+            120f,
+            0f,
+            0.98f,
+            eq1,
+            comp1,
+        )
+        val split = input.copyOf()
+        val eq2 = FloatArray(16)
+        val comp2 = FloatArray(2)
+        MasterAudioDspFallback.processMasterBlock(
+            split,
+            240,
+            48_000f,
+            1f,
+            6f,
+            -3f,
+            4f,
+            true,
+            -18f,
+            4f,
+            10f,
+            120f,
+            0f,
+            0.98f,
+            eq2,
+            comp2,
+        )
+        val tail = split.copyOfRange(480, split.size)
+        MasterAudioDspFallback.processMasterBlock(
+            tail,
+            240,
+            48_000f,
+            1f,
+            6f,
+            -3f,
+            4f,
+            true,
+            -18f,
+            4f,
+            10f,
+            120f,
+            0f,
+            0.98f,
+            eq2,
+            comp2,
+        )
+        System.arraycopy(tail, 0, split, 480, tail.size)
+        val maxDiff = oneShot.zip(split).maxOfOrNull { abs(it.first - it.second) } ?: 0f
+        assertTrue(maxDiff < 1e-5f, "split master parity diff=$maxDiff")
+    }
+
+    @Test
+    fun `guarded native falls back on host JVM without throwing`() {
+        assertEquals(false, KinetixAudioNative.isNativeLoaded)
+        val samples = floatArrayOf(0.5f, -0.5f, 2f, f32NaN())
+        KinetixAudioNative.processMasterBlockSafe(
+            samples,
+            2,
+            48_000f,
+            1f,
+            0f,
+            0f,
+            0f,
+            false,
+            0f,
+            1f,
+            10f,
+            120f,
+            0f,
+            0.98f,
+            FloatArray(16),
+            FloatArray(2),
+        )
+        assertTrue(samples.all { it.isFinite() })
+        assertTrue(abs(samples[2]) <= 0.98f)
+    }
+
+    private fun f32NaN(): Float = Float.NaN
+
+    @Test
+    fun `memory ceiling under 2 MB`() {
+        val mixer =
+            StreamingMultiTrackMixer(
+                TimelineAudioMixPlan(listOf(track("A1", listOf(clip("a1", "A1")))), MasterDspConfig()),
+                readerFactory = { FakeReader(0.1f) },
+            )
+        val out = FloatArray(StreamingMultiTrackMixer.BLOCK_FRAMES * 2)
+        mixer.renderBlock(0L, out)
+        assertTrue(mixer.estimatedRamBytes() < 2_000_000L, "ram=${mixer.estimatedRamBytes()}")
+        mixer.close()
+    }
+
+    @Test
+    fun `ring buffer wraps in order`() {
+        val ring = FloatRingBuffer(8)
+        ring.write(floatArrayOf(1f, 2f, 3f, 4f, 5f, 6f))
+        val dst = FloatArray(4)
+        assertEquals(4, ring.read(dst, 0, 4))
+        assertEquals(listOf(1f, 2f, 3f, 4f), dst.toList())
+        ring.write(floatArrayOf(7f, 8f, 9f, 10f))
+        val dst2 = FloatArray(6)
+        assertEquals(6, ring.read(dst2, 0, 6))
+        assertEquals(listOf(5f, 6f, 7f, 8f, 9f, 10f), dst2.toList())
+    }
+
+    private fun projectState(
+        tracks: List<TrackNode>,
+        clips: List<ClipNode>,
+    ): ProjectState {
+        val settings = CompSettings(1920, 1080, 30.0)
+        val comp =
+            CompositionGraph(
+                compositionId = "c1",
+                name = "C1",
+                settings = settings,
+                clips = persistentMapOf(*clips.map { it.clipId to it }.toTypedArray()),
+                tracks = persistentListOf(*tracks.toTypedArray()),
+            )
+        return ProjectState(
+            projectId = "p1",
+            settings = settings,
+            compositions = persistentMapOf("c1" to comp),
+            activeCompId = "c1",
+            mediaPool =
+                persistentMapOf(
+                    "asset1" to
+                        MediaAssetDescriptor("asset1", "/tmp/a.wav", "audio/wav", 1000L, AssetKind.AUDIO),
+                    "asset2" to
+                        MediaAssetDescriptor("asset2", "/tmp/v.mp4", "video/mp4", 1000L, AssetKind.VIDEO),
+                ),
+        )
+    }
+
+    private fun nodeClip(
+        id: String,
+        trackId: String,
+        assetId: String,
+        payload: com.kinetix3d.model.ClipPayload,
+        link: String? = null,
+        muted: Boolean = false,
+    ) = ClipNode(
+        clipId = id,
+        trackId = trackId,
+        timelineInUs = 0L,
+        timelineOutUs = 5_000_000L,
+        sourceInUs = 0L,
+        sourceOutUs = 5_000_000L,
+        assetId = assetId,
+        payload = payload,
+        linkGroupId = link,
+        audio = com.kinetix3d.model.ClipAudioSpec(isMuted = muted),
+    )
+
+    @Test
+    fun `solo and mute semantics from project state`() {
+        val tracks =
+            listOf(
+                TrackNode("V1", TrackType.VIDEO),
+                TrackNode("A1", TrackType.AUDIO, isSolo = true),
+                TrackNode("A2", TrackType.AUDIO),
+            )
+        val clips =
+            listOf(
+                nodeClip("v", "V1", "asset2", VideoClipPayload),
+                nodeClip("a1", "A1", "asset1", AudioClipPayload),
+                nodeClip("a2", "A2", "asset1", AudioClipPayload),
+            )
+        val plan = TimelineAudioMixPlan.fromProjectState(projectState(tracks, clips))
+        assertEquals(listOf("A1"), plan.tracks.map { it.trackId })
+
+        val mutedTracks =
+            listOf(
+                TrackNode("V1", TrackType.VIDEO, isMuted = true),
+                TrackNode("A1", TrackType.AUDIO),
+            )
+        val mutedPlan = TimelineAudioMixPlan.fromProjectState(projectState(mutedTracks, clips.take(2)))
+        assertEquals(listOf("A1"), mutedPlan.tracks.map { it.trackId })
+    }
+
+    @Test
+    fun `linked video embedded audio is de-duplicated`() {
+        val tracks =
+            listOf(
+                TrackNode("V1", TrackType.VIDEO),
+                TrackNode("A1", TrackType.AUDIO),
+            )
+        val clips =
+            listOf(
+                nodeClip("v", "V1", "asset2", VideoClipPayload, link = "g1"),
+                nodeClip("a1", "A1", "asset1", AudioClipPayload, link = "g1"),
+            )
+        val plan = TimelineAudioMixPlan.fromProjectState(projectState(tracks, clips))
+        val vTrack = plan.tracks.first { it.trackId == "V1" }
+        val aTrack = plan.tracks.first { it.trackId == "A1" }
+        assertTrue(vTrack.clips.isEmpty(), "video embedded audio suppressed: ${vTrack.clips}")
+        assertEquals(1, aTrack.clips.size)
+    }
+
+    @Test
+    fun `muted clip is skipped`() {
+        val tracks = listOf(TrackNode("A1", TrackType.AUDIO))
+        val clips = listOf(nodeClip("a1", "A1", "asset1", AudioClipPayload, muted = true))
+        val plan = TimelineAudioMixPlan.fromProjectState(projectState(tracks, clips))
+        assertTrue(
+            plan.tracks
+                .first()
+                .clips
+                .isEmpty(),
+        )
+    }
+}

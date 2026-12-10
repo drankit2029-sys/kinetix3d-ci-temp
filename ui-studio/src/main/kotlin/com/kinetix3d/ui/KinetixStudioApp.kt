@@ -92,6 +92,7 @@ import com.kinetix3d.model.ClipNode
 import com.kinetix3d.model.DeviceCapabilityProfile
 import com.kinetix3d.model.DirtyRenderLock
 import com.kinetix3d.model.GpuCodecQuirks
+import com.kinetix3d.model.HardwareTier
 import com.kinetix3d.model.MediaAssetDescriptor
 import com.kinetix3d.model.NodeGraph
 import com.kinetix3d.model.PresetShareCardCodec
@@ -109,6 +110,7 @@ import com.kinetix3d.platform.project.ProjectSummary
 import com.kinetix3d.render.KinetixRenderView
 import com.kinetix3d.render.LoupeSpec
 import com.kinetix3d.render.OnionSkinConfig
+import com.kinetix3d.render.demoClipGraph
 import com.kinetix3d.ui.state.StatusBannerEvent
 import com.kinetix3d.ui.state.StudioStateHolder
 import com.kinetix3d.ui.theme.InkPrimary
@@ -433,7 +435,9 @@ fun KinetixStudioApp(
 
     LaunchedEffect(exportStateFlow) {
         exportStateFlow.collect { state ->
-            if (lowRamDirectExportActive && state !is ExportState.Running) {
+            // Retention (TASK-P0D §3.5): Success/Failure stay until Done;
+            // auto-dismiss only on Cancelled/Idle.
+            if (lowRamDirectExportActive && (state is ExportState.Cancelled || state is ExportState.Idle)) {
                 lowRamDirectExportActive = false
             }
         }
@@ -445,6 +449,10 @@ fun KinetixStudioApp(
                 onCancelExport()
                 lowRamDirectExportActive = false
             },
+            onDone = { lowRamDirectExportActive = false },
+            onOpen = { uri -> export.onOpenExport(uri) },
+            onShare = { uri -> export.onShareExport(uri) },
+            onRetry = { lowRamDirectExportActive = false },
             projectLabel = "Low-RAM direct export",
         )
         return
@@ -480,7 +488,65 @@ fun KinetixStudioApp(
         }
     val glbImportLauncher =
         rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-            if (uri != null) importedGlbUri = uri.toString()
+            if (uri != null) {
+                // TASK-P0D §2.1: validate on IO, persist atomically to app-private
+                // filesDir/models, then upsert modelUri (preserving resolveFxTargetClipId).
+                scope.launch {
+                    val outcome =
+                        withContext(Dispatchers.IO) {
+                            runCatching {
+                                val bytes =
+                                    context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                                        ?: error("Unreadable GLB")
+                                val validation =
+                                    com.kinetix3d.render.stage3d.GlbValidator
+                                        .validate(bytes)
+                                if (!validation.ok) {
+                                    error(validation.errors.firstOrNull() ?: "validation failed")
+                                }
+                                val digest =
+                                    java.security.MessageDigest
+                                        .getInstance("SHA-256")
+                                        .digest(bytes)
+                                val prefix =
+                                    digest.take(8).joinToString("") { "%02x".format(it) }
+                                val dir = java.io.File(context.filesDir, "models").apply { mkdirs() }
+                                val tmp = java.io.File(dir, "$prefix.glb.tmp")
+                                val target = java.io.File(dir, "$prefix.glb")
+                                tmp.writeBytes(bytes)
+                                if (!tmp.renameTo(target)) {
+                                    tmp.copyTo(target, overwrite = true)
+                                }
+                                target.absolutePath
+                            }
+                        }
+                    outcome
+                        .onSuccess { localPath ->
+                            importedGlbUri = localPath
+                            val baseGraph =
+                                nodeGraph.nodeStudioGraphState.value ?: demoClipGraph()
+                            val state3d =
+                                Stage3DAndParticlesGraphBinding.readStage3DState(baseGraph)
+                            val updated =
+                                Stage3DAndParticlesGraphBinding.upsertStage3DNode(
+                                    baseGraph,
+                                    state3d,
+                                    deviceProfile?.tier == HardwareTier.TIER_3,
+                                    modelUri = localPath,
+                                )
+                            nodeGraph.mutateGraph(baseGraph) { updated }
+                            resolveFxTargetClipId(
+                                timeline.demoState,
+                                holder.selectedClipIdState.value,
+                                activeClipProvider(),
+                            )?.let { clipId ->
+                                timeline.updateClipNodeGraph(clipId, updated, "stage3d glb imported")
+                            }
+                        }.onFailure { error ->
+                            importedGlbUri = "invalid:${error.message ?: "validation failed"}"
+                        }
+                }
+            }
         }
     val importLauncher =
         rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->

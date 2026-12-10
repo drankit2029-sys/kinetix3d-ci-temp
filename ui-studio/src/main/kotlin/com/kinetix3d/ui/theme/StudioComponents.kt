@@ -102,7 +102,14 @@ fun ObsidianSegmentedBar(
                     fontSize = 12.sp,
                     fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                     maxLines = 1,
+                    softWrap = false,
                     overflow = TextOverflow.Ellipsis,
+                    style =
+                        if (label.any { it.isDigit() }) {
+                            MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum")
+                        } else {
+                            MaterialTheme.typography.labelLarge
+                        },
                 )
             }
         }
@@ -166,7 +173,9 @@ fun ObsidianPillBadge(
             fontSize = 10.sp,
             fontWeight = FontWeight.Medium,
             maxLines = 1,
+            softWrap = false,
             overflow = TextOverflow.Ellipsis,
+            style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
         )
     }
 }
@@ -237,6 +246,7 @@ fun ObsidianBottomSheet(
     onDismiss: () -> Unit,
     title: String,
     sheetGesturesEnabled: Boolean = true,
+    shouldDismissOnBackPress: Boolean = true,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     if (!show) return
@@ -245,6 +255,10 @@ fun ObsidianBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
         sheetGesturesEnabled = sheetGesturesEnabled,
+        properties =
+            androidx.compose.material3.ModalBottomSheetProperties(
+                shouldDismissOnBackPress = shouldDismissOnBackPress,
+            ),
         containerColor = ObsidianPanel,
         contentColor = InkPrimary,
         dragHandle = {

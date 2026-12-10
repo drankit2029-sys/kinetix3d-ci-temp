@@ -80,13 +80,22 @@ class AndroidStorageAndExportApiManager(
         VIDEO(Environment.DIRECTORY_MOVIES),
         IMAGE(Environment.DIRECTORY_PICTURES),
         AUDIO(Environment.DIRECTORY_MUSIC),
+
+        /** ZIP archives (image sequences) -> Downloads/Kinetix3D (TASK-P0D §3.4). */
+        ARCHIVE(Environment.DIRECTORY_DOWNLOADS),
     }
 
     private fun exportKindFor(mimeType: String): ExportKind =
         when {
             mimeType.startsWith("video/", ignoreCase = true) -> ExportKind.VIDEO
+
             mimeType.startsWith("image/", ignoreCase = true) -> ExportKind.IMAGE
+
             mimeType.startsWith("audio/", ignoreCase = true) -> ExportKind.AUDIO
+
+            mimeType.equals("application/zip", ignoreCase = true) ||
+                mimeType.equals("application/x-zip-compressed", ignoreCase = true) -> ExportKind.ARCHIVE
+
             else -> throw IllegalArgumentException("Unsupported export MIME type '$mimeType'")
         }
 
@@ -96,6 +105,7 @@ class AndroidStorageAndExportApiManager(
             ExportKind.VIDEO -> MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
             ExportKind.IMAGE -> MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
             ExportKind.AUDIO -> MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            ExportKind.ARCHIVE -> MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
         }
 
     @RequiresApi(Build.VERSION_CODES.Q)
@@ -170,7 +180,22 @@ class AndroidStorageAndExportApiManager(
         return File(directory, "$base-${System.currentTimeMillis()}$extension")
     }
 
-    private companion object {
+    companion object {
         const val EXPORT_DIRECTORY = "Kinetix3D"
+
+        /** MIME -> export kind name (unit-testable without a Context). */
+        fun kindNameForMimeType(mimeType: String): String =
+            when {
+                mimeType.startsWith("video/", ignoreCase = true) -> "VIDEO"
+
+                mimeType.startsWith("image/", ignoreCase = true) -> "IMAGE"
+
+                mimeType.startsWith("audio/", ignoreCase = true) -> "AUDIO"
+
+                mimeType.equals("application/zip", ignoreCase = true) ||
+                    mimeType.equals("application/x-zip-compressed", ignoreCase = true) -> "ARCHIVE"
+
+                else -> "UNKNOWN"
+            }
     }
 }

@@ -391,7 +391,9 @@ class OfflineAudioMixer(
         ProxyDecisionPolicy.assertNotProxyPath(sourcePath, "audio")
         val dsp = NativeDspState()
         val blockSamples = blockFrames * OFFLINE_OUTPUT_CHANNELS
-        val pending = ArrayList<Float>(blockSamples * 2)
+        // Primitive ring buffer (TASK-P0D §1.1): no ArrayList<Float>, no O(N^2) removeAt(0).
+        val pending = FloatRingBuffer(blockSamples * 8)
+        val block = FloatArray(blockSamples)
         renderStereo48k(
             sourcePath = sourcePath,
             seekToUs = sourceInUs,
@@ -400,19 +402,18 @@ class OfflineAudioMixer(
             outputSampleRate = outputSampleRate,
             blockFrames = blockFrames,
         ) { raw ->
-            for (v in raw) pending.add(v)
-            while (pending.size >= blockSamples) {
-                val block = FloatArray(blockSamples)
-                for (i in 0 until blockSamples) block[i] = pending[i]
-                sink(applyNative(block, dsp))
-                repeat(blockSamples) { pending.removeAt(0) }
+            pending.write(raw)
+            while (pending.sizeFloats >= blockSamples) {
+                val read = pending.read(block, 0, blockSamples)
+                if (read <= 0) break
+                sink(applyNative(block.copyOf(read), dsp))
             }
         }
         // Final short block.
-        if (pending.isNotEmpty()) {
-            val block = pending.toFloatArray()
-            sink(applyNative(block, dsp))
-            pending.clear()
+        if (pending.sizeFloats > 0) {
+            val tail = FloatArray(pending.sizeFloats)
+            val read = pending.read(tail, 0, tail.size)
+            if (read > 0) sink(applyNative(tail.copyOf(read), dsp))
         }
     }
 
@@ -542,7 +543,7 @@ class OfflineAudioMixer(
             val info = MediaCodec.BufferInfo()
             val resampler = StreamingLinearResampler(srcSampleRate, outputSampleRate, srcChannels)
             val blockSamples = blockFrames * OFFLINE_OUTPUT_CHANNELS
-            val pending = ArrayList<Float>(blockSamples * 2)
+            val pending = FloatRingBuffer(blockSamples * 8)
 
             // Cap emitted frames to the requested range (durationUs > 0); decoding
             // previously ran seek->EOF regardless of the requested window.
@@ -622,12 +623,11 @@ class OfflineAudioMixer(
                         // Drain bounded output blocks.
                         var block = resampler.drain(blockFrames)
                         while (block.isNotEmpty()) {
-                            pending.addAll(block.toList())
-                            while (pending.size >= blockSamples) {
+                            pending.write(block)
+                            while (pending.sizeFloats >= blockSamples) {
                                 val outBlock = FloatArray(blockSamples)
-                                for (i in 0 until blockSamples) outBlock[i] = pending[i]
+                                pending.read(outBlock, 0, blockSamples)
                                 emit(outBlock)
-                                repeat(blockSamples) { pending.removeAt(0) }
                             }
                             block = resampler.drain(blockFrames)
                         }
@@ -650,32 +650,73 @@ class OfflineAudioMixer(
             resampler.finish()
             var tail = resampler.drain(blockFrames)
             while (tail.isNotEmpty()) {
-                pending.addAll(tail.toList())
-                while (pending.size >= blockSamples) {
+                pending.write(tail)
+                while (pending.sizeFloats >= blockSamples) {
                     val outBlock = FloatArray(blockSamples)
-                    for (i in 0 until blockSamples) outBlock[i] = pending[i]
+                    pending.read(outBlock, 0, blockSamples)
                     emit(outBlock)
-                    repeat(blockSamples) { pending.removeAt(0) }
                 }
                 tail = resampler.drain(blockFrames)
             }
             val rem = resampler.drainAll()
-            if (rem.isNotEmpty()) pending.addAll(rem.toList())
-            while (pending.size >= blockSamples) {
+            if (rem.isNotEmpty()) pending.write(rem)
+            while (pending.sizeFloats >= blockSamples) {
                 val outBlock = FloatArray(blockSamples)
-                for (i in 0 until blockSamples) outBlock[i] = pending[i]
+                pending.read(outBlock, 0, blockSamples)
                 emit(outBlock)
-                repeat(blockSamples) { pending.removeAt(0) }
             }
-            if (pending.isNotEmpty()) {
-                emit(pending.toFloatArray())
-                pending.clear()
+            if (pending.sizeFloats > 0) {
+                val last = FloatArray(pending.sizeFloats)
+                pending.read(last, 0, last.size)
+                emit(last)
             }
         } finally {
             runCatching { decoder?.stop() }
             runCatching { decoder?.release() }
             runCatching { extractor.release() }
         }
+    }
+
+    /**
+     * Streaming multi-track mix (TASK-P0D §1.4): renders [plan] through the
+     * shared [StreamingMultiTrackMixer] in 2048-frame blocks and delivers each
+     * block as little-endian PCM16 bytes (reused buffer owned by the mixer;
+     * [onBlockPcm16] must consume synchronously). Identical math to preview.
+     */
+    fun mixToPcmConsumer(
+        plan: TimelineAudioMixPlan,
+        startUs: Long,
+        endUs: Long,
+        onBlockPcm16: (bytes: ByteArray, offset: Int, length: Int) -> Unit,
+        isCancelled: () -> Boolean = { false },
+    ): Long {
+        val mixer = StreamingMultiTrackMixer(plan, readerFactory = { entry -> MediaClipBlockReader(entry) })
+        var framesWritten = 0L
+        try {
+            var blockStartUs = startUs.coerceAtLeast(0L)
+            val blockScratch = FloatArray(mixer.blockFrames * 2)
+            while (blockStartUs < endUs && !isCancelled()) {
+                val frames = mixer.renderBlock(blockStartUs, blockScratch)
+                if (frames <= 0) break
+                // Float -> PCM16 LE into the mixer's reusable scratch.
+                for (i in 0 until frames * 2) {
+                    val v = blockScratch[i].let { if (it.isFinite()) it.coerceIn(-1f, 1f) else 0f }
+                    mixer.pcm16Scratch[i] = (v * 32767f).toInt().toShort()
+                }
+                val bytes = frames * 2 * 2
+                for (i in 0 until frames * 2) {
+                    val s = mixer.pcm16Scratch[i].toInt()
+                    mixer.pcmBytesScratch[i * 2] = (s and 0xFF).toByte()
+                    mixer.pcmBytesScratch[i * 2 + 1] = ((s ushr 8) and 0xFF).toByte()
+                }
+                onBlockPcm16(mixer.pcmBytesScratch, 0, bytes)
+                framesWritten += frames
+                blockStartUs += frames * 1_000_000L / OFFLINE_OUTPUT_SAMPLE_RATE
+            }
+        } finally {
+            mixer.close()
+        }
+        return framesWritten
     }
 
     private fun flatten(blocks: List<FloatArray>): FloatArray {

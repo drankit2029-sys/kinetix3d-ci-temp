@@ -16,6 +16,7 @@ import java.nio.FloatBuffer
 
 class Particles3DKernel {
     private var program = 0
+    private var wboitProgram = 0
     private var vao = 0
     private var quadVbo = 0
     private var instanceVbo = 0
@@ -27,6 +28,7 @@ class Particles3DKernel {
     fun initialize(): Boolean {
         program = compileProgram(VERTEX_SHADER, FRAGMENT_SHADER)
         if (program == 0) return false
+        wboitProgram = compileProgram(VERTEX_SHADER, WBOIT_FRAGMENT_SHADER)
         val vaoArr = IntArray(1)
         GLES30.glGenVertexArrays(1, vaoArr, 0)
         vao = vaoArr[0]
@@ -106,6 +108,7 @@ class Particles3DKernel {
         viewMatrix: FloatArray,
         projectionMatrix: FloatArray,
         sizeScale: Float = 1f,
+        wboitMode: Boolean = false,
     ) {
         if (!ready || count <= 0) return
         val needed = count * INSTANCE_FLOATS
@@ -115,23 +118,43 @@ class Particles3DKernel {
         buf.put(instanceData, 0, needed)
         buf.position(0)
 
+        val activeProgram = if (wboitMode && wboitProgram != 0) wboitProgram else program
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, outputFramebuffer)
         GLES20.glViewport(0, 0, width, height)
-        GLES20.glUseProgram(program)
+        GLES20.glUseProgram(activeProgram)
         GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, instanceVbo)
         GLES20.glBufferData(GLES20.GL_ARRAY_BUFFER, needed * Float.SIZE_BYTES, buf, GLES20.GL_DYNAMIC_DRAW)
 
-        GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(program, "uView"), 1, false, viewMatrix, 0)
-        GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(program, "uProjection"), 1, false, projectionMatrix, 0)
-        GLES20.glUniform1f(GLES20.glGetUniformLocation(program, "uSizeScale"), sizeScale)
+        GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(activeProgram, "uView"), 1, false, viewMatrix, 0)
+        GLES20.glUniformMatrix4fv(
+            GLES20.glGetUniformLocation(activeProgram, "uProjection"),
+            1,
+            false,
+            projectionMatrix,
+            0,
+        )
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(activeProgram, "uSizeScale"), sizeScale)
 
-        GLES20.glEnable(GLES20.GL_BLEND)
-        GLES20.glBlendFunc(GLES20.GL_ONE, GLES20.GL_ONE_MINUS_SRC_ALPHA)
+        if (wboitMode) {
+            // Dual-MRT: per-attachment blend state from WboitPass.begin() must survive.
+            GLES30.glDrawBuffers(
+                2,
+                intArrayOf(GLES20.GL_COLOR_ATTACHMENT0, GLES30.GL_COLOR_ATTACHMENT1),
+                0,
+            )
+        } else {
+            GLES20.glEnable(GLES20.GL_BLEND)
+            GLES20.glBlendFunc(GLES20.GL_ONE, GLES20.GL_ONE_MINUS_SRC_ALPHA)
+            GLES30.glDrawBuffers(1, intArrayOf(GLES20.GL_COLOR_ATTACHMENT0), 0)
+        }
 
         GLES30.glBindVertexArray(vao)
         GLES30.glDrawArraysInstanced(GLES20.GL_TRIANGLE_STRIP, 0, 4, count)
         GLES30.glBindVertexArray(0)
         GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, 0)
+        if (wboitMode) {
+            GLES30.glDrawBuffers(1, intArrayOf(GLES20.GL_COLOR_ATTACHMENT0), 0)
+        }
     }
 
     /** Drop transient CPU/instance caches. */
@@ -145,6 +168,8 @@ class Particles3DKernel {
         if (instanceVbo != 0) GLES20.glDeleteBuffers(1, intArrayOf(instanceVbo), 0)
         if (quadVbo != 0) GLES20.glDeleteBuffers(1, intArrayOf(quadVbo), 0)
         if (vao != 0) GLES30.glDeleteVertexArrays(1, intArrayOf(vao), 0)
+        if (wboitProgram != 0) GLES20.glDeleteProgram(wboitProgram)
+        wboitProgram = 0
         if (program != 0) GLES20.glDeleteProgram(program)
         instanceVbo = 0
         quadVbo = 0
@@ -237,6 +262,19 @@ in vec4 vColor;
 out vec4 fragColor;
 void main() {
   fragColor = vColor;
+}
+"""
+
+        const val WBOIT_FRAGMENT_SHADER: String = """#version 300 es
+precision mediump float;
+in vec4 vColor;
+layout(location = 0) out vec4 fragAccum;
+layout(location = 1) out vec4 fragRevealage;
+void main() {
+  float alpha = clamp(vColor.a, 0.0, 1.0);
+  float w = clamp(pow(min(1.0, alpha * 10.0) + 0.01, 3.0) * 1e8 * pow(1.0 - gl_FragCoord.z * 0.9, 3.0), 1e-2, 3e3);
+  fragAccum = vec4(vColor.rgb * alpha, alpha) * w;
+  fragRevealage = vec4(alpha, alpha, alpha, alpha);
 }
 """
     }

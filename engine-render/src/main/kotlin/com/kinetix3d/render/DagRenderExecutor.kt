@@ -32,6 +32,7 @@ import com.kinetix3d.render.plan.TilePlan
 import com.kinetix3d.render.sim.Particles3DConfig
 import com.kinetix3d.render.sim.Particles3DKernel
 import com.kinetix3d.render.sim.Particles3DSolver
+import com.kinetix3d.render.stage3d.AlphaOverCompositePass
 import com.kinetix3d.render.stage3d.Camera3DController
 import com.kinetix3d.render.stage3d.CompositeQuad
 import com.kinetix3d.render.stage3d.Stage3DEngine
@@ -48,6 +49,7 @@ class DagRenderExecutor(
     private val profile: DeviceCapabilityProfile = DeviceCapabilityProfile.tier2Default(),
     private val quirks: GpuCodecQuirks = GpuCodecQuirks(),
     private val onGlslErrors: (List<GlslError>) -> Unit = {},
+    private val injectedStage3dEngine: Stage3DEngine? = null,
 ) : AutoCloseable {
     private val passThrough = PassThroughKernel()
     private val externalPassThrough = ExternalPassThroughKernel()
@@ -79,7 +81,11 @@ class DagRenderExecutor(
     private val phase4Quad = FullscreenQuadEs3()
 
     // ---- Phase 6 integration: Filament 3D stage, 3D particles, live GLSL ----
-    private val stage3dEngine: Stage3DEngine? = eglCore?.let { Stage3DEngine(it, profile, quirks) }
+    private val stage3dEngine: Stage3DEngine? =
+        injectedStage3dEngine ?: eglCore?.let { Stage3DEngine(it, profile, quirks) }
+    private val ownsStage3dEngine: Boolean = injectedStage3dEngine == null
+    private var alphaOverPassInstance: AlphaOverCompositePass? = null
+    private var stage3dFrameCounter: Int = 0
     private val particles3D = Particles3DKernel()
     private val liveGlsl = LiveGlslSandboxKernel()
     private val wboitPass: WboitPass? = eglCore?.let { WboitPass(it, profile) }
@@ -1058,6 +1064,17 @@ class DagRenderExecutor(
     private fun execParticles2D(ctx: NodePassContext): Boolean {
         if (kernelInit.isFailed("particles2D")) return skip(ctx)
         val out = pool.acquire(ctx.roiWidth, ctx.roiHeight) ?: return false
+        // Preserve the video/effect background first, then draw particles over it.
+        passThrough.render(
+            inputTexture = ctx.currentTexture,
+            outputFramebuffer = out.framebufferId,
+            width = ctx.roiWidth,
+            height = ctx.roiHeight,
+            tileOffsetX = 0f,
+            tileOffsetY = 0f,
+            tileScaleX = 1f,
+            tileScaleY = 1f,
+        )
         particles2D.render(
             inputTexture = ctx.currentTexture,
             outputFramebuffer = out.framebufferId,
@@ -1123,43 +1140,132 @@ class DagRenderExecutor(
             return true
         }
         val stage = stage3dEngine
+        val nodeId = ctx.pass.nodeId
         val transparency =
             Stage3DTransparencyMode.fromSchemaInt(
-                ctx.param(ctx.pass.nodeId, "transparencyMode", 0f).toInt(),
+                ctx.param(nodeId, "transparencyMode", 0f).toInt(),
             )
+        val modelUri =
+            (
+                ctx.graph.nodes[nodeId]
+                    ?.inputs
+                    ?.get("modelUri") as? NodeInput.Literal
+            )?.value
         val produced =
             if (stage != null && stage.ensureCreated(ctx.roiWidth, ctx.roiHeight, transparency)) {
-                stage.cameraController
-                    .setFov(ctx.param(ctx.pass.nodeId, "fov", 60f))
+                val camera = stage.cameraController
+                camera
+                    .setFov(ctx.param(nodeId, "fov", 60f))
                     .setOrbit(
-                        ctx.param(ctx.pass.nodeId, "orbitYaw", 0f),
-                        ctx.param(ctx.pass.nodeId, "orbitPitch", 0f),
-                    ).dollyTo(ctx.param(ctx.pass.nodeId, "dolly", 0f))
-                stage.lightRig?.iblIntensity = ctx.param(ctx.pass.nodeId, "iblIntensity", 1f)
-                if (transparency == Stage3DTransparencyMode.WBOIT) {
-                    wboitPass?.begin()
+                        ctx.param(nodeId, "orbitYaw", 0f),
+                        ctx.param(nodeId, "orbitPitch", 0f),
+                    )
+                // Dolly is an additive user offset around the auto-framed 0f.
+                val dolly = ctx.param(nodeId, "dolly", 0f)
+                if (dolly != 0f) camera.dollyTo(dolly)
+                // GLB lifecycle + auto-framing (frameBounds sets dolly = 0f).
+                stage.ensureModelLoaded(modelUri)
+                // Inspector clip-plane overrides apply to the procedural mesh;
+                // with a GLB loaded, frameBounds defaults are preserved.
+                if (modelUri.isNullOrBlank()) {
+                    camera.setClipPlanes(
+                        ctx.param(nodeId, "nearPlane", camera.state.near),
+                        ctx.param(nodeId, "farPlane", camera.state.far),
+                    )
                 }
-                val texture = stage.renderStandaloneView(transparency)
-                if (transparency == Stage3DTransparencyMode.WBOIT) {
-                    wboitPass?.end()
+                val ibl = ctx.param(nodeId, "iblIntensity", 1f)
+                val autoIbl = ctx.param(nodeId, "autoIbl", 0f) != 0f
+                stage.lightRig?.let { rig ->
+                    rig.updateLighting(
+                        keyLight = ctx.param(nodeId, "keyLight", 1f),
+                        fillLight = ctx.param(nodeId, "fillLight", 0.45f),
+                        rimLight = ctx.param(nodeId, "rimLight", 0.7f),
+                        iblMultiplier = ibl,
+                    )
+                    if (autoIbl) {
+                        stage3dFrameCounter++
+                        if (stage3dFrameCounter % 8 == 0) {
+                            sampleBackgroundForAutoIbl(ctx, rig)
+                        }
+                    }
                 }
-                texture
+                stage.renderStandaloneView(transparency)
             } else {
                 0
             }
-        passThrough.render(
-            inputTexture = if (produced != 0) produced else ctx.currentTexture,
-            outputFramebuffer = out.framebufferId,
-            width = ctx.roiWidth,
-            height = ctx.roiHeight,
-            tileOffsetX = 0f,
-            tileOffsetY = 0f,
-            tileScaleX = 1f,
-            tileScaleY = 1f,
-        )
+        if (produced != 0) {
+            // Alpha-over the Filament render onto the preserved background.
+            passThrough.render(
+                inputTexture = ctx.currentTexture,
+                outputFramebuffer = out.framebufferId,
+                width = ctx.roiWidth,
+                height = ctx.roiHeight,
+                tileOffsetX = 0f,
+                tileOffsetY = 0f,
+                tileScaleX = 1f,
+                tileScaleY = 1f,
+            )
+            val pass =
+                alphaOverPassInstance ?: AlphaOverCompositePass().also {
+                    it.initialize()
+                    alphaOverPassInstance = it
+                }
+            pass.render(
+                bgTexture = ctx.currentTexture,
+                fgTexture = produced,
+                targetFbo = out.framebufferId,
+                width = ctx.roiWidth,
+                height = ctx.roiHeight,
+            )
+        } else {
+            passThrough.render(
+                inputTexture = ctx.currentTexture,
+                outputFramebuffer = out.framebufferId,
+                width = ctx.roiWidth,
+                height = ctx.roiHeight,
+                tileOffsetX = 0f,
+                tileOffsetY = 0f,
+                tileScaleX = 1f,
+                tileScaleY = 1f,
+            )
+        }
         adoptOutput(ctx, out)
         checkGl("stage3d")
         return true
+    }
+
+    /** Throttled (every 8th frame) downsampled background probe for AutoIblProbe. */
+    private fun sampleBackgroundForAutoIbl(
+        ctx: NodePassContext,
+        rig: com.kinetix3d.render.stage3d.PbrLightRig,
+    ) {
+        val probe = pool.acquire(8, 8) ?: return
+        try {
+            passThrough.render(
+                inputTexture = ctx.currentTexture,
+                outputFramebuffer = probe.framebufferId,
+                width = 8,
+                height = 8,
+                tileOffsetX = 0f,
+                tileOffsetY = 0f,
+                tileScaleX = 1f,
+                tileScaleY = 1f,
+            )
+            val pixels = ByteArray(8 * 8 * 4)
+            val buffer = java.nio.ByteBuffer.wrap(pixels)
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, probe.framebufferId)
+            GLES20.glReadPixels(0, 0, 8, 8, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, buffer)
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+            val samples = FloatArray(8 * 8 * 3)
+            for (i in 0 until 64) {
+                samples[i * 3] = (pixels[i * 4].toInt() and 0xFF) / 255f
+                samples[i * 3 + 1] = (pixels[i * 4 + 1].toInt() and 0xFF) / 255f
+                samples[i * 3 + 2] = (pixels[i * 4 + 2].toInt() and 0xFF) / 255f
+            }
+            rig.applyAutoIbl(samples)
+        } finally {
+            pool.release(probe)
+        }
     }
 
     private fun execParticles3D(ctx: NodePassContext): Boolean {
@@ -1200,21 +1306,72 @@ class DagRenderExecutor(
             instanceData[base + 6] = 0.5f + 0.5f * kotlin.math.cos(hue * 6.2831855f + 4.1887903f)
             instanceData[base + 7] = 0.85f
         }
-        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, out.framebufferId)
-        GLES20.glViewport(0, 0, ctx.roiWidth, ctx.roiHeight)
-        GLES20.glClearColor(0f, 0f, 0f, 0f)
-        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
-        val camera = stage3dEngine?.cameraController ?: fallbackCamera
-        particles3D.render(
+        // Blit the current video/effect background first (never transparent-black).
+        passThrough.render(
+            inputTexture = ctx.currentTexture,
             outputFramebuffer = out.framebufferId,
             width = ctx.roiWidth,
             height = ctx.roiHeight,
-            instanceData = instanceData,
-            count = solver.count,
-            viewMatrix = camera.viewMatrix(),
-            projectionMatrix =
-                camera.projectionMatrix(ctx.roiWidth.toFloat() / ctx.roiHeight.coerceAtLeast(1)),
+            tileOffsetX = 0f,
+            tileOffsetY = 0f,
+            tileScaleX = 1f,
+            tileScaleY = 1f,
         )
+        val camera = stage3dEngine?.cameraController ?: fallbackCamera
+        val viewMatrix = camera.viewMatrix()
+        val projectionMatrix =
+            camera.projectionMatrix(ctx.roiWidth.toFloat() / ctx.roiHeight.coerceAtLeast(1))
+        val wboitEnabled =
+            ctx.param(ctx.pass.nodeId, "wboitEnabled", 0f) != 0f ||
+                ctx.param(ctx.pass.nodeId, "transparencyMode", 0f).toInt() == 2
+        var wboitRendered = false
+        if (wboitEnabled && wboitPass != null && wboitPass.canUseSeparatei()) {
+            val mrt = pool.acquireWboitMrt(ctx.roiWidth, ctx.roiHeight)
+            if (mrt != null) {
+                try {
+                    wboitPass.clear(mrt.framebufferId, ctx.roiWidth, ctx.roiHeight)
+                    wboitPass.begin()
+                    particles3D.render(
+                        outputFramebuffer = mrt.framebufferId,
+                        width = ctx.roiWidth,
+                        height = ctx.roiHeight,
+                        instanceData = instanceData,
+                        count = solver.count,
+                        viewMatrix = viewMatrix,
+                        projectionMatrix = projectionMatrix,
+                        wboitMode = true,
+                    )
+                    wboitPass.end()
+                    wboitPass.composite(
+                        mrt.accumTextureId,
+                        mrt.revealageTextureId,
+                        out.framebufferId,
+                        ctx.roiWidth,
+                        ctx.roiHeight,
+                        wboitQuad,
+                    )
+                    wboitRendered = true
+                } finally {
+                    pool.release(mrt)
+                }
+            }
+        }
+        if (!wboitRendered) {
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, out.framebufferId)
+            GLES20.glViewport(0, 0, ctx.roiWidth, ctx.roiHeight)
+            GLES20.glEnable(GLES20.GL_BLEND)
+            GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA)
+            particles3D.render(
+                outputFramebuffer = out.framebufferId,
+                width = ctx.roiWidth,
+                height = ctx.roiHeight,
+                instanceData = instanceData,
+                count = solver.count,
+                viewMatrix = viewMatrix,
+                projectionMatrix = projectionMatrix,
+                wboitMode = false,
+            )
+        }
         GLES20.glDisable(GLES20.GL_BLEND)
         adoptOutput(ctx, out)
         checkGl("particles3d")
@@ -1814,7 +1971,9 @@ class DagRenderExecutor(
         particles2D.release()
         text2D.release()
         // ---- Phase 6: 3D stage (Filament + GL), particles, live GLSL, WBOIT ----
-        stage3dEngine?.destroy()
+        alphaOverPassInstance?.release()
+        alphaOverPassInstance = null
+        if (ownsStage3dEngine) stage3dEngine?.destroy()
         particles3D.release()
         particles3DEntries.clear()
         liveGlsl.release()

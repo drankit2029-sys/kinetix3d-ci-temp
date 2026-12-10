@@ -68,6 +68,8 @@ data class Stage3DInspectorState(
     val rimLight: Float = 0.7f,
     val autoIbl: Boolean = true,
     val wboitEnabled: Boolean = true,
+    /** Manual studio IBL multiplier (0..4); stays active when autoIbl is off. */
+    val iblIntensity: Float = 1.0f,
 )
 
 /**
@@ -86,8 +88,12 @@ fun Stage3DInspectorPanel(
     onStateChange: (Stage3DInspectorState) -> Unit = {},
     onStateCommit: (Stage3DInspectorState) -> Unit = {},
     onImportGlb: () -> Unit = {},
+    onResetCamera: () -> Unit = {},
+    onRemoveGlb: (() -> Unit)? = null,
+    glbError: String? = null,
 ) {
-    val touchTarget = Stage3DViewportMath.touchTarget(layoutMode, 0)
+    val screenHeightDp = androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp
+    val touchTarget = Stage3DViewportMath.touchTarget(layoutMode, screenHeightDp)
     // FIX-005: do not key state on `initial` — upserting a missing node on the
     // first drag changes `initial` mid-gesture and would reset the slider.
     // External sync (undo/redo) applies only while no slider is dragging.
@@ -153,6 +159,66 @@ fun Stage3DInspectorPanel(
                 )
                 Spacer(Modifier.weight(1f))
                 ObsidianPillBadge(text = "GLTF 2.0")
+            }
+            if (glbError != null) {
+                Text(
+                    text = "Invalid GLB file: $glbError",
+                    color = KinetixAmber,
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                )
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Box(
+                    modifier =
+                        Modifier
+                            .weight(1f)
+                            .defaultMinSize(minHeight = touchTarget)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(ObsidianElevated)
+                            .border(1.dp, ObsidianHairline, RoundedCornerShape(8.dp))
+                            .clickable(role = Role.Button) {
+                                val defaults = Stage3DInspectorState()
+                                update(defaults)
+                                currentOnStateCommit(defaults)
+                                onResetCamera()
+                            }.padding(horizontal = 10.dp, vertical = 8.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = "Reset Camera",
+                        color = InkPrimary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                }
+                if (onRemoveGlb != null) {
+                    Box(
+                        modifier =
+                            Modifier
+                                .weight(1f)
+                                .defaultMinSize(minHeight = touchTarget)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(ObsidianElevated)
+                                .border(1.dp, ObsidianHairline, RoundedCornerShape(8.dp))
+                                .clickable(role = Role.Button, onClick = onRemoveGlb)
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = "Remove GLB",
+                            color = InkPrimary,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
+                }
             }
         }
 
@@ -239,6 +305,16 @@ fun Stage3DInspectorPanel(
                 onDragStateChanged = { dragging -> isDragging[0] = dragging },
                 minTouchTarget = touchTarget,
             )
+            InspectorSliderRow(
+                label = "IBL Intensity",
+                valueText = String.format(java.util.Locale.US, "%.2f", state.iblIntensity),
+                value = state.iblIntensity,
+                valueRange = 0f..4f,
+                onValueChange = { update(state.copy(iblIntensity = it)) },
+                onValueChangeFinished = onSliderFinished,
+                onDragStateChanged = { dragging -> isDragging[0] = dragging },
+                minTouchTarget = touchTarget,
+            )
             InspectorToggleRow(
                 label = "Auto-IBL probe",
                 checked = state.autoIbl,
@@ -253,8 +329,7 @@ fun Stage3DInspectorPanel(
 
         ObsidianCard {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                SectionLabel("TRANSPARENCY")
-                Spacer(Modifier.weight(1f))
+                Box(Modifier.weight(1f)) { SectionLabel("TRANSPARENCY") }
                 ObsidianPillBadge(
                     text = if (effectiveWboit) "WBOIT" else "TIER-3 DEPTH-SORT",
                     statusColor = if (effectiveWboit) KinetixCyan else KinetixAmber,
@@ -289,6 +364,9 @@ private fun SectionLabel(text: String) {
         fontSize = 10.sp,
         fontWeight = FontWeight.SemiBold,
         letterSpacing = 0.8.sp,
+        maxLines = 1,
+        softWrap = false,
+        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
     )
 }
 
