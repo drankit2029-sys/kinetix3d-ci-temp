@@ -68,6 +68,7 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -103,6 +104,7 @@ import com.kinetix3d.model.ProjectEditor
 import com.kinetix3d.model.ProjectState
 import com.kinetix3d.model.Stage3DAndSimSchemas
 import com.kinetix3d.model.StudioClipboardHelper
+import com.kinetix3d.model.TextClipPayload
 import com.kinetix3d.model.TransformBlock
 import com.kinetix3d.model.TransientOverrideMap
 import com.kinetix3d.model.VideoClipPayload
@@ -116,6 +118,8 @@ import com.kinetix3d.render.demoCompositeGraph
 import com.kinetix3d.render.demoEffectsGraph
 import com.kinetix3d.render.demoKernelGraph
 import com.kinetix3d.render.glsl.BuiltinGlslRecipes
+import com.kinetix3d.render.glsl.GlslSandboxValidator
+import com.kinetix3d.render.glsl.GlslValidationResult
 import com.kinetix3d.ui.state.NodeGraphCoordinator
 import com.kinetix3d.ui.state.StudioStateHolder
 import com.kinetix3d.ui.theme.InkPrimary
@@ -405,9 +409,6 @@ internal const val LOWER_DECK_MASK = 3
 internal const val KEY_SEEK_STEP_US = 500_000L
 
 internal val MEDIA_BINS = listOf("default", "b-roll", "music", "titles")
-internal val COMPOSITE_BLEND_MODES = listOf("Normal", "Screen", "Multiply", "Add")
-internal val KERNEL_EFFECTS =
-    listOf("warp", "glitch", "vectorify", "keyer", "oscillate", "optics", "style", "corner")
 
 // ---------------------------------------------------------------------------
 // TASK-009A §2.2: per-clip FX ownership helpers (shared by every FX authoring surface)
@@ -479,6 +480,68 @@ internal fun extractFxRackSelection(graph: NodeGraph): Pair<List<String>, Int?> 
     } else {
         // Custom Node Studio / GLSL / Stage3D graph: no FX-Rack representation.
         emptyList<String>() to null
+    }
+}
+
+private fun glslParamChannels(
+    name: String,
+    values: FloatArray,
+): Map<String, ParamChannel> {
+    fun v(i: Int): Float = values.getOrElse(i) { 0f }
+    return when (values.size) {
+        1 -> {
+            mapOf(name to ParamChannel.constant(v(0)))
+        }
+
+        2 -> {
+            mapOf(name to ParamChannel.constant(v(0), v(1)))
+        }
+
+        3 -> {
+            mapOf(name to ParamChannel.constant(v(0), v(1)), "$name.z" to ParamChannel.constant(v(2)))
+        }
+
+        else -> {
+            mapOf(
+                name to ParamChannel.constant(v(0), v(1)),
+                "$name.z" to ParamChannel.constant(v(2)),
+                "$name.w" to ParamChannel.constant(v(3)),
+            )
+        }
+    }
+}
+
+private fun glslParamOverrides(
+    nodeId: String,
+    name: String,
+    values: FloatArray,
+): Map<OverrideKey, Float> {
+    fun v(i: Int): Float = values.getOrElse(i) { 0f }
+    return when (values.size) {
+        1 -> {
+            mapOf(OverrideKey(nodeId, name) to v(0))
+        }
+
+        2 -> {
+            mapOf(OverrideKey(nodeId, name) to v(0), OverrideKey(nodeId, "$name.y") to v(1))
+        }
+
+        3 -> {
+            mapOf(
+                OverrideKey(nodeId, name) to v(0),
+                OverrideKey(nodeId, "$name.y") to v(1),
+                OverrideKey(nodeId, "$name.z") to v(2),
+            )
+        }
+
+        else -> {
+            mapOf(
+                OverrideKey(nodeId, name) to v(0),
+                OverrideKey(nodeId, "$name.y") to v(1),
+                OverrideKey(nodeId, "$name.z") to v(2),
+                OverrideKey(nodeId, "$name.w") to v(3),
+            )
+        }
     }
 }
 
@@ -940,57 +1003,28 @@ internal fun StudioSidePanel(
             ) {
                 when (effectiveTab) {
                     0 -> {
-                        FxRackPanel(
-                            selectedEffects = selectedEffects,
-                            minTouchTarget = minTouchTarget,
-                            onSelectEffects = { effects ->
-                                nodeGraph.onSelectEffects(effects)
-                                resolveFxTargetClipId(
-                                    holder.timeline.demoState,
-                                    holder.selectedClipIdState.value,
-                                    activeClipProvider(),
-                                )?.let { clipId ->
-                                    holder.timeline.updateClipNodeGraph(
-                                        clipId,
-                                        buildFxRackGraph(effects, nodeGraph.compositeBlendModeState.intValue),
-                                        "FX updated",
-                                    )
-                                }
-                            },
-                            onClearFx = {
-                                nodeGraph.clearEffects()
-                                resolveFxTargetClipId(
-                                    holder.timeline.demoState,
-                                    holder.selectedClipIdState.value,
-                                    activeClipProvider(),
-                                )?.let { clipId ->
-                                    holder.timeline.updateClipNodeGraph(clipId, demoClipGraph(), "FX cleared")
-                                }
-                            },
-                            compositeBlendMode = nodeGraph.compositeBlendModeState.intValue,
-                            onSelectBlendMode = { mode ->
-                                nodeGraph.compositeBlendModeState.intValue = mode
-                                val isComposite =
-                                    nodeGraph.selectedEffectsState.value == listOf("composite") ||
-                                        effectiveNodeGraph.nodes.values.any { it.schemaId == "kinetix.composite" }
-                                if (isComposite) {
-                                    // Never overwrite a composite clip with demoClipGraph().
-                                    nodeGraph.onSelectEffects(listOf("composite"))
-                                    resolveFxTargetClipId(
-                                        holder.timeline.demoState,
-                                        holder.selectedClipIdState.value,
-                                        activeClipProvider(),
-                                    )?.let { clipId ->
-                                        holder.timeline.updateClipNodeGraph(
-                                            clipId,
-                                            buildFxRackGraph(listOf("composite"), mode),
-                                            "Composite blend updated",
-                                        )
-                                    }
-                                }
-                            },
-                            kernelEffects = KERNEL_EFFECTS,
-                            compositeBlendModes = COMPOSITE_BLEND_MODES,
+                        val fxClipId =
+                            resolveFxTargetClipId(
+                                holder.timeline.demoState,
+                                holder.selectedClipIdState.value,
+                                activeClipProvider(),
+                            )
+                        val fxClip =
+                            fxClipId?.let {
+                                holder.timeline.demoState
+                                    .activeComposition()
+                                    .clips[it]
+                            }
+                        val fxTextSource = (fxClip?.payload as? TextClipPayload)?.textSource
+                        if (fxTextSource != null && fxClipId != null) {
+                            TextInspectorPanel(holder, fxClipId, fxTextSource)
+                        }
+                        ClipFxStackPanel(
+                            holder = holder,
+                            effectiveNodeGraph = effectiveNodeGraph,
+                            activeClipProvider = activeClipProvider,
+                            textInspectorMounted = fxTextSource != null,
+                            onAddEffectClick = { holder.showOperatorSearchState.value = true },
                         )
                         // Phase 6D: 3D stage + physics inspectors (host already scrolls).
                         // FIX-004: live preview upserts the node once (no undo entry)
@@ -1110,6 +1144,11 @@ internal fun StudioSidePanel(
                         )
                         TextButton(onClick = { media.launchImport() }) { Text("Import") }
                         TextButton(onClick = { holder.showMediaState.value = true }) { Text("Open Media Pool") }
+                        TextButton(
+                            onClick = {
+                                TextClipFactory.appendTextClip(holder, holder.playheadUsState.longValue)
+                            },
+                        ) { Text("+ Add Text Clip") }
                     }
 
                     2 -> {
@@ -2276,9 +2315,38 @@ internal fun StudioBottomDock(
             }
         }
 
+        var showAddChooser by remember { mutableStateOf(false) }
         DockAction("Add", StudioIcons.Filmstrip) {
-            holder.sidePanelTabState.intValue = 1
-            holder.showPortraitSheetState.value = true
+            showAddChooser = true
+        }
+        if (showAddChooser) {
+            com.kinetix3d.ui.theme.ObsidianDialog(
+                onDismissRequest = { showAddChooser = false },
+                title = { Text("Add", color = InkPrimary) },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        TextButton(
+                            onClick = {
+                                showAddChooser = false
+                                holder.sidePanelTabState.intValue = 1
+                                holder.showPortraitSheetState.value = true
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) { Text("Add Media", color = InkPrimary) }
+                        TextButton(
+                            onClick = {
+                                showAddChooser = false
+                                TextClipFactory.appendTextClip(holder, holder.playheadUsState.longValue)
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) { Text("+ Add Text", color = KinetixCyan) }
+                    }
+                },
+                confirmButton = {},
+                dismissButton = {
+                    TextButton(onClick = { showAddChooser = false }) { Text("Cancel", color = InkSecondary) }
+                },
+            )
         }
         DockAction("Split", StudioIcons.Scissors) {
             holder.selectedClipIdState.value?.let { timeline.splitClip(it, holder.playheadUsState.longValue) }
@@ -2327,6 +2395,12 @@ internal fun StudioMediaPoolSlot(
                     minTouchTarget = minTouchTarget,
                 )
             }
+            TextButton(
+                onClick = {
+                    TextClipFactory.appendTextClip(holder, holder.playheadUsState.longValue)
+                },
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text("+ Add Text Clip", color = KinetixCyan) }
             val poolItems =
                 holder.timeline.demoState.mediaPool.values
                     .take(8)
@@ -3191,6 +3265,7 @@ internal fun StudioOverlaySheets(
     val nodeGraph = holder.nodeGraph
     val export = holder.export
     val media = holder.mediaImport
+    val densityPxValue = LocalDensity.current.density
 
     // Phase 5D Layer-1 sheet: operator deep search (onTextInputOrModalActiveChange ->
     // hasModalDialog + isTextInputFocused so hardware Space/J/K/L never fire while searching).
@@ -3198,7 +3273,14 @@ internal fun StudioOverlaySheets(
         searchIndex = nodeGraph.operatorSearchIndex,
         visible = holder.showOperatorSearchState.value,
         onInsertOperator = { schemaId, modeId ->
-            nodeGraph.insertOperatorNode(effectiveNodeGraph, schemaId, modeId)
+            val newNodeId =
+                nodeGraph.insertOperatorNode(
+                    effectiveNodeGraph,
+                    schemaId,
+                    modeId,
+                    densityPx = densityPxValue,
+                )
+            nodeGraph.selectedNodeStudioIdState.value = newNodeId
             resolveFxTargetClipId(
                 holder.timeline.demoState,
                 holder.selectedClipIdState.value,
@@ -3264,6 +3346,70 @@ internal fun StudioOverlaySheets(
         compileError = nodeGraph.glslCompileErrorState.value,
         layoutMode = layoutMode,
         recipes = BuiltinGlslRecipes.ALL.map { GlslRecipeUi(it.id, it.name, it.source) },
+        validateGlsl = { src ->
+            when (val result = GlslSandboxValidator.validate(src)) {
+                is GlslValidationResult.Valid -> {
+                    GlslValidationUi(
+                        error = null,
+                        params =
+                            result.params.map {
+                                GlslParamUi(it.name, it.glslType, it.defaultValue, it.min, it.max)
+                            },
+                    )
+                }
+
+                is GlslValidationResult.Invalid -> {
+                    GlslValidationUi(
+                        error =
+                            result.errors.firstOrNull()?.let {
+                                GlslCompileErrorUi(it.line, it.message)
+                            },
+                        params =
+                            GlslSandboxValidator.extractParamAnnotations(src).map {
+                                GlslParamUi(it.name, it.glslType, it.defaultValue, it.min, it.max)
+                            },
+                    )
+                }
+            }
+        },
+        onParamPreview = { name, values ->
+            val glslNodeId =
+                effectiveNodeGraph.nodes.values
+                    .firstOrNull { it.schemaId == Stage3DAndSimSchemas.GLSL_SANDBOX_ID }
+                    ?.nodeId
+            if (glslNodeId != null) {
+                nodeGraph.transientMutationManager.setBatch(
+                    glslParamOverrides(glslNodeId, name, values),
+                )
+                holder.renderViewState.value?.setTransientOverrides(
+                    nodeGraph.transientMutationManager.snapshot(),
+                )
+            }
+        },
+        onParamCommit = { name, values ->
+            val glslNodeId =
+                effectiveNodeGraph.nodes.values
+                    .firstOrNull { it.schemaId == Stage3DAndSimSchemas.GLSL_SANDBOX_ID }
+                    ?.nodeId
+            if (glslNodeId != null) {
+                nodeGraph.updateNodeParams(
+                    effectiveNodeGraph,
+                    glslNodeId,
+                    glslParamChannels(name, values),
+                )
+                resolveFxTargetClipId(
+                    holder.timeline.demoState,
+                    holder.selectedClipIdState.value,
+                    activeClipProvider(),
+                )?.let { id ->
+                    nodeGraph.nodeStudioGraphState.value?.let { g ->
+                        timeline.updateClipNodeGraph(id, g, "GLSL param updated")
+                    }
+                }
+                nodeGraph.transientMutationManager.clearAll()
+                holder.renderViewState.value?.setTransientOverrides(TransientOverrideMap.EMPTY)
+            }
+        },
     )
 }
 

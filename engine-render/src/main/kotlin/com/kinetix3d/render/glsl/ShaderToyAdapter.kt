@@ -35,6 +35,8 @@ sealed interface ShaderToyAdaptResult {
         val source: String,
         /** True when a ShaderToy `mainImage` was detected and rewritten. */
         val wasShaderToy: Boolean,
+        /** Lines prepended before the user body (0 for native shaders). */
+        val prependedLineCount: Int = 0,
     ) : ShaderToyAdaptResult
 
     /** Multi-buffer or otherwise unsupported ShaderToy construct. */
@@ -134,15 +136,20 @@ object ShaderToyAdapter {
         if (!isUniformDeclared(body, "float", "uTime")) prefix.append(UNIFORM_TIME).append('\n')
         if (!isUniformDeclared(body, "vec2", "uResolution")) prefix.append(UNIFORM_RESOLUTION).append('\n')
 
-        // 5. Append fullscreen-quad main.
+        // 5. Append fullscreen-quad main. trimEnd (not trim) preserves leading
+        // blank/comment lines so editor lines stay 1-to-1 with adapted lines.
         val adapted =
             prefix.toString() +
-                body.trim() +
+                body.trimEnd() +
                 "\n\n" +
                 APPENDED_MAIN +
                 "\n"
 
-        return ShaderToyAdaptResult.Ok(source = adapted, wasShaderToy = true)
+        return ShaderToyAdaptResult.Ok(
+            source = adapted,
+            wasShaderToy = true,
+            prependedLineCount = prefix.count { it == '\n' },
+        )
     }
 
     /** True when `uniform <glslType> <name>;` is already declared. */

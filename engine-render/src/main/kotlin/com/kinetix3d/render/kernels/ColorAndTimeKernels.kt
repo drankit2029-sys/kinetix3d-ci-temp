@@ -14,9 +14,12 @@
 package com.kinetix3d.render.kernels
 
 import android.opengl.GLES20
+import android.opengl.GLES30
 import com.kinetix3d.model.DeviceCapabilityProfile
 import com.kinetix3d.model.HardwareTier
 import com.kinetix3d.render.FullscreenQuadEs3
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 
 class ColorAndTimeKernels(
     private val profile: DeviceCapabilityProfile = DeviceCapabilityProfile.tier2Default(),
@@ -43,6 +46,15 @@ class ColorAndTimeKernels(
     private var datamoshTexture = 0
     private var datamoshW = 0
     private var datamoshH = 0
+
+    // ---- color-suite LUT textures (unit 1 = curves 2D, unit 2 = 3D LUT) ----
+    private var curvesLutTex = 0
+    private var curvesCacheKey = ""
+    private var lut3dTex = 0
+    private var lut3dSize = 0
+    private var lut3dCacheKey = ""
+    private var lutDomainMin = floatArrayOf(0f, 0f, 0f)
+    private var lutDomainMax = floatArrayOf(1f, 1f, 1f)
 
     fun initialize(): Boolean =
         colorSuiteQuad.create(COLOR_SUITE_FRAG) &&
@@ -72,13 +84,40 @@ class ColorAndTimeKernels(
         highlightColorG: Float = 1f,
         highlightColorB: Float = 1f,
         highlightColorA: Float = 1f,
+        tint: Float = 0f,
+        liftR: Float = 0f,
+        liftG: Float = 0f,
+        liftB: Float = 0f,
+        liftA: Float = 1f,
+        gammaR: Float = 0.5f,
+        gammaG: Float = 0.5f,
+        gammaB: Float = 0.5f,
+        gammaA: Float = 1f,
+        gainR: Float = 1f,
+        gainG: Float = 1f,
+        gainB: Float = 1f,
+        gainA: Float = 1f,
+        offset: Float = 0f,
+        lutPreset: Int = 0,
+        lutIntensity: Float = 1f,
+        curveShadows: Float = 0.25f,
+        curveMidtones: Float = 0.5f,
+        curveHighlights: Float = 0.75f,
+        hueShift: Float = 0f,
+        lumaShift: Float = 0f,
+        lutCubeText: String? = null,
     ) {
         bind(inputTexture, outputFramebuffer, width, height, colorSuiteQuad)
         val p = colorSuiteQuad.programId
+        ensureCurvesLutTex(curveShadows, curveMidtones, curveHighlights)
+        ensureLut3dTex(lutPreset, lutCubeText)
         GLES20.glUniform1i(GLES20.glGetUniformLocation(p, "uTexture"), 0)
+        GLES20.glUniform1i(GLES20.glGetUniformLocation(p, "uCurvesLut"), 1)
+        GLES20.glUniform1i(GLES20.glGetUniformLocation(p, "uLut3d"), 2)
         GLES20.glUniform1f(GLES20.glGetUniformLocation(p, "uContrast"), contrast)
         GLES20.glUniform1f(GLES20.glGetUniformLocation(p, "uSaturation"), saturation)
         GLES20.glUniform1f(GLES20.glGetUniformLocation(p, "uTemperature"), temperature)
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(p, "uTint"), tint)
         GLES20.glUniform1f(GLES20.glGetUniformLocation(p, "uExposure"), exposure)
         GLES20.glUniform1i(GLES20.glGetUniformLocation(p, "uMode"), mode.ordinal)
         GLES20.glUniform4f(
@@ -95,8 +134,122 @@ class ColorAndTimeKernels(
             highlightColorB,
             highlightColorA,
         )
+        GLES20.glUniform4f(GLES20.glGetUniformLocation(p, "uLift"), liftR, liftG, liftB, liftA)
+        GLES20.glUniform4f(GLES20.glGetUniformLocation(p, "uGamma"), gammaR, gammaG, gammaB, gammaA)
+        GLES20.glUniform4f(GLES20.glGetUniformLocation(p, "uGain"), gainR, gainG, gainB, gainA)
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(p, "uOffset"), offset)
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(p, "uLutIntensity"), lutIntensity)
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(p, "uHueShift"), hueShift)
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(p, "uLumaShift"), lumaShift)
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(p, "uLutSize"), lut3dSize.coerceAtLeast(1).toFloat())
+        GLES20.glUniform3f(
+            GLES20.glGetUniformLocation(p, "uLutDomainMin"),
+            lutDomainMin[0],
+            lutDomainMin[1],
+            lutDomainMin[2],
+        )
+        GLES20.glUniform3f(
+            GLES20.glGetUniformLocation(p, "uLutDomainMax"),
+            lutDomainMax[0],
+            lutDomainMax[1],
+            lutDomainMax[2],
+        )
         colorSuiteQuad.draw()
         unbind()
+    }
+
+    private fun ensureCurvesLutTex(
+        shadowsY: Float,
+        midtonesY: Float,
+        highlightsY: Float,
+    ) {
+        val key = "$shadowsY|$midtonesY|$highlightsY"
+        if (curvesLutTex != 0 && curvesCacheKey == key) {
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0 + 1)
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, curvesLutTex)
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+            return
+        }
+        if (curvesLutTex == 0) {
+            val ids = IntArray(1)
+            GLES20.glGenTextures(1, ids, 0)
+            curvesLutTex = ids[0]
+        }
+        val bytes = ColorCurvesLutBuilder.buildRgba8Lut256(shadowsY, midtonesY, highlightsY)
+        val buf = ByteBuffer.allocateDirect(bytes.size).order(ByteOrder.nativeOrder())
+        buf.put(bytes)
+        buf.position(0)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0 + 1)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, curvesLutTex)
+        GLES30.glTexImage2D(
+            GLES20.GL_TEXTURE_2D,
+            0,
+            GLES30.GL_RGBA8,
+            256,
+            1,
+            0,
+            GLES20.GL_RGBA,
+            GLES20.GL_UNSIGNED_BYTE,
+            buf,
+        )
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+        curvesCacheKey = key
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+    }
+
+    private fun ensureLut3dTex(
+        preset: Int,
+        cubeText: String?,
+    ) {
+        val key = if (cubeText != null) "cube:${cubeText.hashCode()}" else "builtin:$preset"
+        if (lut3dTex != 0 && lut3dCacheKey == key) {
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0 + 2)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, lut3dTex)
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+            return
+        }
+        if (lut3dTex == 0) {
+            val ids = IntArray(1)
+            GLES20.glGenTextures(1, ids, 0)
+            lut3dTex = ids[0]
+        }
+        val lut =
+            if (cubeText != null) {
+                CubeLutParser.parse(cubeText).getOrNull() ?: CubeLutParser.builtinLut(preset.coerceIn(0, 6))
+            } else {
+                CubeLutParser.builtinLut(preset.coerceIn(0, 6))
+            }
+        lut3dSize = lut.size
+        lutDomainMin = lut.domainMin.copyOf()
+        lutDomainMax = lut.domainMax.copyOf()
+        val bytes = lut.toRgba8Bytes()
+        val buf = ByteBuffer.allocateDirect(bytes.size).order(ByteOrder.nativeOrder())
+        buf.put(bytes)
+        buf.position(0)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0 + 2)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, lut3dTex)
+        GLES30.glTexImage3D(
+            GLES30.GL_TEXTURE_3D,
+            0,
+            GLES30.GL_RGBA8,
+            lut.size,
+            lut.size,
+            lut.size,
+            0,
+            GLES20.GL_RGBA,
+            GLES20.GL_UNSIGNED_BYTE,
+            buf,
+        )
+        GLES20.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_WRAP_R, GLES20.GL_CLAMP_TO_EDGE)
+        lut3dCacheKey = key
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
     }
 
     // ===================== keyer =====================
@@ -116,6 +269,7 @@ class ColorAndTimeKernels(
         despill: Float,
         choke: Float,
         mode: KeyerMode,
+        matteView: Int = 0,
     ) {
         bind(inputTexture, outputFramebuffer, width, height, keyerQuad)
         val p = keyerQuad.programId
@@ -127,6 +281,7 @@ class ColorAndTimeKernels(
         // choke in texels
         GLES20.glUniform2f(GLES20.glGetUniformLocation(p, "uTexel"), 1f / width, 1f / height)
         GLES20.glUniform1f(GLES20.glGetUniformLocation(p, "uChoke"), choke)
+        GLES20.glUniform1i(GLES20.glGetUniformLocation(p, "uMatteView"), matteView.coerceIn(0, 2))
         GLES20.glUniform1i(GLES20.glGetUniformLocation(p, "uMode"), mode.ordinal)
         keyerQuad.draw()
         unbind()
@@ -241,6 +396,17 @@ class ColorAndTimeKernels(
 
     fun release() {
         trimCaches()
+        if (curvesLutTex != 0) {
+            GLES20.glDeleteTextures(1, intArrayOf(curvesLutTex), 0)
+            curvesLutTex = 0
+            curvesCacheKey = ""
+        }
+        if (lut3dTex != 0) {
+            GLES20.glDeleteTextures(1, intArrayOf(lut3dTex), 0)
+            lut3dTex = 0
+            lut3dSize = 0
+            lut3dCacheKey = ""
+        }
         colorSuiteQuad.release()
         keyerQuad.release()
         timeFxQuad.release()
@@ -393,6 +559,11 @@ class ColorAndTimeKernels(
 
     private fun unbind() {
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0 + 2)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, 0)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0 + 1)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
     }
 
@@ -414,30 +585,110 @@ void main(){ fragColor = texture(uTexture, vUv); }
 
         // ---- color-suite ----
         private const val COLOR_SUITE_FRAG = """#version 300 es
-$COMMON
+precision highp float;
+precision highp sampler3D;
+in vec2 vUv;
+out vec4 fragColor;
 uniform sampler2D uTexture;
+uniform sampler2D uCurvesLut;
+uniform sampler3D uLut3d;
 uniform float uContrast;
 uniform float uSaturation;
 uniform float uTemperature;
+uniform float uTint;
 uniform float uExposure;
 uniform int uMode;
 uniform vec4 uShadowColor;
 uniform vec4 uHighlightColor;
+uniform vec4 uLift;
+uniform vec4 uGamma;
+uniform vec4 uGain;
+uniform float uOffset;
+uniform float uLutIntensity;
+uniform float uHueShift;
+uniform float uLumaShift;
+uniform float uLutSize;
+uniform vec3 uLutDomainMin;
+uniform vec3 uLutDomainMax;
+vec4 unpremul(vec4 c){ return vec4(c.rgb / max(c.a, 1e-5), c.a); }
+vec4 premul(vec3 rgb, float a){ return vec4(rgb * a, a); }
 float luma(vec3 c){ return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
+vec3 applySaturation(vec3 rgb, float s){
+  float l = luma(rgb);
+  return mix(vec3(l), rgb, s);
+}
+vec3 applyContrast(vec3 rgb, float c){
+  return (rgb - 0.5) * c + 0.5;
+}
+vec3 rgbToHsl(vec3 c){
+  float mx = max(c.r, max(c.g, c.b));
+  float mn = min(c.r, min(c.g, c.b));
+  float l = (mx + mn) * 0.5;
+  float d = mx - mn;
+  if (d < 1e-6) { return vec3(0.0, 0.0, l); }
+  float s = l > 0.5 ? d / (2.0 - mx - mn) : d / (mx + mn);
+  float h;
+  if (mx == c.r) { h = (c.g - c.b) / d + (c.g < c.b ? 6.0 : 0.0); }
+  else if (mx == c.g) { h = (c.b - c.r) / d + 2.0; }
+  else { h = (c.r - c.g) / d + 4.0; }
+  return vec3(h / 6.0, clamp(s, 0.0, 1.0), l);
+}
+float hueToRgb(float p, float q, float t){
+  float tt = fract(t);
+  if (tt < 1.0 / 6.0) return p + (q - p) * 6.0 * tt;
+  if (tt < 0.5) return q;
+  if (tt < 2.0 / 3.0) return p + (q - p) * (2.0 / 3.0 - tt) * 6.0;
+  return p;
+}
+vec3 hslToRgb(vec3 hsl){
+  float h = hsl.x; float s = hsl.y; float l = hsl.z;
+  if (s < 1e-6) { return vec3(l); }
+  float q = l < 0.5 ? l * (1.0 + s) : l + s - l * s;
+  float p = 2.0 * l - q;
+  return vec3(
+    hueToRgb(p, q, h + 1.0 / 3.0),
+    hueToRgb(p, q, h),
+    hueToRgb(p, q, h - 1.0 / 3.0));
+}
 void main(){
   vec4 src = unpremul(texture(uTexture, vUv));
   vec3 rgb = src.rgb;
   float a = src.a;
-  // exposure (stops)
-  rgb *= pow(2.0, uExposure);
-  // contrast around 0.5
-  rgb = (rgb - 0.5) * uContrast + 0.5;
-  // temperature
-  rgb += vec3(uTemperature * 0.1, 0.0, -uTemperature * 0.1);
-  // saturation
-  float l = luma(rgb);
-  rgb = mix(vec3(l), rgb, uSaturation);
-  if (uMode == 4) { // DUOTONE
+  if (uMode == 0) { // CDL: exposure, temperature/tint, ASC-CDL slope/offset/power
+    rgb *= pow(2.0, uExposure);
+    rgb += vec3(uTemperature * 0.12, uTint * 0.08, -uTemperature * 0.12);
+    vec3 slope = max(uGain.rgb, vec3(0.01));
+    vec3 off = uLift.rgb * 0.5 + vec3(uOffset);
+    vec3 pwr = clamp(vec3(1.0) / max(uGamma.rgb * 2.0, vec3(0.1)), vec3(0.2), vec3(5.0));
+    rgb = pow(max(rgb * slope + off, vec3(1e-6)), pwr);
+    rgb = applyContrast(rgb, uContrast);
+    rgb = applySaturation(rgb, uSaturation);
+  } else if (uMode == 1) { // CURVES: per-channel + master luma from 256x1 LUT
+    vec3 curved = vec3(
+      texture(uCurvesLut, vec2(clamp(rgb.r, 0.0, 1.0), 0.5)).r,
+      texture(uCurvesLut, vec2(clamp(rgb.g, 0.0, 1.0), 0.5)).g,
+      texture(uCurvesLut, vec2(clamp(rgb.b, 0.0, 1.0), 0.5)).b);
+    float l0 = luma(rgb);
+    float l1 = texture(uCurvesLut, vec2(clamp(l0, 0.0, 1.0), 0.5)).a;
+    rgb = l0 > 1e-5 ? curved * (l1 / l0) : curved;
+    rgb = applyContrast(rgb, uContrast);
+    rgb = applySaturation(rgb, uSaturation);
+  } else if (uMode == 2) { // LUT: 3D LUT with domain normalize + half-texel inset
+    vec3 coord = clamp(
+      (rgb - uLutDomainMin) / max(uLutDomainMax - uLutDomainMin, vec3(1e-5)),
+      0.0, 1.0);
+    vec3 insetCoord = (coord * (uLutSize - 1.0) + 0.5) / uLutSize;
+    vec3 lutRgb = texture(uLut3d, insetCoord).rgb;
+    rgb = mix(rgb, lutRgb, clamp(uLutIntensity, 0.0, 1.0));
+    rgb = applySaturation(rgb, uSaturation);
+  } else if (uMode == 3) { // HSL: hue shift, saturation scale, luma shift, temperature
+    vec3 hsl = rgbToHsl(rgb);
+    hsl.x = fract(hsl.x + uHueShift / 360.0);
+    hsl.y = clamp(hsl.y * uSaturation, 0.0, 1.0);
+    hsl.z = clamp(hsl.z + uLumaShift * 0.5, 0.0, 1.0);
+    rgb = hslToRgb(hsl);
+    rgb += vec3(uTemperature * 0.12, uTint * 0.08, -uTemperature * 0.12);
+  } else { // DUOTONE
     float t = clamp(luma(rgb), 0.0, 1.0);
     vec3 shadow = uShadowColor.rgb;
     vec3 highlight = uHighlightColor.rgb;
@@ -459,41 +710,78 @@ uniform float uDespill;
 uniform vec2 uTexel;
 uniform float uChoke;
 uniform int uMode;
+uniform int uMatteView;
 float luma(vec3 c){ return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
+vec3 rgbToYCbCr(vec3 c){
+  float y = dot(c, vec3(0.2126, 0.7152, 0.0722));
+  return vec3(y, (c.b - y) * 0.5389, (c.r - y) * 0.6350);
+}
+vec3 yCbCrToRgb(vec3 ycc){
+  float r = ycc.x + 1.5748 * ycc.z;
+  float b = ycc.x + 1.8556 * ycc.y;
+  float g = (ycc.x - 0.2126 * r - 0.0722 * b) / 0.7152;
+  return vec3(r, g, b);
+}
+float computeKeyAlpha(vec3 c, vec3 keyRgb, vec3 keyYcc, int mode, float tol, float soft){
+  float d;
+  if (mode == 2) {          // LUMA
+    d = abs(luma(c) - luma(keyRgb));
+  } else if (mode == 3) {   // DIFFERENCE
+    d = distance(c, keyRgb);
+  } else if (mode == 4) {   // COLOR_RANGE
+    d = distance(c, keyRgb);
+  } else if (mode == 1) {   // POLYHEDRAL (weighted RGB distance)
+    d = length((c - keyRgb) * vec3(1.0, 1.4, 1.4));
+  } else {                  // CHROMA: YCbCr chroma-plane distance (grays sit at zero)
+    vec3 ycc = rgbToYCbCr(c);
+    d = distance(ycc.yz, keyYcc.yz);
+  }
+  return smoothstep(tol, tol + max(soft, 1e-4), d);
+}
 void main(){
   vec4 src = unpremul(texture(uTexture, vUv));
   vec3 rgb = src.rgb;
   float a = src.a;
-  float d;
-  if (uMode == 3) {         // DIFFERENCE
-    d = distance(rgb, uKeyColor.rgb);
-  } else if (uMode == 4) {  // COLOR_RANGE
-    d = distance(rgb, uKeyColor.rgb);
-  } else if (uMode == 2) {  // LUMA
-    d = abs(luma(rgb) - luma(uKeyColor.rgb));
-  } else {                  // CHROMA / POLYHEDRAL
-    d = distance(rgb, uKeyColor.rgb);
-  }
-  float soft = max(uSoftness, 1e-4);
-  float alpha = smoothstep(uTolerance, uTolerance + soft, d);
-  // choke erodes keyed edges
+  vec3 keyYcc = rgbToYCbCr(uKeyColor.rgb);
+  float alpha = computeKeyAlpha(rgb, uKeyColor.rgb, keyYcc, uMode, uTolerance, uSoftness);
+  // 5-tap keyed-matte choke: erode against the minimum neighbour key alpha.
   if (uChoke > 0.0) {
-    float neigh = 0.0;
-    neigh += texture(uTexture, vUv + vec2(uTexel.x, 0.0)).a;
-    neigh += texture(uTexture, vUv - vec2(uTexel.x, 0.0)).a;
-    neigh += texture(uTexture, vUv + vec2(0.0, uTexel.y)).a;
-    neigh += texture(uTexture, vUv - vec2(0.0, uTexel.y)).a;
-    neigh *= 0.25;
-    float chokePx = uChoke * 100.0;
-    alpha = clamp(alpha + (neigh - a) * clamp(chokePx, 0.0, 1.0), 0.0, 1.0);
+    vec2 off = uTexel * clamp(uChoke * 60.0, 1.0, 4.0);
+    float minNeighborAlpha = alpha;
+    vec3 nR = unpremul(texture(uTexture, vUv + vec2(off.x, 0.0))).rgb;
+    vec3 nL = unpremul(texture(uTexture, vUv - vec2(off.x, 0.0))).rgb;
+    vec3 nU = unpremul(texture(uTexture, vUv + vec2(0.0, off.y))).rgb;
+    vec3 nD = unpremul(texture(uTexture, vUv - vec2(0.0, off.y))).rgb;
+    minNeighborAlpha = min(minNeighborAlpha, computeKeyAlpha(nR, uKeyColor.rgb, keyYcc, uMode, uTolerance, uSoftness));
+    minNeighborAlpha = min(minNeighborAlpha, computeKeyAlpha(nL, uKeyColor.rgb, keyYcc, uMode, uTolerance, uSoftness));
+    minNeighborAlpha = min(minNeighborAlpha, computeKeyAlpha(nU, uKeyColor.rgb, keyYcc, uMode, uTolerance, uSoftness));
+    minNeighborAlpha = min(minNeighborAlpha, computeKeyAlpha(nD, uKeyColor.rgb, keyYcc, uMode, uTolerance, uSoftness));
+    alpha = min(alpha, mix(alpha, minNeighborAlpha, clamp(uChoke * 40.0, 0.0, 1.0)));
   }
-  // despill
+  // Achromatic-safe arbitrary-hue despill in the YCbCr chroma plane.
   if (uDespill > 0.0) {
-    float green = rgb.g - max(rgb.r, rgb.b);
-    rgb.g -= max(green, 0.0) * uDespill;
+    float keyLen = length(keyYcc.yz);
+    vec2 keyDir = keyLen > 1e-4 ? (keyYcc.yz / keyLen) : vec2(0.0);
+    if (keyLen > 1e-4) {
+      vec3 srcYcc = rgbToYCbCr(rgb);
+      srcYcc.yz -= max(dot(srcYcc.yz, keyDir), 0.0) * uDespill * keyDir;
+      rgb = yCbCrToRgb(srcYcc);
+    }
   }
   float outA = clamp(a * alpha, 0.0, 1.0);
-  fragColor = vec4(rgb * outA, outA);
+  if (uMatteView == 1) {
+    fragColor = vec4(vec3(outA), 1.0);
+  } else if (uMatteView == 2) {
+    if (outA < 0.02) {
+      fragColor = vec4(0.0, 0.0, 0.0, 1.0);
+    } else if (outA > 0.98) {
+      fragColor = vec4(1.0, 1.0, 1.0, 1.0);
+    } else {
+      fragColor = vec4(1.0, 0.72, 0.15, 1.0);
+    }
+  } else {
+    fragColor = vec4(rgb * outA, outA);
+  }
 }
 """
 

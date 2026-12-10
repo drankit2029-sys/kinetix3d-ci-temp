@@ -149,6 +149,12 @@ class GlyphAtlasCache(
         return g
     }
 
+    /** Cache-hit probe without LRU promotion (zero-churn steady-state checks). */
+    fun contains(key: String): Boolean = key in keyToGlyph
+
+    /** Distinct live page texture ids — multi-page batching metadata. */
+    fun pageTextureIds(): Set<Int> = pages.mapNotNull { it.textureId.takeIf { id -> id != 0 } }.toSet()
+
     /** Evict all pages on LOW_MEMORY. */
     fun trim() {
         keyToGlyph.clear()
