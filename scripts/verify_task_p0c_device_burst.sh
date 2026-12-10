@@ -1016,9 +1016,9 @@ sleep 3
 CARD_PATH="$(adb_phone shell "run-as $PACKAGE sh -c 'ls -1t cache/share_cards/kinetix_preset_*.png 2>/dev/null | head -n 1'" | tr -d '\r\n')"
 [ -n "$CARD_PATH" ] || fail "no preset share card PNG found"
 adb_phone exec-out run-as "$PACKAGE" cat "$CARD_PATH" > "$OUT_DIR/p0c_share_card.png"
-python3 - <<'PY' || fail "share card PNG validation failed"
-import struct, pathlib
-p = pathlib.Path(""$OUT_DIR/p0c_share_card.png"")
+python3 - "$OUT_DIR/p0c_share_card.png" <<'PY' || fail "share card PNG validation failed"
+import struct, pathlib, sys
+p = pathlib.Path(sys.argv[1])
 data = p.read_bytes()
 assert len(data) > 20 * 1024, f"share card too small: {len(data)}"
 assert data[:8] == b"\x89PNG\r\n\x1a\n", "share card bad PNG magic"
@@ -1032,9 +1032,9 @@ DECODED_URI=""
 if command -v zbarimg >/dev/null 2>&1; then
   DECODED_URI="$(zbarimg -q "$OUT_DIR/p0c_share_card.png" 2>/dev/null | head -n 1 || true)"
 elif python3 -c 'import cv2' >/dev/null 2>&1; then
-  DECODED_URI="$(python3 - <<'PY'
-import cv2
-img = cv2.imread(""$OUT_DIR/p0c_share_card.png"")
+  DECODED_URI="$(python3 - "$OUT_DIR/p0c_share_card.png" <<'PY'
+import cv2, sys
+img = cv2.imread(sys.argv[1])
 det = cv2.QRCodeDetector()
 val, _, _ = det.detectAndDecode(img)
 print(val or "")
