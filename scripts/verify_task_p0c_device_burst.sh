@@ -673,6 +673,8 @@ open_fx_sheet
 ui_tap_text "+ Add Effect"
 sleep 1
 ui_insert_operator "Keyer" "Keyer"
+sleep 2
+ui_scroll_until_text_soft "Tolerance" 3
 ui_swipe_text_rel "Tolerance" 40 120 320 120 900
 ui_scroll_until_text "Alpha Matte (B&W)" 5 || fail "matte segment not reached after scrolling"
 ui_tap_text "Alpha Matte (B&W)"
