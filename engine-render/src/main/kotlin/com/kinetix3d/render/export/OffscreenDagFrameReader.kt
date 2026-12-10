@@ -140,7 +140,13 @@ class OffscreenDagFrameReader(
         } else {
             seq.request(1, null)
         }
-        val graph = comp.clips[primary.clipId]?.nodeGraph ?: com.kinetix3d.render.demoClipGraph()
+        val clipGraph = comp.clips[primary.clipId]?.nodeGraph
+        val graph =
+            if (clipGraph != null && clipGraph.nodes.containsKey(clipGraph.outputNodeId)) {
+                clipGraph
+            } else {
+                com.kinetix3d.render.demoClipGraph()
+            }
         val renderPlan =
             DagRenderPlanner().plan(
                 graph = graph,

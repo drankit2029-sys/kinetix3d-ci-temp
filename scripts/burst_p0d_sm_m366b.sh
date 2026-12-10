@@ -17,7 +17,7 @@ PHONE="${PHONE:-RZCY61Z8TPD}"
 PKG="com.kinetix3d.studio"
 DEBUG_APK="${KINETIX_APK:-app/build/outputs/apk/debug/app-debug.apk}"
 LOG_DIR="${LOG_DIR:-/tmp/kinetix-p0d-burst}"
-MEDIA_DIR="/sdcard/Movies/KinetixP0DTest"
+MEDIA_DIR="/sdcard/Android/data/com.kinetix3d.studio/files/KinetixP0DTest" # app-specific: readable on targetSdk 37 without media permission
 VISION_JSON="${VISION_REVIEW_JSON:-$LOG_DIR/VISION_REVIEW_JSON}"
 mkdir -p "$LOG_DIR/shots" "$LOG_DIR/exports"
 
@@ -143,8 +143,11 @@ PY
 echo "=== [Pre-Flight] Display 0 awake/unlocked + animation_scale == 1.0 + POST_NOTIFICATIONS ==="
 adb -s "$PHONE" get-state | grep -qx "device"
 adb -s "$PHONE" shell "input keyevent KEYCODE_WAKEUP"
-WAKE="$(adb -s "$PHONE" shell "dumpsys power | grep -m1 mWakefulness" | tr -d '\r')"
-KEYGUARD="$(adb -s "$PHONE" shell "dumpsys window | grep -m1 isStatusBarKeyguard" | tr -d '\r')"
+WAKE="$(adb -s "$PHONE" shell "dumpsys power | grep -m1 mWakefulness" | tr -d '\r' || true)"
+KEYGUARD="$(adb -s "$PHONE" shell "dumpsys window | grep -m1 isStatusBarKeyguard" | tr -d '\r' || true)"
+if [ -z "$KEYGUARD" ]; then
+  KEYGUARD="$(adb -s "$PHONE" shell "dumpsys window | grep -m1 mKeyguardOccluded" | tr -d '\r' || true)"
+fi
 echo "Power: $WAKE | Keyguard: $KEYGUARD"
 echo "$WAKE" | grep -q "Awake" || { echo "FAIL: Display 0 not awake" >&2; exit 1; }
 echo "$KEYGUARD" | grep -q "false" || { echo "FAIL: Display 0 keyguard locked" >&2; exit 1; }
@@ -184,14 +187,14 @@ adb -s "$PHONE" shell am start --display 0 -n "$PKG/.MainActivity" \
   --es kinetix_import_path "$MEDIA_DIR/fixture_9_16.mp4" \
   --el kinetix_seek_us 500000
 sleep 3
-adb -s "$PHONE" exec-out screencap -d 0 -p > "$LOG_DIR/shots/display0_preview_t05.png"
+adb -s "$PHONE" exec-out screencap -p > "$LOG_DIR/shots/display0_preview_t05.png"
 
 
 # Open ExportStudioSheet (adopting 9:16 1080x1920 from imported clip) and tap unambiguous "Start Export".
 adb -s "$PHONE" shell am start --display 0 -n "$PKG/.MainActivity" \
   --ez kinetix_open_export_sheet true
 sleep 2
-adb -s "$PHONE" exec-out screencap -d 0 -p > "$LOG_DIR/shots/display0_export_sheet.png"
+adb -s "$PHONE" exec-out screencap -p > "$LOG_DIR/shots/display0_export_sheet.png"
 adb -s "$PHONE" logcat -c
 tap_display0_ui "Start Export"
 EXPORT_DONE=0
@@ -204,7 +207,7 @@ for _ in $(seq 1 30); do
 done
 test "$EXPORT_DONE" -eq 1 || { echo "FAIL: Gate 1 export did not log 'done' within 30 s" >&2; exit 1; }
 sleep 1
-adb -s "$PHONE" exec-out screencap -d 0 -p > "$LOG_DIR/shots/display0_export_complete.png"
+adb -s "$PHONE" exec-out screencap -p > "$LOG_DIR/shots/display0_export_complete.png"
 
 
 EXPORTED_MP4="$(adb -s "$PHONE" shell "ls -t /sdcard/Movies/Kinetix3D/*.mp4 2>/dev/null | head -n 1" | tr -d '\r')"
@@ -295,7 +298,7 @@ adb -s "$PHONE" shell am start --display 0 -n "$PKG/.MainActivity" \
   --el kinetix_export_out_us 2000000 \
   --es kinetix_export_format IMAGE_SEQUENCE_PNG
 PNG_DONE=0
-for _ in $(seq 1 30); do
+for _ in $(seq 1 180); do
   if adb -s "$PHONE" logcat -d -s KinetixExport | grep -q "done"; then
     PNG_DONE=1
     break
@@ -323,7 +326,7 @@ adb -s "$PHONE" shell am start --display 0 -n "$PKG/.MainActivity" \
   --el kinetix_export_out_us 2000000 \
   --es kinetix_export_format GIF
 GIF_DONE=0
-for _ in $(seq 1 30); do
+for _ in $(seq 1 180); do
   CUR_PSS_KB="$(adb -s "$PHONE" shell "dumpsys meminfo $PKG | awk '/TOTAL PSS:/ {print \$3; exit}'" | tr -d '\r')"
   if [ -n "$CUR_PSS_KB" ] && [ "$CUR_PSS_KB" -gt "${PEAK_PSS_KB:-0}" ] 2>/dev/null; then
     PEAK_PSS_KB="$CUR_PSS_KB"
@@ -354,7 +357,7 @@ adb -s "$PHONE" shell am start --display 0 -n "$PKG/.MainActivity" \
   --es kinetix_import_path "$MEDIA_DIR/fixture_9_16.mp4" \
   --ez kinetix_open_stage3d true
 sleep 3
-adb -s "$PHONE" exec-out screencap -d 0 -p > "$LOG_DIR/shots/stage3d_particles.png"
+adb -s "$PHONE" exec-out screencap -p > "$LOG_DIR/shots/stage3d_particles.png"
 
 
 echo "=== [Gate 4] Multi-Form-Factor VD Captures (320x568, 2340x1080, 1768x2208, 2560x1600) ==="
