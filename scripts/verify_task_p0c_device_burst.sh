@@ -534,7 +534,7 @@ if [ ! -f "$FIXTURE" ]; then
   ffmpeg -y -f lavfi -i "testsrc2=size=720x1280:rate=30:duration=6" -c:v libx264 -pix_fmt yuv420p -movflags +faststart "$FIXTURE" >/dev/null 2>&1     || fail "fixture generation failed"
 fi
 FIXTURE_DEVICE="/sdcard/Android/data/$PACKAGE/files/p0c_fixture.mp4"
-adb push "$FIXTURE" "$FIXTURE_DEVICE" >/dev/null || fail "fixture push failed"
+adb -s "$PHONE" push "$FIXTURE" "$FIXTURE_DEVICE" >/dev/null || fail "fixture push failed"
 echo "Fixture pushed: $FIXTURE_DEVICE"
 
 adb_phone logcat -c >/dev/null 2>&1 || true
