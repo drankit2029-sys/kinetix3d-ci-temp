@@ -220,7 +220,7 @@ assert_zero_gl_errors() {
   [ "${hits:-0}" = "0" ] || fail "GL errors present in app logcat"
 }
 
-UI_PY="/tmp/p0c_ui_$$.py"
+UI_PY="$OUT_DIR/p0c_ui_$$.py"
 cat > "$UI_PY" <<'PY'
 import html, re, subprocess, sys, time
 
