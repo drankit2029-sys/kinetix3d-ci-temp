@@ -479,7 +479,10 @@ capture_display0_png() {
   sz="$(get_display0_size)"
   sw="${sz%x*}"
   sh="${sz#*x}"
-  adb -s "$PHONE" exec-out screencap -d 0 -p > "$out"
+  # Adaptation (SM-M366B / Android 16): `screencap -d 0` rejects the logical
+  # DisplayManager id ("Display Id '0' is not valid"); the SF id is a 64-bit
+  # token and the default display is the built-in panel, so omit -d here.
+  adb -s "$PHONE" exec-out screencap -p > "$out"
   validate_png "$out" "$sw" "$sh"
 }
 
@@ -949,7 +952,12 @@ PY
 
 
   read -r x_start x_end track_y <<< "$track_coords"
-  adb -s "$PHONE" shell input -d 0 swipe "$x_start" "$track_y" "$x_end" "$track_y" 250 >/dev/null
+  # Adaptation (SM-M366B / Material3 Slider): an off-thumb swipe does not move the
+  # value on this device (verified on-device: swipe from 85% track left the value at
+  # 100%, while a track tap and an on-thumb drag both moved it). Tap the target
+  # position instead - deterministic and equivalent to a user drag's landing point.
+  : "$x_start"
+  adb -s "$PHONE" shell input -d 0 tap "$x_end" "$track_y" >/dev/null
   sleep 0.6
 
 

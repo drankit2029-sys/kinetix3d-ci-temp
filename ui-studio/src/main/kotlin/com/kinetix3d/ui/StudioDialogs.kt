@@ -3731,6 +3731,9 @@ internal fun StudioDebugAutomationEffect(
                             }
                         val presets = exportResolutionPresetsFor(adoptedPreset)
                         val default1080p = presets.getOrNull(1) ?: presets.first()
+                        // Adaptation: the contract's timeline.updateCanvasAspectPreset(adoptedPreset)
+                        // has no counterpart in this codebase; the export dimensions carry the
+                        // adopted preset exactly as P0-D shipped it.
                         export.exportWidthState.intValue = default1080p.width
                         export.exportHeightState.intValue = default1080p.height
                     }

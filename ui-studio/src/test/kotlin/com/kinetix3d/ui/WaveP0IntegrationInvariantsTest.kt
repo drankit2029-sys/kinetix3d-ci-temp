@@ -186,6 +186,9 @@ class WaveP0IntegrationInvariantsTest {
 
     @Test
     fun c8ImportPlacementNeverMutatesOnMediaPoolOnlyAndAppendsOnV1() {
+        // Adaptation: MediaImportCoordinator.handleImportUris needs an Android Context/Uri
+        // and this suite is zero-Robolectric, so the pure placement helpers it delegates to
+        // (mediaPool-only selection vs appendClipNonOverlappingForAsset) are exercised here.
         val initial = demoProjectState()
         val v1Before =
             initial
