@@ -392,16 +392,15 @@ ui_insert_operator() {
   ui_tap_desc "Operator search field"
   sleep 1
   adb_phone shell "input text '$1'" >/dev/null 2>&1 || true
-  sleep 2
-  # Hide the IME first so sheet layout settles at dump coordinates (BACK with
-  # IME open hides the keyboard only; the sheet stays).
-  adb_phone shell input keyevent KEYCODE_BACK >/dev/null 2>&1 || true
-  sleep 1
+  sleep 3
+  # With the IME open, dump bounds can lag the visual row by ~320px (IME resize
+  # animation). Try dump-center first, then the +320 visual offset, verifying
+  # sheet closure after a settle delay before any further tap.
   ui_tap_text "$2"
-  sleep 2
+  sleep 3
   if python3 "$UI_PY" "$PHONE" has-text "Add Operator" 2>/dev/null; then
-    ui_tap_text "$2"
-    sleep 2
+    python3 "$UI_PY" "$PHONE" tap-text-dy "$2" 320 || true
+    sleep 3
   fi
   if python3 "$UI_PY" "$PHONE" has-text "Add Operator" 2>/dev/null; then
     fail "insert failed for $2 (search sheet still open)"
