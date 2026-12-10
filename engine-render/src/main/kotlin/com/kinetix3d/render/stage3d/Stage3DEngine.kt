@@ -393,11 +393,12 @@ class Stage3DEngine(
         // Always TRANSLUCENT for the offscreen composited target (TASK-P0D §2.4):
         // AlphaOverCompositePass needs alpha; OPAQUE would black out the video bg.
         v.blendMode = View.BlendMode.TRANSLUCENT
-        renderer?.clearOptions = Renderer.ClearOptions().apply {
-            clearColor = doubleArrayOf(0.0, 0.0, 0.0, 0.0)
-            clear = true
-            discard = true
-        }
+        renderer?.clearOptions =
+            Renderer.ClearOptions().apply {
+                clearColor = doubleArrayOf(0.0, 0.0, 0.0, 0.0)
+                clear = true
+                discard = true
+            }
         v.camera?.let { cam ->
             cameraController.applyToFilament(
                 cam,

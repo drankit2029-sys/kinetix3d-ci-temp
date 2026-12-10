@@ -75,9 +75,11 @@ class OffscreenDagFrameReader(
         seq.setMaxForTier(profile.tier, transition = true)
         handoff = seq
         val comp = state.activeComposition()
-        val needsStage3d = comp.clips.values.any { clip ->
-            clip.nodeGraph.nodes.values.any { it.schemaId == Stage3DAndSimSchemas.STAGE3D_ID }
-        }
+        val needsStage3d =
+            comp.clips.values.any { clip ->
+                clip.nodeGraph.nodes.values
+                    .any { it.schemaId == Stage3DAndSimSchemas.STAGE3D_ID }
+            }
         exportStage3d =
             if (needsStage3d) {
                 Stage3DEngine(core, profile).also { it.ensureCreated(width, height) }

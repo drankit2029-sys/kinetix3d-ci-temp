@@ -126,7 +126,13 @@ class Particles3DKernel {
         GLES20.glBufferData(GLES20.GL_ARRAY_BUFFER, needed * Float.SIZE_BYTES, buf, GLES20.GL_DYNAMIC_DRAW)
 
         GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(activeProgram, "uView"), 1, false, viewMatrix, 0)
-        GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(activeProgram, "uProjection"), 1, false, projectionMatrix, 0)
+        GLES20.glUniformMatrix4fv(
+            GLES20.glGetUniformLocation(activeProgram, "uProjection"),
+            1,
+            false,
+            projectionMatrix,
+            0,
+        )
         GLES20.glUniform1f(GLES20.glGetUniformLocation(activeProgram, "uSizeScale"), sizeScale)
 
         if (wboitMode) {

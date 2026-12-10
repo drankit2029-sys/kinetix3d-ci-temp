@@ -21,7 +21,9 @@ import kotlin.math.sin
 import kotlin.math.sqrt
 
 /** Bounded primitive ring buffer for interleaved stereo float frames. */
-class FloatRingBuffer(capacityFloats: Int = 16_384) {
+class FloatRingBuffer(
+    capacityFloats: Int = 16_384,
+) {
     private val buf = FloatArray(capacityFloats.coerceAtLeast(4))
     private var head = 0
     private var size = 0
@@ -147,52 +149,53 @@ data class TimelineAudioMixPlan(
                     clip.linkGroupId?.let { audioLinkGroups.add(it) }
                 }
             }
-            val entries = comp.tracks.mapNotNull { track ->
-                val included =
-                    if (anySolo) {
-                        track.isSolo && !track.isMuted
-                    } else {
-                        !track.isMuted
-                    }
-                if (!included) return@mapNotNull null
-                val clips = comp.clips.values
-                    .filter { it.trackId == track.trackId }
-                    .sortedBy { it.timelineInUs }
-                    .mapNotNull { clip ->
-                        if (clip.isMuted) return@mapNotNull null
-                        if (track.type == TrackType.VIDEO && clip.linkGroupId != null &&
-                            clip.linkGroupId in audioLinkGroups
-                        ) {
-                            return@mapNotNull null
+            val entries =
+                comp.tracks.mapNotNull { track ->
+                    val included =
+                        if (anySolo) {
+                            track.isSolo && !track.isMuted
+                        } else {
+                            !track.isMuted
                         }
-                        val asset = clip.assetId?.let { state.mediaPool[it] } ?: return@mapNotNull null
-                        if (asset.uri.isBlank()) return@mapNotNull null
-                        val speed = (clip.timeRemap as? TimeRemapSpec.ConstantRate)?.rate ?: 1f
-                        ClipMixEntry(
-                            clipId = clip.clipId,
-                            trackId = track.trackId,
-                            sourcePath = asset.uri,
-                            timelineInUs = clip.timelineInUs,
-                            timelineOutUs = clip.timelineOutUs,
-                            sourceInUs = clip.sourceInUs,
-                            sourceOutUs = clip.sourceOutUs,
-                            reversed = clip.reversed,
-                            speed = speed.coerceAtLeast(0.01f),
-                            volumeDb = clip.volumeDb,
-                            pan = clip.pan,
-                            fadeInUs = clip.fadeInUs,
-                            fadeOutUs = clip.fadeOutUs,
-                            muted = clip.isMuted,
-                        )
-                    }
-                TrackMixEntry(track.trackId, track.name.ifBlank { track.trackId }, track.audioBus, clips)
-            }
+                    if (!included) return@mapNotNull null
+                    val clips =
+                        comp.clips.values
+                            .filter { it.trackId == track.trackId }
+                            .sortedBy { it.timelineInUs }
+                            .mapNotNull { clip ->
+                                if (clip.isMuted) return@mapNotNull null
+                                if (track.type == TrackType.VIDEO && clip.linkGroupId != null &&
+                                    clip.linkGroupId in audioLinkGroups
+                                ) {
+                                    return@mapNotNull null
+                                }
+                                val asset = clip.assetId?.let { state.mediaPool[it] } ?: return@mapNotNull null
+                                if (asset.uri.isBlank()) return@mapNotNull null
+                                val speed = (clip.timeRemap as? TimeRemapSpec.ConstantRate)?.rate ?: 1f
+                                ClipMixEntry(
+                                    clipId = clip.clipId,
+                                    trackId = track.trackId,
+                                    sourcePath = asset.uri,
+                                    timelineInUs = clip.timelineInUs,
+                                    timelineOutUs = clip.timelineOutUs,
+                                    sourceInUs = clip.sourceInUs,
+                                    sourceOutUs = clip.sourceOutUs,
+                                    reversed = clip.reversed,
+                                    speed = speed.coerceAtLeast(0.01f),
+                                    volumeDb = clip.volumeDb,
+                                    pan = clip.pan,
+                                    fadeInUs = clip.fadeInUs,
+                                    fadeOutUs = clip.fadeOutUs,
+                                    muted = clip.isMuted,
+                                )
+                            }
+                    TrackMixEntry(track.trackId, track.name.ifBlank { track.trackId }, track.audioBus, clips)
+                }
             return TimelineAudioMixPlan(entries, MasterDspConfig.fromBus(comp.masterAudio))
         }
 
         /** dB -> linear (<= -96 dB is silence; capped at +12 dB). */
-        fun dbToGain(db: Float): Float =
-            if (db <= -96f) 0f else 10f.pow(db.coerceAtMost(12f) / 20f)
+        fun dbToGain(db: Float): Float = if (db <= -96f) 0f else 10f.pow(db.coerceAtMost(12f) / 20f)
 
         /** Equal-power pan gains for pan in [-1, 1]. */
         fun panGains(pan: Float): Pair<Float, Float> {
@@ -511,7 +514,7 @@ class MediaClipBlockReader(
     private var pendingPosUs: Long = entry.sourceInUs
     private var exhausted = false
     private var reversedCursorUs: Long = entry.sourceOutUs
-    private val chunkBuf = FloatArray(DecodedChunkFloats)
+    private val chunkBuf = FloatArray(DECODED_CHUNK_FLOATS)
 
     override fun seekSourceUs(sourceUs: Long) {
         pendingPosUs = sourceUs.coerceAtLeast(0L)
@@ -573,18 +576,32 @@ class MediaClipBlockReader(
                 val buffer = dec.getOutputBuffer(outIndex)
                 if (buffer != null && info.size > 0) {
                     val byteCount = (info.size / 2) * 2
-                    val slice = buffer.duplicate().apply {
-                        position(info.offset)
-                        limit(info.offset + byteCount)
-                    }.slice().order(java.nio.ByteOrder.nativeOrder())
+                    val slice =
+                        buffer
+                            .duplicate()
+                            .apply {
+                                position(info.offset)
+                                limit(info.offset + byteCount)
+                            }.slice()
+                            .order(java.nio.ByteOrder.nativeOrder())
                     val shorts = ShortArray(byteCount / 2)
                     slice.asShortBuffer().get(shorts)
                     val fmt = dec.outputFormat
-                    val rate = runCatching { fmt.getInteger(android.media.MediaFormat.KEY_SAMPLE_RATE) }.getOrDefault(48_000)
+                    val rate =
+                        runCatching {
+                            fmt.getInteger(
+                                android.media.MediaFormat.KEY_SAMPLE_RATE,
+                            )
+                        }.getOrDefault(48_000)
                     val ch = runCatching { fmt.getInteger(android.media.MediaFormat.KEY_CHANNEL_COUNT) }.getOrDefault(2)
                     if (rate > 0) rs.setSourceSampleRate(rate)
                     val floats = FloatArray(shorts.size) { shorts[it] / 32768f }
-                    val stereo = OfflineAudioResampler.toStereo(floats, ch.coerceAtLeast(1), shorts.size / ch.coerceAtLeast(1))
+                    val stereo =
+                        OfflineAudioResampler.toStereo(
+                            floats,
+                            ch.coerceAtLeast(1),
+                            shorts.size / ch.coerceAtLeast(1),
+                        )
                     rs.acceptStereo(stereo)
                 }
                 dec.releaseOutputBuffer(outIndex, false)
@@ -615,16 +632,20 @@ class MediaClipBlockReader(
         val chunkEnd = reversedCursorUs
         if (chunkEnd <= entry.sourceInUs) return 0
         val chunkStart = maxOf(entry.sourceInUs, chunkEnd - REVERSED_CHUNK_US)
-        val decoded = decodeRangeToStereo48k(entry.sourcePath, chunkStart, chunkEnd - chunkStart)
-            ?: return 0.also { exhausted = true }
+        val decoded =
+            decodeRangeToStereo48k(entry.sourcePath, chunkStart, chunkEnd - chunkStart)
+                ?: return 0.also { exhausted = true }
         // Reverse stereo frame pairs in place.
         val frames = decoded.size / 2
         for (f in 0 until frames / 2) {
             val a = f * 2
             val b = (frames - 1 - f) * 2
-            val tl = decoded[a]; val tr = decoded[a + 1]
-            decoded[a] = decoded[b]; decoded[a + 1] = decoded[b + 1]
-            decoded[b] = tl; decoded[b + 1] = tr
+            val tl = decoded[a]
+            val tr = decoded[a + 1]
+            decoded[a] = decoded[b]
+            decoded[a + 1] = decoded[b + 1]
+            decoded[b] = tl
+            decoded[b + 1] = tr
         }
         reversedCursorUs = chunkStart
         val take = minOf(maxFrames * 2, decoded.size)
@@ -681,7 +702,7 @@ class MediaClipBlockReader(
 
     companion object {
         private const val REVERSED_CHUNK_US = 250_000L
-        private const val DecodedChunkFloats = 48_000
+        private const val DECODED_CHUNK_FLOATS = 48_000
     }
 }
 
@@ -745,10 +766,14 @@ fun decodeRangeToStereo48k(
                 val buffer = dec.getOutputBuffer(outIndex)
                 if (buffer != null && info.size > 0) {
                     val byteCount = (info.size / 2) * 2
-                    val slice = buffer.duplicate().apply {
-                        position(info.offset)
-                        limit(info.offset + byteCount)
-                    }.slice().order(java.nio.ByteOrder.nativeOrder())
+                    val slice =
+                        buffer
+                            .duplicate()
+                            .apply {
+                                position(info.offset)
+                                limit(info.offset + byteCount)
+                            }.slice()
+                            .order(java.nio.ByteOrder.nativeOrder())
                     val shorts = ShortArray(byteCount / 2)
                     slice.asShortBuffer().get(shorts)
                     val floats = FloatArray(shorts.size) { shorts[it] / 32768f }
@@ -759,7 +784,8 @@ fun decodeRangeToStereo48k(
                 if (info.flags and android.media.MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) outputDone = true
             } else if (outIndex == android.media.MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                 val fmt = dec.outputFormat
-                srcRate = runCatching { fmt.getInteger(android.media.MediaFormat.KEY_SAMPLE_RATE) }.getOrDefault(srcRate)
+                srcRate =
+                    runCatching { fmt.getInteger(android.media.MediaFormat.KEY_SAMPLE_RATE) }.getOrDefault(srcRate)
                 srcCh = runCatching { fmt.getInteger(android.media.MediaFormat.KEY_CHANNEL_COUNT) }.getOrDefault(srcCh)
             }
         }
@@ -788,8 +814,9 @@ object WavFileReader {
             val mark = String(header, 0, 4, Charsets.US_ASCII)
             if (mark != "RIFF") return null
             val channels = (header[22].toInt() and 0xFF) or ((header[23].toInt() and 0xFF) shl 8)
-            val rate = (header[24].toInt() and 0xFF) or ((header[25].toInt() and 0xFF) shl 8) or
-                ((header[26].toInt() and 0xFF) shl 16) or ((header[27].toInt() and 0xFF) shl 24)
+            val rate =
+                (header[24].toInt() and 0xFF) or ((header[25].toInt() and 0xFF) shl 8) or
+                    ((header[26].toInt() and 0xFF) shl 16) or ((header[27].toInt() and 0xFF) shl 24)
             if (channels <= 0 || rate <= 0) return null
             var skipFrames = (startUs * rate / 1_000_000L).coerceAtLeast(0L)
             var toSkip = skipFrames * channels * 2L
@@ -808,11 +835,12 @@ object WavFileReader {
             }
             if (read < 4) return FloatArray(0)
             val totalShorts = read / 2
-            val floats = FloatArray(totalShorts) { i ->
-                val lo = raw[i * 2].toInt() and 0xFF
-                val hi = raw[i * 2 + 1].toInt()
-                ((hi shl 8) or lo).toShort() / 32768f
-            }
+            val floats =
+                FloatArray(totalShorts) { i ->
+                    val lo = raw[i * 2].toInt() and 0xFF
+                    val hi = raw[i * 2 + 1].toInt()
+                    ((hi shl 8) or lo).toShort() / 32768f
+                }
             val srcFrames = totalShorts / channels
             val stereo = OfflineAudioResampler.toStereo(floats, channels, srcFrames)
             return if (rate == 48_000) stereo else OfflineAudioResampler.resample(stereo, rate, 2, 48_000)

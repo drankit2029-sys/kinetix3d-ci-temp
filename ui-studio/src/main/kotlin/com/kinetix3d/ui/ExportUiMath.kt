@@ -99,30 +99,37 @@ const val WAV_48K_STEREO_16BIT_RATE = 1_536_000L
 /** Aspect-aware even-aligned 720p / 1080p / 4K presets (TASK-P0D §3.3). */
 fun exportResolutionPresetsFor(aspect: CanvasAspectPreset): List<ExportResolutionPreset> =
     when (aspect) {
-        CanvasAspectPreset.RATIO_16_9 ->
+        CanvasAspectPreset.RATIO_16_9 -> {
             listOf(
                 ExportResolutionPreset("720p", 1280, 720),
                 ExportResolutionPreset("1080p", 1920, 1080),
                 ExportResolutionPreset("4K", 3840, 2160),
             )
-        CanvasAspectPreset.RATIO_9_16 ->
+        }
+
+        CanvasAspectPreset.RATIO_9_16 -> {
             listOf(
                 ExportResolutionPreset("720p", 720, 1280),
                 ExportResolutionPreset("1080p", 1080, 1920),
                 ExportResolutionPreset("4K", 2160, 3840),
             )
-        CanvasAspectPreset.RATIO_1_1 ->
+        }
+
+        CanvasAspectPreset.RATIO_1_1 -> {
             listOf(
                 ExportResolutionPreset("720p", 720, 720),
                 ExportResolutionPreset("1080p", 1080, 1080),
                 ExportResolutionPreset("4K", 2160, 2160),
             )
-        CanvasAspectPreset.RATIO_4_5 ->
+        }
+
+        CanvasAspectPreset.RATIO_4_5 -> {
             listOf(
                 ExportResolutionPreset("720p", 720, 900),
                 ExportResolutionPreset("1080p", 1080, 1350),
                 ExportResolutionPreset("4K", 2160, 2700),
             )
+        }
     }
 
 /** StatFs-style free-space guard: estimate + 25% headroom + 50 MB floor (TASK-P0D §3.5). */

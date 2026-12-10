@@ -1087,7 +1087,11 @@ class DagRenderExecutor(
                 ctx.param(nodeId, "transparencyMode", 0f).toInt(),
             )
         val modelUri =
-            (ctx.graph.nodes[nodeId]?.inputs?.get("modelUri") as? NodeInput.Literal)?.value
+            (
+                ctx.graph.nodes[nodeId]
+                    ?.inputs
+                    ?.get("modelUri") as? NodeInput.Literal
+            )?.value
         val produced =
             if (stage != null && stage.ensureCreated(ctx.roiWidth, ctx.roiHeight, transparency)) {
                 val camera = stage.cameraController
@@ -1142,10 +1146,11 @@ class DagRenderExecutor(
                 tileScaleX = 1f,
                 tileScaleY = 1f,
             )
-            val pass = alphaOverPassInstance ?: AlphaOverCompositePass().also {
-                it.initialize()
-                alphaOverPassInstance = it
-            }
+            val pass =
+                alphaOverPassInstance ?: AlphaOverCompositePass().also {
+                    it.initialize()
+                    alphaOverPassInstance = it
+                }
             pass.render(
                 bgTexture = ctx.currentTexture,
                 fgTexture = produced,

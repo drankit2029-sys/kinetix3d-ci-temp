@@ -316,16 +316,35 @@ class PbrLightRig(
          * L0(1), L1(3: Y, Z, X), L2 Y0, Y1m, Y1p, Y2m, Y2p, Z2... stored as
          * the standard 27-float SH set used by IndirectLight.irradiance(3, ...).
          */
-        val STUDIO_SH_IRRADIANCE: FloatArray = floatArrayOf(
-            0.90f, 0.86f, 0.80f,
-            0.55f, 0.52f, 0.47f,
-            0.05f, 0.05f, 0.05f,
-            0.12f, 0.12f, 0.12f,
-            0.20f, 0.19f, 0.17f,
-            0.02f, 0.02f, 0.02f,
-            0.02f, 0.02f, 0.02f,
-            0.10f, 0.11f, 0.13f,
-            0.06f, 0.06f, 0.06f,
-        )
+        val STUDIO_SH_IRRADIANCE: FloatArray =
+            floatArrayOf(
+                0.90f,
+                0.86f,
+                0.80f,
+                0.55f,
+                0.52f,
+                0.47f,
+                0.05f,
+                0.05f,
+                0.05f,
+                0.12f,
+                0.12f,
+                0.12f,
+                0.20f,
+                0.19f,
+                0.17f,
+                0.02f,
+                0.02f,
+                0.02f,
+                0.02f,
+                0.02f,
+                0.02f,
+                0.10f,
+                0.11f,
+                0.13f,
+                0.06f,
+                0.06f,
+                0.06f,
+            )
     }
 }

@@ -28,14 +28,13 @@ import com.kinetix3d.media.AndroidThermalMonitor
 import com.kinetix3d.media.AudioClipSource
 import com.kinetix3d.media.ExportThermalProfile
 import com.kinetix3d.media.OfflineAudioMixer
+import com.kinetix3d.media.TimelineAudioMixPlan
 import com.kinetix3d.media.WavStemWriter
 import com.kinetix3d.model.CompSettings
 import com.kinetix3d.model.DeviceCapabilityProfile
+import com.kinetix3d.model.ProjectFileCodec
 import com.kinetix3d.model.ProjectState
 import com.kinetix3d.model.TrackType
-import com.kinetix3d.media.TimelineAudioMixPlan
-import com.kinetix3d.model.ProjectFileCodec
-import com.kinetix3d.render.export.OffscreenDagFrameReader
 import com.kinetix3d.platform.HardwareCapabilityProfiler
 import com.kinetix3d.platform.PlatformApiProvider
 import com.kinetix3d.platform.project.LoadResult
@@ -53,6 +52,7 @@ import com.kinetix3d.render.export.GifExporter
 import com.kinetix3d.render.export.HardwareExportSession
 import com.kinetix3d.render.export.ImageSequenceExporter
 import com.kinetix3d.render.export.ImageSequenceFormat
+import com.kinetix3d.render.export.OffscreenDagFrameReader
 import com.kinetix3d.ui.ExportFormat
 import com.kinetix3d.ui.ExportRequest
 import com.kinetix3d.ui.ExportState
@@ -103,9 +103,10 @@ class ExportForegroundService : Service() {
         adjusted: ThermalAdjustedExportParams,
     ) {
         val totalFrames =
-            ((request.durationUs * request.fps) / 1_000_000.0).let {
-                kotlin.math.round(it).toInt()
-            }.coerceAtLeast(1)
+            ((request.durationUs * request.fps) / 1_000_000.0)
+                .let {
+                    kotlin.math.round(it).toInt()
+                }.coerceAtLeast(1)
         val completed = (progress.coerceIn(0f, 1f) * totalFrames).toInt().coerceAtMost(totalFrames)
         val now = System.currentTimeMillis()
         val deltaFrames = completed - (lastProgressValue * totalFrames).toInt()
@@ -301,9 +302,12 @@ class ExportForegroundService : Service() {
                 }
             val thermalMonitor = AndroidThermalMonitor(this@ExportForegroundService)
             var thermalProfile = thermalMonitor.currentExportProfile()
-            val thermalListener = thermalMonitor.registerLiveListener { level ->
-                thermalProfile = com.kinetix3d.media.ThermalThrottlePolicy.profileFor(level)
-            }
+            val thermalListener =
+                thermalMonitor.registerLiveListener { level ->
+                    thermalProfile =
+                        com.kinetix3d.media.ThermalThrottlePolicy
+                            .profileFor(level)
+                }
             var adjusted = applyThermalExportProfile(request, thermalProfile)
             android.util.Log.d(
                 "KinetixExport",
@@ -311,78 +315,78 @@ class ExportForegroundService : Service() {
                     "res=${adjusted.width}x${adjusted.height} br=${adjusted.bitRate} pause=${adjusted.shouldPause}",
             )
             try {
-            // CRITICAL pause/resume: wait (never throw) until back to <= MODERATE.
-            while (adjusted.shouldPause && !cancelRequested) {
-                val notice = adjusted.userNotice ?: "Paused to cool down — resuming automatically"
-                updateNotification(0f, notice)
-                mutableState.value =
-                    ExportState.Running(
-                        progress = 0f,
-                        thermalWarning = true,
-                        thermalNotice = notice,
-                    )
-                Thread.sleep(250L)
-                thermalProfile = thermalMonitor.currentExportProfile()
-                adjusted = applyThermalExportProfile(request, thermalProfile)
-            }
-            if (cancelRequested) throw java.util.concurrent.CancellationException("Export cancelled")
-            val rateControl = request.rateControl.toEngine()
-            val probe =
-                EncoderProbe { mime, w, h, fps, bitrate, profileId, rc ->
-                    rc == rateControl &&
-                        AndroidEncoderProbe().isSupported(mime, w, h, fps, bitrate, profileId, rc)
+                // CRITICAL pause/resume: wait (never throw) until back to <= MODERATE.
+                while (adjusted.shouldPause && !cancelRequested) {
+                    val notice = adjusted.userNotice ?: "Paused to cool down — resuming automatically"
+                    updateNotification(0f, notice)
+                    mutableState.value =
+                        ExportState.Running(
+                            progress = 0f,
+                            thermalWarning = true,
+                            thermalNotice = notice,
+                        )
+                    Thread.sleep(250L)
+                    thermalProfile = thermalMonitor.currentExportProfile()
+                    adjusted = applyThermalExportProfile(request, thermalProfile)
                 }
-            val codecRequest =
-                ExportCodecRequest(
-                    sourceWidth = adjusted.width,
-                    sourceHeight = adjusted.height,
-                    sourceFps = adjusted.fps,
-                    profile = profile,
-                    targetBitrate = adjusted.bitRate,
-                    preferredCodec = preferred,
-                )
-            val choice =
-                runCatching { ExportCodecSelector.select(codecRequest, probe) }
-                    .getOrElse { ExportCodecSelector.select(codecRequest, AndroidEncoderProbe()) }
-            val result =
-                HardwareExportSession(
-                    sourcePath = request.sourcePath,
-                    graph = graphFor(request.effects),
-                    comp = CompSettings(width = choice.width, height = choice.height, fps = adjusted.fps),
-                    profile = profile,
-                    outputFile = output,
-                    durationUs = request.durationUs,
-                    startUs = request.startUs,
-                    overlayPath = request.overlayPath,
-                    overlayPtsOffsetUs = request.overlayPtsOffsetUs,
-                    mimeType = choice.mimeType,
-                    bitRate = choice.bitrate,
-                    decoderPool = kinetix?.decoderPool,
-                    audioClips = audioClips,
-                    audioMixer = if (audioClips.isNotEmpty()) OfflineAudioMixer() else null,
-                    rateControl = rateControl,
-                    projectState = project,
-                    mixPlan =
-                        if (request.includeAudio && project != null) {
-                            TimelineAudioMixPlan.fromProjectState(project)
-                        } else {
-                            null
+                if (cancelRequested) throw java.util.concurrent.CancellationException("Export cancelled")
+                val rateControl = request.rateControl.toEngine()
+                val probe =
+                    EncoderProbe { mime, w, h, fps, bitrate, profileId, rc ->
+                        rc == rateControl &&
+                            AndroidEncoderProbe().isSupported(mime, w, h, fps, bitrate, profileId, rc)
+                    }
+                val codecRequest =
+                    ExportCodecRequest(
+                        sourceWidth = adjusted.width,
+                        sourceHeight = adjusted.height,
+                        sourceFps = adjusted.fps,
+                        profile = profile,
+                        targetBitrate = adjusted.bitRate,
+                        preferredCodec = preferred,
+                    )
+                val choice =
+                    runCatching { ExportCodecSelector.select(codecRequest, probe) }
+                        .getOrElse { ExportCodecSelector.select(codecRequest, AndroidEncoderProbe()) }
+                val result =
+                    HardwareExportSession(
+                        sourcePath = request.sourcePath,
+                        graph = graphFor(request.effects),
+                        comp = CompSettings(width = choice.width, height = choice.height, fps = adjusted.fps),
+                        profile = profile,
+                        outputFile = output,
+                        durationUs = request.durationUs,
+                        startUs = request.startUs,
+                        overlayPath = request.overlayPath,
+                        overlayPtsOffsetUs = request.overlayPtsOffsetUs,
+                        mimeType = choice.mimeType,
+                        bitRate = choice.bitrate,
+                        decoderPool = kinetix?.decoderPool,
+                        audioClips = audioClips,
+                        audioMixer = if (audioClips.isNotEmpty()) OfflineAudioMixer() else null,
+                        rateControl = rateControl,
+                        projectState = project,
+                        mixPlan =
+                            if (request.includeAudio && project != null) {
+                                TimelineAudioMixPlan.fromProjectState(project)
+                            } else {
+                                null
+                            },
+                    ).export(
+                        onProgress = { progress ->
+                            if (adjusted.interFrameDelayMs > 0L) {
+                                Thread.sleep(adjusted.interFrameDelayMs)
+                            }
+                            emitRunningProgress(request, progress, adjusted)
+                            if (adjusted.userNotice != null) {
+                                updateNotification(progress, adjusted.userNotice)
+                            } else {
+                                updateNotification(progress)
+                            }
                         },
-                ).export(
-                    onProgress = { progress ->
-                        if (adjusted.interFrameDelayMs > 0L) {
-                            Thread.sleep(adjusted.interFrameDelayMs)
-                        }
-                        emitRunningProgress(request, progress, adjusted)
-                        if (adjusted.userNotice != null) {
-                            updateNotification(progress, adjusted.userNotice)
-                        } else {
-                            updateNotification(progress)
-                        }
-                    },
-                    isCancelled = { cancelRequested },
-                )
-            result.frames
+                        isCancelled = { cancelRequested },
+                    )
+                result.frames
             } finally {
                 thermalListener.close()
             }
@@ -439,16 +443,27 @@ class ExportForegroundService : Service() {
             try {
                 val sequenceFormat =
                     when {
-                        request.format != ExportFormat.IMAGE_SEQUENCE_WEBP -> ImageSequenceFormat.PNG
-                        request.webpLossless && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R ->
+                        request.format != ExportFormat.IMAGE_SEQUENCE_WEBP -> {
+                            ImageSequenceFormat.PNG
+                        }
+
+                        request.webpLossless && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R -> {
                             ImageSequenceFormat.WEBP_LOSSLESS
-                        request.format == ExportFormat.IMAGE_SEQUENCE_WEBP -> ImageSequenceFormat.WEBP_LOSSY
-                        else -> ImageSequenceFormat.PNG
+                        }
+
+                        request.format == ExportFormat.IMAGE_SEQUENCE_WEBP -> {
+                            ImageSequenceFormat.WEBP_LOSSY
+                        }
+
+                        else -> {
+                            ImageSequenceFormat.PNG
+                        }
                     }
                 val frameCount = requestedFrameCount(request)
-                val reader = project?.let {
-                    OffscreenDagFrameReader(it, profile, request.width, request.height)
-                }
+                val reader =
+                    project?.let {
+                        OffscreenDagFrameReader(it, profile, request.width, request.height)
+                    }
                 val retriever = if (reader == null) MediaMetadataRetriever() else null
                 try {
                     if (retriever != null) retriever.setDataSource(request.sourcePath)

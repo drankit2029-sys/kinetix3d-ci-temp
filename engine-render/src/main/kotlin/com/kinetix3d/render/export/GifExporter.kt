@@ -166,9 +166,11 @@ class GifExporter(
         val paletteBits = writer.paletteBits(palette.size)
         val tableSize = 1 shl paletteBits
         val out = java.io.BufferedOutputStream(outputStream, 64 * 1024)
+
         fun writeAscii(text: String) {
             for (c in text) out.write(c.code)
         }
+
         fun writeShortLe(v: Int) {
             out.write(v and 0xFF)
             out.write((v ushr 8) and 0xFF)
@@ -186,9 +188,14 @@ class GifExporter(
             out.write(c and 0xFF)
         }
         // Netscape loop extension.
-        out.write(0x21); out.write(0xFF); out.write(0x0B)
+        out.write(0x21)
+        out.write(0xFF)
+        out.write(0x0B)
         writeAscii("NETSCAPE2.0")
-        out.write(0x03); out.write(0x01); writeShortLe(0); out.write(0x00)
+        out.write(0x03)
+        out.write(0x01)
+        writeShortLe(0)
+        out.write(0x00)
 
         val delay = GifLimits.delayHundredths(clampedFps)
         val frameScratch = IntArray(w * h)
@@ -199,21 +206,36 @@ class GifExporter(
             val src = frameProvider(index) ?: break
             val frame =
                 when {
-                    w == width && h == height -> src
+                    w == width && h == height -> {
+                        src
+                    }
+
                     frameScratch.size == w * h && src.size == width * height -> {
                         val scaled = downscale(src, width, height, w, h)
                         System.arraycopy(scaled, 0, frameScratch, 0, w * h)
                         frameScratch
                     }
-                    else -> src
+
+                    else -> {
+                        src
+                    }
                 }
             val indices = MedianCutQuantizer.mapToIndices(frame, w * h, palette)
             // Graphic Control Extension.
-            out.write(0x21); out.write(0xF9); out.write(0x04); out.write(0x04)
+            out.write(0x21)
+            out.write(0xF9)
+            out.write(0x04)
+            out.write(0x04)
             writeShortLe(delay)
-            out.write(0); out.write(0x00)
+            out.write(0)
+            out.write(0x00)
             // Image Descriptor.
-            out.write(0x2C); writeShortLe(0); writeShortLe(0); writeShortLe(w); writeShortLe(h); out.write(0)
+            out.write(0x2C)
+            writeShortLe(0)
+            writeShortLe(0)
+            writeShortLe(w)
+            writeShortLe(h)
+            out.write(0)
             val minCodeSize = max(2, paletteBits)
             out.write(minCodeSize)
             val compressed = LzwEncoder(minCodeSize).encode(indices)

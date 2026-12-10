@@ -20,8 +20,18 @@ import kotlin.math.sqrt
 import kotlin.math.tanh
 
 object MasterAudioDspFallback {
-    private class Biquad(val b0: Float, val b1: Float, val b2: Float, val a1: Float, val a2: Float) {
-        fun process(x: Float, z: FloatArray, off: Int): Float {
+    private class Biquad(
+        val b0: Float,
+        val b1: Float,
+        val b2: Float,
+        val a1: Float,
+        val a2: Float,
+    ) {
+        fun process(
+            x: Float,
+            z: FloatArray,
+            off: Int,
+        ): Float {
             val y = b0 * x + z[off]
             z[off] = b1 * x - a1 * y + z[off + 1]
             z[off + 1] = b2 * x - a2 * y
@@ -31,7 +41,12 @@ object MasterAudioDspFallback {
         companion object {
             fun identity() = Biquad(1f, 0f, 0f, 0f, 0f)
 
-            fun shelf(rate: Float, freq: Float, gainDb: Float, high: Boolean): Biquad {
+            fun shelf(
+                rate: Float,
+                freq: Float,
+                gainDb: Float,
+                high: Boolean,
+            ): Biquad {
                 if (abs(gainDb) < 0.001f) return identity()
                 val a = 10f.pow(gainDb / 40f)
                 val w0 = 2f * PI.toFloat() * freq / rate.coerceAtLeast(1f)
@@ -62,7 +77,12 @@ object MasterAudioDspFallback {
                 return Biquad(coeffs[0] / a0, coeffs[1] / a0, coeffs[2] / a0, coeffs[4] / a0, coeffs[5] / a0)
             }
 
-            fun peak(rate: Float, freq: Float, q: Float, gainDb: Float): Biquad {
+            fun peak(
+                rate: Float,
+                freq: Float,
+                q: Float,
+                gainDb: Float,
+            ): Biquad {
                 if (abs(gainDb) < 0.001f) return identity()
                 val a = 10f.pow(gainDb / 40f)
                 val w0 = 2f * PI.toFloat() * freq / rate.coerceAtLeast(1f)
@@ -77,7 +97,10 @@ object MasterAudioDspFallback {
                 return Biquad(b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0)
             }
 
-            fun butterworthHighPass(rate: Float, freq: Float): Biquad {
+            fun butterworthHighPass(
+                rate: Float,
+                freq: Float,
+            ): Biquad {
                 val w0 = 2f * PI.toFloat() * freq / rate.coerceAtLeast(1f)
                 val cosW = cos(w0)
                 val alpha = sin(w0) / (2f * (1f / sqrt(2f)))
@@ -147,14 +170,21 @@ object MasterAudioDspFallback {
                 compState[0] = coeff * compState[0] + (1f - coeff) * peak
                 val envDb = 20f * log10(compState[0].coerceAtLeast(1e-6f))
                 val overDb = envDb - compThresholdDb
-                val grDb = when {
-                    overDb <= -kneeDb / 2f -> 0f
-                    overDb < kneeDb / 2f -> {
-                        val x = overDb + kneeDb / 2f
-                        (1f / compRatio.coerceAtLeast(1f) - 1f) * x * x / (2f * kneeDb)
+                val grDb =
+                    when {
+                        overDb <= -kneeDb / 2f -> {
+                            0f
+                        }
+
+                        overDb < kneeDb / 2f -> {
+                            val x = overDb + kneeDb / 2f
+                            (1f / compRatio.coerceAtLeast(1f) - 1f) * x * x / (2f * kneeDb)
+                        }
+
+                        else -> {
+                            overDb / compRatio.coerceAtLeast(1f) - overDb
+                        }
                     }
-                    else -> overDb / compRatio.coerceAtLeast(1f) - overDb
-                }
                 val target = grDb.coerceAtMost(0f)
                 compState[1] = coeff * compState[1] + (1f - coeff) * target
                 compGain = 10f.pow(compState[1].coerceAtMost(0f) / 20f)
@@ -164,13 +194,14 @@ object MasterAudioDspFallback {
                 var y = chOut[ch] * compGain * totalGain
                 if (!y.isFinite()) y = 0f
                 val absY = kotlin.math.abs(y)
-                val limited = if (absY <= linearCeiling) {
-                    y
-                } else {
-                    val span = (ceiling - linearCeiling).coerceAtLeast(1e-6f)
-                    val knee = tanh((absY - linearCeiling) / span)
-                    (linearCeiling + span * knee) * if (y >= 0f) 1f else -1f
-                }
+                val limited =
+                    if (absY <= linearCeiling) {
+                        y
+                    } else {
+                        val span = (ceiling - linearCeiling).coerceAtLeast(1e-6f)
+                        val knee = tanh((absY - linearCeiling) / span)
+                        (linearCeiling + span * knee) * if (y >= 0f) 1f else -1f
+                    }
                 samples[idx] = if (limited.isFinite()) limited.coerceIn(-ceiling, ceiling) else 0f
             }
         }

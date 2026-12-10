@@ -25,13 +25,14 @@ class AndroidThermalMonitor(
     private val listeners = CopyOnWriteArrayList<(ThermalLevel) -> Unit>()
 
     @RequiresApi(Build.VERSION_CODES.Q)
-    private val thermalListener = object : PowerManager.OnThermalStatusChangedListener {
-        override fun onThermalStatusChanged(status: Int) {
-            val level = ThermalThrottlePolicy.fromAndroidStatus(status)
-            liveLevel = level
-            listeners.forEach { it(level) }
+    private val thermalListener =
+        object : PowerManager.OnThermalStatusChangedListener {
+            override fun onThermalStatusChanged(status: Int) {
+                val level = ThermalThrottlePolicy.fromAndroidStatus(status)
+                liveLevel = level
+                listeners.forEach { it(level) }
+            }
         }
-    }
 
     @RequiresApi(Build.VERSION_CODES.Q)
     private var listenerRegistered = false

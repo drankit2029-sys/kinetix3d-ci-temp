@@ -42,12 +42,12 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
@@ -82,12 +82,10 @@ import com.kinetix3d.evaluator.KeyframeEvaluator
 import com.kinetix3d.media.AudioTrackExtractor
 import com.kinetix3d.media.ExtractAudioResult
 import com.kinetix3d.media.ProxyDecisionPolicy
-import com.kinetix3d.model.AudioBusSpec
-import com.kinetix3d.model.ClipAudioSpec
-import com.kinetix3d.model.TrackNode
-import kotlinx.collections.immutable.persistentListOf
 import com.kinetix3d.media.ScheduledClip
+import com.kinetix3d.model.AudioBusSpec
 import com.kinetix3d.model.AudioClipPayload
+import com.kinetix3d.model.ClipAudioSpec
 import com.kinetix3d.model.ClipNode
 import com.kinetix3d.model.CurveClipboardKind
 import com.kinetix3d.model.DeviceCapabilityProfile
@@ -107,6 +105,7 @@ import com.kinetix3d.model.ProjectEditor
 import com.kinetix3d.model.ProjectState
 import com.kinetix3d.model.Stage3DAndSimSchemas
 import com.kinetix3d.model.StudioClipboardHelper
+import com.kinetix3d.model.TrackNode
 import com.kinetix3d.model.TransformBlock
 import com.kinetix3d.model.TransientOverrideMap
 import com.kinetix3d.model.VideoClipPayload
@@ -135,6 +134,7 @@ import com.kinetix3d.ui.theme.ObsidianPanel
 import com.kinetix3d.ui.theme.ObsidianPillBadge
 import com.kinetix3d.ui.theme.ObsidianSegmentedBar
 import com.kinetix3d.ui.theme.StudioIcons
+import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.persistentMapOf
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
@@ -912,17 +912,26 @@ internal fun StudioSidePanel(
                             selectedClip = holder.selectedClipIdState.value?.let { compNow.clips[it] },
                             onTrackMutedChange = { trackId, muted ->
                                 holder.timeline.applyEdit(
-                                    audioMixerUpdateTrack(holder.timeline.demoState, trackId) { it.copy(isMuted = muted) },
+                                    audioMixerUpdateTrack(
+                                        holder.timeline.demoState,
+                                        trackId,
+                                    ) { it.copy(isMuted = muted) },
                                 )
                             },
                             onTrackSoloChange = { trackId, solo ->
                                 holder.timeline.applyEdit(
-                                    audioMixerUpdateTrack(holder.timeline.demoState, trackId) { it.copy(isSolo = solo) },
+                                    audioMixerUpdateTrack(
+                                        holder.timeline.demoState,
+                                        trackId,
+                                    ) { it.copy(isSolo = solo) },
                                 )
                             },
                             onTrackBusChange = { trackId, bus ->
                                 holder.timeline.applyEdit(
-                                    audioMixerUpdateTrack(holder.timeline.demoState, trackId) { it.copy(audioBus = bus) },
+                                    audioMixerUpdateTrack(
+                                        holder.timeline.demoState,
+                                        trackId,
+                                    ) { it.copy(audioBus = bus) },
                                 )
                             },
                             onClipAudioChange = { clipId, spec ->
@@ -938,7 +947,9 @@ internal fun StudioSidePanel(
                                 holder.eqMidDbState.value = bus.eqMidDb
                                 holder.eqHighDbState.value = bus.eqHighDb
                             },
-                            vuSnapshot = holder.playback.timelineAudioState.value?.vuSnapshot,
+                            vuSnapshot =
+                                holder.playback.timelineAudioState.value
+                                    ?.vuSnapshot,
                             minTouchTarget = minTouchTarget,
                         )
                     }
@@ -1387,7 +1398,8 @@ internal fun StudioCurveEditorHost(
                             "KinetixWorkflow",
                             "event=paste_curve kind=$currentKind targetClipId=$targetClipId " +
                                 "targetDurationUs=$targetDurationUs keyCount=${pasted.keyframes.size} " +
-                                "minTimeUs=${pasted.keyframes.first().timeUs} maxTimeUs=${pasted.keyframes.last().timeUs} " +
+                                "minTimeUs=${pasted.keyframes.first().timeUs} " +
+                                "maxTimeUs=${pasted.keyframes.last().timeUs} " +
                                 "easings=$easings",
                         )
                     }
@@ -2313,14 +2325,19 @@ internal fun StudioDialogHost(
                 holder.eqMidDbState.value = bus.eqMidDb
                 holder.eqHighDbState.value = bus.eqHighDb
             },
-            vuSnapshot = holder.playback.timelineAudioState.value?.vuSnapshot,
+            vuSnapshot =
+                holder.playback.timelineAudioState.value
+                    ?.vuSnapshot,
             minTouchTarget = 44.dp,
             onReset = {
                 holder.eqLowDbState.value = 0f
                 holder.eqMidDbState.value = 0f
                 holder.eqHighDbState.value = 0f
                 holder.timeline.applyEdit(
-                    audioMixerUpdateMaster(holder.timeline.demoState, compNow.masterAudio.copy(eqLowDb = 0f, eqMidDb = 0f, eqHighDb = 0f)),
+                    audioMixerUpdateMaster(
+                        holder.timeline.demoState,
+                        compNow.masterAudio.copy(eqLowDb = 0f, eqMidDb = 0f, eqHighDb = 0f),
+                    ),
                 )
             },
         )
@@ -2996,7 +3013,9 @@ internal fun StudioDebugAutomationEffect(
                         pNodes =
                             pNodes.put(
                                 outputId,
-                                outNode2.copy(inputs = outNode2.inputs.put("clipSource", NodeInput.FromNode(particlesId))),
+                                outNode2.copy(
+                                    inputs = outNode2.inputs.put("clipSource", NodeInput.FromNode(particlesId)),
+                                ),
                             )
                     }
                     nodes = pNodes

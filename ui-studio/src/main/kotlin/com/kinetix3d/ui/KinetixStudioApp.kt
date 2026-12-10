@@ -97,9 +97,9 @@ import com.kinetix3d.platform.project.LoadResult
 import com.kinetix3d.platform.project.ProjectStore
 import com.kinetix3d.platform.project.ProjectSummary
 import com.kinetix3d.render.KinetixRenderView
-import com.kinetix3d.render.demoClipGraph
 import com.kinetix3d.render.LoupeSpec
 import com.kinetix3d.render.OnionSkinConfig
+import com.kinetix3d.render.demoClipGraph
 import com.kinetix3d.ui.state.StatusBannerEvent
 import com.kinetix3d.ui.state.StudioStateHolder
 import com.kinetix3d.ui.theme.InkPrimary
@@ -480,12 +480,15 @@ fun KinetixStudioApp(
                                     context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
                                         ?: error("Unreadable GLB")
                                 val validation =
-                                    com.kinetix3d.render.stage3d.GlbValidator.validate(bytes)
+                                    com.kinetix3d.render.stage3d.GlbValidator
+                                        .validate(bytes)
                                 if (!validation.ok) {
                                     error(validation.errors.firstOrNull() ?: "validation failed")
                                 }
                                 val digest =
-                                    java.security.MessageDigest.getInstance("SHA-256").digest(bytes)
+                                    java.security.MessageDigest
+                                        .getInstance("SHA-256")
+                                        .digest(bytes)
                                 val prefix =
                                     digest.take(8).joinToString("") { "%02x".format(it) }
                                 val dir = java.io.File(context.filesDir, "models").apply { mkdirs() }
@@ -520,8 +523,7 @@ fun KinetixStudioApp(
                             )?.let { clipId ->
                                 timeline.updateClipNodeGraph(clipId, updated, "stage3d glb imported")
                             }
-                        }
-                        .onFailure { error ->
+                        }.onFailure { error ->
                             importedGlbUri = "invalid:${error.message ?: "validation failed"}"
                         }
                 }

@@ -97,17 +97,43 @@ object KinetixAudioNative {
         if (isNativeLoaded) {
             runCatching {
                 processMasterBlock(
-                    samples, frameCount, sampleRate, masterGain, lowDb, midDb, highDb,
-                    highPassEnabled, compThresholdDb, compRatio, compAttackMs, compReleaseMs,
-                    compMakeupDb, limiterCeiling, eqState, compState,
+                    samples,
+                    frameCount,
+                    sampleRate,
+                    masterGain,
+                    lowDb,
+                    midDb,
+                    highDb,
+                    highPassEnabled,
+                    compThresholdDb,
+                    compRatio,
+                    compAttackMs,
+                    compReleaseMs,
+                    compMakeupDb,
+                    limiterCeiling,
+                    eqState,
+                    compState,
                 )
                 return
             }
         }
         MasterAudioDspFallback.processMasterBlock(
-            samples, frameCount, sampleRate, masterGain, lowDb, midDb, highDb,
-            highPassEnabled, compThresholdDb, compRatio, compAttackMs, compReleaseMs,
-            compMakeupDb, limiterCeiling, eqState, compState,
+            samples,
+            frameCount,
+            sampleRate,
+            masterGain,
+            lowDb,
+            midDb,
+            highDb,
+            highPassEnabled,
+            compThresholdDb,
+            compRatio,
+            compAttackMs,
+            compReleaseMs,
+            compMakeupDb,
+            limiterCeiling,
+            eqState,
+            compState,
         )
     }
 }

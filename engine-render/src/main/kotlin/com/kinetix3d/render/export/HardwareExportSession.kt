@@ -23,6 +23,7 @@ import android.view.Surface
 import com.kinetix3d.media.AudioClipSource
 import com.kinetix3d.media.DecoderPool
 import com.kinetix3d.media.OfflineAudioMixer
+import com.kinetix3d.media.TimelineAudioMixPlan
 import com.kinetix3d.model.CompSettings
 import com.kinetix3d.model.DeviceCapabilityProfile
 import com.kinetix3d.model.HardwareTier
@@ -31,14 +32,13 @@ import com.kinetix3d.model.ProjectState
 import com.kinetix3d.model.Stage3DAndSimSchemas
 import com.kinetix3d.model.TrackType
 import com.kinetix3d.model.VideoClipPayload
-import com.kinetix3d.media.TimelineAudioMixPlan
-import com.kinetix3d.render.stage3d.Stage3DEngine
 import com.kinetix3d.render.DagRenderExecutor
 import com.kinetix3d.render.EglCore
 import com.kinetix3d.render.ReferenceCountedFboPool
 import com.kinetix3d.render.SynchronousVideoSource
 import com.kinetix3d.render.plan.DagRenderPlanner
 import com.kinetix3d.render.plan.FboBudget
+import com.kinetix3d.render.stage3d.Stage3DEngine
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -88,6 +88,7 @@ class HardwareExportSession(
         ByteBuffer.allocateDirect(2_048 * 2 * 2).order(ByteOrder.nativeOrder())
 
     private val audioPcmLock = Any()
+
     /**
      * Runs the export into a partial `.tmp` file, then atomically renames it to
      * [outputFile]. On cancel/failure the partial file is deleted in `finally`
@@ -243,8 +244,9 @@ class HardwareExportSession(
         onProgress: (Float) -> Unit,
         isCancelled: () -> Boolean,
     ): ExportResult {
-        val plan = multiClipPlan ?: projectState?.let { buildPlanFromProject(it) }
-            ?: throw IllegalStateException("exportMultiClip requires multiClipPlan or projectState")
+        val plan =
+            multiClipPlan ?: projectState?.let { buildPlanFromProject(it) }
+                ?: throw IllegalStateException("exportMultiClip requires multiClipPlan or projectState")
         val width = comp.width
         val height = comp.height
         val fps = comp.fps
@@ -303,13 +305,15 @@ class HardwareExportSession(
             val needsStage3d =
                 graph.nodes.values.any { it.schemaId == Stage3DAndSimSchemas.STAGE3D_ID } ||
                     projectState?.activeComposition()?.clips?.values?.any { clip ->
-                        clip.nodeGraph.nodes.values.any { it.schemaId == Stage3DAndSimSchemas.STAGE3D_ID }
+                        clip.nodeGraph.nodes.values
+                            .any { it.schemaId == Stage3DAndSimSchemas.STAGE3D_ID }
                     } == true
-            val exportStage3d = if (needsStage3d) {
-                Stage3DEngine(egl, profile).also { it.ensureCreated(width, height) }
-            } else {
-                null
-            }
+            val exportStage3d =
+                if (needsStage3d) {
+                    Stage3DEngine(egl, profile).also { it.ensureCreated(width, height) }
+                } else {
+                    null
+                }
             exportStage3dRef = exportStage3d
             val dag =
                 DagRenderExecutor(
@@ -373,7 +377,11 @@ class HardwareExportSession(
                 val primarySourcePtsUs = MultiClipExportTimeline.sourcePtsUsAt(primary, outputUs)
                 val secondarySourcePtsUs = secondary?.let { MultiClipExportTimeline.sourcePtsUsAt(it, outputUs) }
                 val frameGraph =
-                    projectState?.activeComposition()?.clips?.get(primary.clipId)?.nodeGraph ?: graph
+                    projectState
+                        ?.activeComposition()
+                        ?.clips
+                        ?.get(primary.clipId)
+                        ?.nodeGraph ?: graph
                 check(
                     dag.render(
                         plan = renderPlan,
@@ -436,10 +444,17 @@ class HardwareExportSession(
             val supported = isBitrateModeSupported(mimeType, wanted)
             val applied =
                 when {
-                    supported -> wanted
-                    isBitrateModeSupported(mimeType, RateControlMode.BITRATE_MODE_VBR) ->
+                    supported -> {
+                        wanted
+                    }
+
+                    isBitrateModeSupported(mimeType, RateControlMode.BITRATE_MODE_VBR) -> {
                         RateControlMode.BITRATE_MODE_VBR
-                    else -> wanted
+                    }
+
+                    else -> {
+                        wanted
+                    }
                 }
             runCatching { setInteger(MediaFormat.KEY_BITRATE_MODE, applied) }
         }
@@ -463,27 +478,28 @@ class HardwareExportSession(
     /** Build a multi-clip plan from the authoritative [ProjectState] snapshot. */
     private fun buildPlanFromProject(state: ProjectState): MultiClipExportPlan {
         val comp = state.activeComposition()
-        val clips = comp.clips.values
-            .sortedBy { it.timelineInUs }
-            .mapNotNull { clip ->
-                val track = comp.trackById(clip.trackId) ?: return@mapNotNull null
-                if (track.type != TrackType.VIDEO) return@mapNotNull null
-                val asset = clip.assetId?.let { state.mediaPool[it] } ?: return@mapNotNull null
-                ExportClipSource(
-                    clipId = clip.clipId,
-                    sourcePath = asset.uri,
-                    timelineInUs = clip.timelineInUs,
-                    timelineOutUs = clip.timelineOutUs,
-                    sourceInUs = clip.sourceInUs,
-                    sourceOutUs = clip.sourceOutUs,
-                    trackId = clip.trackId,
-                    reversed = clip.reversed,
-                    hasAudio = asset.kind == com.kinetix3d.model.AssetKind.VIDEO,
-                    sourceWidth = asset.width,
-                    sourceHeight = asset.height,
-                    originalSourcePath = asset.uri,
-                )
-            }
+        val clips =
+            comp.clips.values
+                .sortedBy { it.timelineInUs }
+                .mapNotNull { clip ->
+                    val track = comp.trackById(clip.trackId) ?: return@mapNotNull null
+                    if (track.type != TrackType.VIDEO) return@mapNotNull null
+                    val asset = clip.assetId?.let { state.mediaPool[it] } ?: return@mapNotNull null
+                    ExportClipSource(
+                        clipId = clip.clipId,
+                        sourcePath = asset.uri,
+                        timelineInUs = clip.timelineInUs,
+                        timelineOutUs = clip.timelineOutUs,
+                        sourceInUs = clip.sourceInUs,
+                        sourceOutUs = clip.sourceOutUs,
+                        trackId = clip.trackId,
+                        reversed = clip.reversed,
+                        hasAudio = asset.kind == com.kinetix3d.model.AssetKind.VIDEO,
+                        sourceWidth = asset.width,
+                        sourceHeight = asset.height,
+                        originalSourcePath = asset.uri,
+                    )
+                }
         return MultiClipExportTimeline.plan(
             clips = clips,
             transitions = comp.transitions.toList(),
@@ -784,19 +800,23 @@ class HardwareExportSession(
         val channels = audioChannels.coerceAtLeast(1)
         val frames = block.size / channels
         if (frames == 0) return 0
-        val pcm = synchronized(audioPcmLock) {
-            val needed = frames * channels * 2
-            val buf = if (audioPcmBuffer.capacity() >= needed) audioPcmBuffer else {
-                ByteBuffer.allocateDirect(needed).order(ByteOrder.nativeOrder())
+        val pcm =
+            synchronized(audioPcmLock) {
+                val needed = frames * channels * 2
+                val buf =
+                    if (audioPcmBuffer.capacity() >= needed) {
+                        audioPcmBuffer
+                    } else {
+                        ByteBuffer.allocateDirect(needed).order(ByteOrder.nativeOrder())
+                    }
+                buf.clear()
+                for (sample in block) {
+                    val clamped = sample.coerceIn(-1f, 1f)
+                    buf.putShort((clamped * 32767f).toInt().toShort())
+                }
+                buf.flip()
+                buf
             }
-            buf.clear()
-            for (sample in block) {
-                val clamped = sample.coerceIn(-1f, 1f)
-                buf.putShort((clamped * 32767f).toInt().toShort())
-            }
-            buf.flip()
-            buf
-        }
 
         var queued = 0
         val ptsUs = AacPriming.inputPtsUs(fedFrames, audioSampleRate)
@@ -833,16 +853,20 @@ class HardwareExportSession(
         val channels = audioChannels.coerceAtLeast(1)
         val frames = length / (channels * 2)
         if (frames == 0) return 0
-        val pcm = synchronized(audioPcmLock) {
-            val needed = length
-            val buf = if (audioPcmBuffer.capacity() >= needed) audioPcmBuffer else {
-                ByteBuffer.allocateDirect(needed).order(ByteOrder.nativeOrder())
+        val pcm =
+            synchronized(audioPcmLock) {
+                val needed = length
+                val buf =
+                    if (audioPcmBuffer.capacity() >= needed) {
+                        audioPcmBuffer
+                    } else {
+                        ByteBuffer.allocateDirect(needed).order(ByteOrder.nativeOrder())
+                    }
+                buf.clear()
+                buf.put(bytes, offset, length)
+                buf.flip()
+                buf
             }
-            buf.clear()
-            buf.put(bytes, offset, length)
-            buf.flip()
-            buf
-        }
         val ptsUs = AacPriming.inputPtsUs(fedFrames, audioSampleRate)
         var queued = 0
         while (queued < pcm.limit()) {
@@ -852,10 +876,11 @@ class HardwareExportSession(
                 val input = encoder.getInputBuffer(index) ?: continue
                 input.clear()
                 val chunk = minOf(input.remaining(), pcm.limit() - queued)
-                val slice = pcm.duplicate().apply {
-                    position(queued)
-                    limit(queued + chunk)
-                }
+                val slice =
+                    pcm.duplicate().apply {
+                        position(queued)
+                        limit(queued + chunk)
+                    }
                 input.put(slice)
                 encoder.queueInputBuffer(index, 0, chunk, ptsUs, 0)
                 queued += chunk

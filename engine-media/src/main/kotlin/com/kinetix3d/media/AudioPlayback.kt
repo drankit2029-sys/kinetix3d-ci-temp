@@ -348,7 +348,6 @@ class AudioPlayback(
     }
 }
 
-
 /**
  * Real-time multi-track preview playback (TASK-P0D §1.3): drives
  * [StreamingMultiTrackMixer] into an AudioTrack (USAGE_MEDIA, PCM16 stereo
@@ -359,8 +358,12 @@ class TimelineAudioPlayback(
     initialPlan: TimelineAudioMixPlan,
 ) : AutoCloseable {
     private val mixer = StreamingMultiTrackMixer(initialPlan, readerFactory = { MediaClipBlockReader(it) })
-    private val seekGeneration = java.util.concurrent.atomic.AtomicLong(0L)
-    private val pendingSeekUs = java.util.concurrent.atomic.AtomicLong(0L)
+    private val seekGeneration =
+        java.util.concurrent.atomic
+            .AtomicLong(0L)
+    private val pendingSeekUs =
+        java.util.concurrent.atomic
+            .AtomicLong(0L)
     private val clockGuard = AudioClockGuard()
 
     @Volatile
@@ -429,12 +432,14 @@ class TimelineAudioPlayback(
         val pcmBytes = ByteArray(StreamingMultiTrackMixer.BLOCK_FRAMES * 4)
         try {
             val attrs =
-                android.media.AudioAttributes.Builder()
+                android.media.AudioAttributes
+                    .Builder()
                     .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
                     .setContentType(android.media.AudioAttributes.CONTENT_TYPE_MOVIE)
                     .build()
             val format =
-                android.media.AudioFormat.Builder()
+                android.media.AudioFormat
+                    .Builder()
                     .setEncoding(android.media.AudioFormat.ENCODING_PCM_16BIT)
                     .setChannelMask(android.media.AudioFormat.CHANNEL_OUT_STEREO)
                     .setSampleRate(StreamingMultiTrackMixer.SAMPLE_RATE_HZ)
@@ -446,7 +451,8 @@ class TimelineAudioPlayback(
                     android.media.AudioFormat.ENCODING_PCM_16BIT,
                 )
             val track =
-                android.media.AudioTrack.Builder()
+                android.media.AudioTrack
+                    .Builder()
                     .setAudioAttributes(attrs)
                     .setAudioFormat(format)
                     .setBufferSizeInBytes(maxOf(minBuffer * 2, StreamingMultiTrackMixer.BLOCK_FRAMES * 4 * 2))

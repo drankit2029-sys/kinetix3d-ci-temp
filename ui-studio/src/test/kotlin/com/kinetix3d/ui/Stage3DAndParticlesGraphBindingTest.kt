@@ -136,7 +136,18 @@ class Stage3DAndParticlesGraphBindingTest {
         assertEquals(0f, manual.getValue(OverrideKey("stage3d-main", "transparencyMode")))
         // All 10 live-drag keys are emitted with worker checks.
         val expectedKeys =
-            setOf("fov", "iblIntensity", "transparencyMode", "nearPlane", "farPlane", "aperture", "keyLight", "fillLight", "rimLight", "autoIbl")
+            setOf(
+                "fov",
+                "iblIntensity",
+                "transparencyMode",
+                "nearPlane",
+                "farPlane",
+                "aperture",
+                "keyLight",
+                "fillLight",
+                "rimLight",
+                "autoIbl",
+            )
         assertEquals(expectedKeys, overrides.keys.map { it.propertyPath }.toSet())
 
         val nan =

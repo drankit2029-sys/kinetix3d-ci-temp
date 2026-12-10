@@ -123,7 +123,8 @@ object Stage3DAndParticlesGraphBinding {
             persistentMapOf(
                 "fov" to ParamChannel.constant(sanitize(state.fovDeg, defaults.fovDeg).coerceIn(1f, 179f)),
                 // Decoupled manual IBL (TASK-P0D §2.3): survives autoIbl == false.
-                "iblIntensity" to ParamChannel.constant(sanitize(state.iblIntensity, defaults.iblIntensity).coerceIn(0f, 4f)),
+                "iblIntensity" to
+                    ParamChannel.constant(sanitize(state.iblIntensity, defaults.iblIntensity).coerceIn(0f, 4f)),
                 "keyLight" to ParamChannel.constant(keyLight),
                 "transparencyMode" to ParamChannel.constant(if (state.wboitEnabled && !isTier3) 2f else 0f),
                 "nearPlane" to ParamChannel.constant(sanitize(state.nearPlane, defaults.nearPlane)),

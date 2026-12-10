@@ -112,16 +112,16 @@ class GifExporterTest {
     }
 }
 
-
 class GifExporterStreamingTest {
     @org.junit.Test
     fun `encodeStreaming emits GIF89a with bounded frames`() {
         val stream = java.io.ByteArrayOutputStream()
-        val frames = listOf(
-            IntArray(16 * 16) { 0xFFFF0000.toInt() },
-            IntArray(16 * 16) { 0xFF00FF00.toInt() },
-            IntArray(16 * 16) { 0xFF0000FF.toInt() },
-        )
+        val frames =
+            listOf(
+                IntArray(16 * 16) { 0xFFFF0000.toInt() },
+                IntArray(16 * 16) { 0xFF00FF00.toInt() },
+                IntArray(16 * 16) { 0xFF0000FF.toInt() },
+            )
         var progress = 0
         val written =
             GifExporter().encodeStreaming(

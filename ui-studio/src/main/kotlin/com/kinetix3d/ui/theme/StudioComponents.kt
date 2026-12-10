@@ -104,11 +104,12 @@ fun ObsidianSegmentedBar(
                     maxLines = 1,
                     softWrap = false,
                     overflow = TextOverflow.Ellipsis,
-                    style = if (label.any { it.isDigit() }) {
-                        MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum")
-                    } else {
-                        MaterialTheme.typography.labelLarge
-                    },
+                    style =
+                        if (label.any { it.isDigit() }) {
+                            MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum")
+                        } else {
+                            MaterialTheme.typography.labelLarge
+                        },
                 )
             }
         }
@@ -254,9 +255,10 @@ fun ObsidianBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
         sheetGesturesEnabled = sheetGesturesEnabled,
-        properties = androidx.compose.material3.ModalBottomSheetProperties(
-            shouldDismissOnBackPress = shouldDismissOnBackPress,
-        ),
+        properties =
+            androidx.compose.material3.ModalBottomSheetProperties(
+                shouldDismissOnBackPress = shouldDismissOnBackPress,
+            ),
         containerColor = ObsidianPanel,
         contentColor = InkPrimary,
         dragHandle = {

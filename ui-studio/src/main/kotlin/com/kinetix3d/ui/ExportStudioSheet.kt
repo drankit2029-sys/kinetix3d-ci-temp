@@ -25,13 +25,13 @@ import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -143,10 +143,25 @@ fun ExportStudioSheet(
     val inOutEnabled = rangeIndex == 1 && rangeValid
     val format =
         when (categoryIndex) {
-            0 -> listOf(ExportFormat.MP4_H264, ExportFormat.MP4_HEVC, ExportFormat.MP4_AV1)[subFormatIndex.coerceIn(0, 2)]
-            1 -> if (subFormatIndex == 0) ExportFormat.IMAGE_SEQUENCE_PNG else ExportFormat.IMAGE_SEQUENCE_WEBP
-            2 -> ExportFormat.GIF
-            else -> ExportFormat.WAV_STEM
+            0 -> {
+                listOf(
+                    ExportFormat.MP4_H264,
+                    ExportFormat.MP4_HEVC,
+                    ExportFormat.MP4_AV1,
+                )[subFormatIndex.coerceIn(0, 2)]
+            }
+
+            1 -> {
+                if (subFormatIndex == 0) ExportFormat.IMAGE_SEQUENCE_PNG else ExportFormat.IMAGE_SEQUENCE_WEBP
+            }
+
+            2 -> {
+                ExportFormat.GIF
+            }
+
+            else -> {
+                ExportFormat.WAV_STEM
+            }
         }
     val webpLossless = categoryIndex == 1 && subFormatIndex == 2
     val resolution = resolutionPresets[resolutionIndex.coerceIn(0, resolutionPresets.lastIndex)]
@@ -164,8 +179,22 @@ fun ExportStudioSheet(
             format = format,
         )
     val isAudio = format.isAudioOnly
-    val effectiveWidth = if (isAudio) 0 else if (lowRamMode) safeCap.maxWidth else resolution.width
-    val effectiveHeight = if (isAudio) 0 else if (lowRamMode) safeCap.maxHeight else resolution.height
+    val effectiveWidth =
+        if (isAudio) {
+            0
+        } else if (lowRamMode) {
+            safeCap.maxWidth
+        } else {
+            resolution.width
+        }
+    val effectiveHeight =
+        if (isAudio) {
+            0
+        } else if (lowRamMode) {
+            safeCap.maxHeight
+        } else {
+            resolution.height
+        }
     val effectiveFps = if (lowRamMode) safeCap.maxFps else selectedFps
     val effectiveBitRate = if (lowRamMode) safeCap.maxBitRate else requestedBitRate
     val exportDurationUs = if (inOutEnabled) (outPointUs - inPointUs) else durationUs
@@ -220,22 +249,33 @@ fun ExportStudioSheet(
                     minTouchTarget = touchTarget,
                 )
                 when (categoryIndex) {
-                    0 -> ObsidianSegmentedBar(
-                        items = listOf("H.264", "H.265", "AV1"),
-                        selectedIndex = subFormatIndex,
-                        onSelect = { subFormatIndex = it },
-                        modifier = Modifier.fillMaxWidth(),
-                        minTouchTarget = touchTarget,
-                    )
-                    1 -> ObsidianSegmentedBar(
-                        items = listOf("PNG ZIP", "WebP Lossy", "WebP Lossless"),
-                        selectedIndex = subFormatIndex,
-                        onSelect = { subFormatIndex = it },
-                        modifier = Modifier.fillMaxWidth(),
-                        minTouchTarget = touchTarget,
-                    )
-                    2 -> ObsidianPillBadge(text = "GIF89A", statusColor = KinetixCyan)
-                    else -> ObsidianPillBadge(text = "WAV 48 KHZ", statusColor = KinetixCyan)
+                    0 -> {
+                        ObsidianSegmentedBar(
+                            items = listOf("H.264", "H.265", "AV1"),
+                            selectedIndex = subFormatIndex,
+                            onSelect = { subFormatIndex = it },
+                            modifier = Modifier.fillMaxWidth(),
+                            minTouchTarget = touchTarget,
+                        )
+                    }
+
+                    1 -> {
+                        ObsidianSegmentedBar(
+                            items = listOf("PNG ZIP", "WebP Lossy", "WebP Lossless"),
+                            selectedIndex = subFormatIndex,
+                            onSelect = { subFormatIndex = it },
+                            modifier = Modifier.fillMaxWidth(),
+                            minTouchTarget = touchTarget,
+                        )
+                    }
+
+                    2 -> {
+                        ObsidianPillBadge(text = "GIF89A", statusColor = KinetixCyan)
+                    }
+
+                    else -> {
+                        ObsidianPillBadge(text = "WAV 48 KHZ", statusColor = KinetixCyan)
+                    }
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     ObsidianPillBadge(text = format.defaultLabel(), statusColor = KinetixCyan)
@@ -362,7 +402,9 @@ fun ExportStudioSheet(
                 ObsidianCard {
                     Text(
                         text =
-                            "Not enough space: need ${formatFileSize(estimateBytes)} · free ${formatFileSize(availableBytes)}",
+                            "Not enough space: need ${formatFileSize(
+                                estimateBytes,
+                            )} · free ${formatFileSize(availableBytes)}",
                         color = KinetixDanger,
                         fontSize = 11.sp,
                         maxLines = 1,
@@ -380,7 +422,7 @@ fun ExportStudioSheet(
             ExportCompletionCardLeaf(
                 exportStateFlow = exportStateFlow,
                 request = request,
-                formatLabel = "${exportFormatLabel(format)} ${effectiveWidth}×${effectiveHeight}",
+                formatLabel = "${exportFormatLabel(format)} $effectiveWidth×$effectiveHeight",
                 onRetry = { onExport(request) },
                 onOpen = onOpen,
                 onShare = onShare,
@@ -831,6 +873,8 @@ private fun ExportCompletionCardLeaf(
             }
         }
 
-        else -> Unit
+        else -> {
+            Unit
+        }
     }
 }

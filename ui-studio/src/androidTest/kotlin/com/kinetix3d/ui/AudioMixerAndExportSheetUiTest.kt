@@ -45,7 +45,8 @@ class AudioMixerAndExportSheetUiTest {
         }
         composeRule.onNodeWithText("M").assertExists()
         composeRule.onNodeWithText("S").assertExists()
-        composeRule.onNodeWithContentDescription("Mute V1")
+        composeRule
+            .onNodeWithContentDescription("Mute V1")
             .assertHeightIsAtLeast(44.dp)
             .performClick()
         assertEquals(true, muted)
@@ -72,7 +73,10 @@ class AudioMixerAndExportSheetUiTest {
         composeRule.onNodeWithText("RESOLUTION · FRAME RATE").assertDoesNotExist()
     }
 
-    private fun assertEquals(expected: Boolean?, actual: Boolean?) {
+    private fun assertEquals(
+        expected: Boolean?,
+        actual: Boolean?,
+    ) {
         org.junit.Assert.assertEquals(expected, actual)
     }
 }

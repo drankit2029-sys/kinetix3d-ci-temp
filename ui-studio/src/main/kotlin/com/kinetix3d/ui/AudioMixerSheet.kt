@@ -242,7 +242,17 @@ private fun TrackStripCard(
             label = "Pan",
             value = track.audioBus.pan,
             valueRange = -1f..1f,
-            format = { if (it < -0.05f) "L${(-it * 100).toInt()}" else if (it > 0.05f) "R${(it * 100).toInt()}" else "C" },
+            format = {
+                if (it <
+                    -0.05f
+                ) {
+                    "L${(-it * 100).toInt()}"
+                } else if (it > 0.05f) {
+                    "R${(it * 100).toInt()}"
+                } else {
+                    "C"
+                }
+            },
             onFinished = { onBusChange(track.audioBus.copy(pan = it)) },
             minTouchTarget = minTouchTarget,
         )
@@ -291,7 +301,17 @@ private fun SelectedClipAudioCard(
             label = "Pan",
             value = clip.pan,
             valueRange = -1f..1f,
-            format = { if (it < -0.05f) "L${(-it * 100).toInt()}" else if (it > 0.05f) "R${(it * 100).toInt()}" else "C" },
+            format = {
+                if (it <
+                    -0.05f
+                ) {
+                    "L${(-it * 100).toInt()}"
+                } else if (it > 0.05f) {
+                    "R${(it * 100).toInt()}"
+                } else {
+                    "C"
+                }
+            },
             onFinished = { onClipAudioChange(clip.clipId, clip.audio.copy(pan = it)) },
             minTouchTarget = minTouchTarget,
         )

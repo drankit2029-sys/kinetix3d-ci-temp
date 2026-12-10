@@ -20,7 +20,9 @@ import kotlin.test.assertTrue
 
 class StreamingMultiTrackMixerTest {
     /** Fake 48 kHz stereo reader: constant level per clip, position-aware. */
-    private class FakeReader(private val level: Float) : ClipBlockReader {
+    private class FakeReader(
+        private val level: Float,
+    ) : ClipBlockReader {
         private var posUs = 0L
 
         override fun seekSourceUs(sourceUs: Long) {
@@ -48,21 +50,20 @@ class StreamingMultiTrackMixerTest {
         link: String? = null,
         reversed: Boolean = false,
         fadeInUs: Long = 0L,
-    ) =
-        ClipMixEntry(
-            clipId = id,
-            trackId = trackId,
-            sourcePath = "/tmp/$id.wav",
-            timelineInUs = 0L,
-            timelineOutUs = 10_000_000L,
-            sourceInUs = 0L,
-            sourceOutUs = 10_000_000L,
-            reversed = reversed,
-            volumeDb = levelDb,
-            pan = pan,
-            fadeInUs = fadeInUs,
-            muted = muted,
-        ).let { if (link != null || muted) it.copy(muted = muted) else it }
+    ) = ClipMixEntry(
+        clipId = id,
+        trackId = trackId,
+        sourcePath = "/tmp/$id.wav",
+        timelineInUs = 0L,
+        timelineOutUs = 10_000_000L,
+        sourceInUs = 0L,
+        sourceOutUs = 10_000_000L,
+        reversed = reversed,
+        volumeDb = levelDb,
+        pan = pan,
+        fadeInUs = fadeInUs,
+        muted = muted,
+    ).let { if (link != null || muted) it.copy(muted = muted) else it }
 
     private fun track(
         id: String,
@@ -177,17 +178,62 @@ class StreamingMultiTrackMixerTest {
         val eq1 = FloatArray(16)
         val comp1 = FloatArray(2)
         MasterAudioDspFallback.processMasterBlock(
-            oneShot, 480, 48_000f, 1f, 6f, -3f, 4f, true, -18f, 4f, 10f, 120f, 0f, 0.98f, eq1, comp1,
+            oneShot,
+            480,
+            48_000f,
+            1f,
+            6f,
+            -3f,
+            4f,
+            true,
+            -18f,
+            4f,
+            10f,
+            120f,
+            0f,
+            0.98f,
+            eq1,
+            comp1,
         )
         val split = input.copyOf()
         val eq2 = FloatArray(16)
         val comp2 = FloatArray(2)
         MasterAudioDspFallback.processMasterBlock(
-            split, 240, 48_000f, 1f, 6f, -3f, 4f, true, -18f, 4f, 10f, 120f, 0f, 0.98f, eq2, comp2,
+            split,
+            240,
+            48_000f,
+            1f,
+            6f,
+            -3f,
+            4f,
+            true,
+            -18f,
+            4f,
+            10f,
+            120f,
+            0f,
+            0.98f,
+            eq2,
+            comp2,
         )
         val tail = split.copyOfRange(480, split.size)
         MasterAudioDspFallback.processMasterBlock(
-            tail, 240, 48_000f, 1f, 6f, -3f, 4f, true, -18f, 4f, 10f, 120f, 0f, 0.98f, eq2, comp2,
+            tail,
+            240,
+            48_000f,
+            1f,
+            6f,
+            -3f,
+            4f,
+            true,
+            -18f,
+            4f,
+            10f,
+            120f,
+            0f,
+            0.98f,
+            eq2,
+            comp2,
         )
         System.arraycopy(tail, 0, split, 480, tail.size)
         val maxDiff = oneShot.zip(split).maxOfOrNull { abs(it.first - it.second) } ?: 0f
@@ -199,8 +245,22 @@ class StreamingMultiTrackMixerTest {
         assertEquals(false, KinetixAudioNative.isNativeLoaded)
         val samples = floatArrayOf(0.5f, -0.5f, 2f, f32NaN())
         KinetixAudioNative.processMasterBlockSafe(
-            samples, 2, 48_000f, 1f, 0f, 0f, 0f, false, 0f, 1f, 10f, 120f, 0f, 0.98f,
-            FloatArray(16), FloatArray(2),
+            samples,
+            2,
+            48_000f,
+            1f,
+            0f,
+            0f,
+            0f,
+            false,
+            0f,
+            1f,
+            10f,
+            120f,
+            0f,
+            0.98f,
+            FloatArray(16),
+            FloatArray(2),
         )
         assertTrue(samples.all { it.isFinite() })
         assertTrue(abs(samples[2]) <= 0.98f)
@@ -269,19 +329,18 @@ class StreamingMultiTrackMixerTest {
         payload: com.kinetix3d.model.ClipPayload,
         link: String? = null,
         muted: Boolean = false,
-    ) =
-        ClipNode(
-            clipId = id,
-            trackId = trackId,
-            timelineInUs = 0L,
-            timelineOutUs = 5_000_000L,
-            sourceInUs = 0L,
-            sourceOutUs = 5_000_000L,
-            assetId = assetId,
-            payload = payload,
-            linkGroupId = link,
-            audio = com.kinetix3d.model.ClipAudioSpec(isMuted = muted),
-        )
+    ) = ClipNode(
+        clipId = id,
+        trackId = trackId,
+        timelineInUs = 0L,
+        timelineOutUs = 5_000_000L,
+        sourceInUs = 0L,
+        sourceOutUs = 5_000_000L,
+        assetId = assetId,
+        payload = payload,
+        linkGroupId = link,
+        audio = com.kinetix3d.model.ClipAudioSpec(isMuted = muted),
+    )
 
     @Test
     fun `solo and mute semantics from project state`() {
@@ -333,6 +392,11 @@ class StreamingMultiTrackMixerTest {
         val tracks = listOf(TrackNode("A1", TrackType.AUDIO))
         val clips = listOf(nodeClip("a1", "A1", "asset1", AudioClipPayload, muted = true))
         val plan = TimelineAudioMixPlan.fromProjectState(projectState(tracks, clips))
-        assertTrue(plan.tracks.first().clips.isEmpty())
+        assertTrue(
+            plan.tracks
+                .first()
+                .clips
+                .isEmpty(),
+        )
     }
 }

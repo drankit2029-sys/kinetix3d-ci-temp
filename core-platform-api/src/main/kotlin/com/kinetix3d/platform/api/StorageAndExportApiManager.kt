@@ -88,10 +88,14 @@ class AndroidStorageAndExportApiManager(
     private fun exportKindFor(mimeType: String): ExportKind =
         when {
             mimeType.startsWith("video/", ignoreCase = true) -> ExportKind.VIDEO
+
             mimeType.startsWith("image/", ignoreCase = true) -> ExportKind.IMAGE
+
             mimeType.startsWith("audio/", ignoreCase = true) -> ExportKind.AUDIO
+
             mimeType.equals("application/zip", ignoreCase = true) ||
                 mimeType.equals("application/x-zip-compressed", ignoreCase = true) -> ExportKind.ARCHIVE
+
             else -> throw IllegalArgumentException("Unsupported export MIME type '$mimeType'")
         }
 
@@ -183,10 +187,14 @@ class AndroidStorageAndExportApiManager(
         fun kindNameForMimeType(mimeType: String): String =
             when {
                 mimeType.startsWith("video/", ignoreCase = true) -> "VIDEO"
+
                 mimeType.startsWith("image/", ignoreCase = true) -> "IMAGE"
+
                 mimeType.startsWith("audio/", ignoreCase = true) -> "AUDIO"
+
                 mimeType.equals("application/zip", ignoreCase = true) ||
                     mimeType.equals("application/x-zip-compressed", ignoreCase = true) -> "ARCHIVE"
+
                 else -> "UNKNOWN"
             }
     }
