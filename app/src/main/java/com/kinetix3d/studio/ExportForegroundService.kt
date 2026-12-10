@@ -81,6 +81,10 @@ class ExportForegroundService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var job: Job? = null
 
+    /** Process-scoped offscreen GL session; null in non-Kinetix hosts (tests). */
+    private val offscreenCache: OffscreenReaderCache?
+        get() = (application as? KinetixApplication)?.offscreenReaderCache
+
     @Volatile
     private var cancelRequested = false
 
@@ -437,8 +441,10 @@ class ExportForegroundService : Service() {
         output: File,
         profile: DeviceCapabilityProfile,
         project: ProjectState?,
-    ): Int =
-        withContext(Dispatchers.IO) {
+    ): Int {
+        val offscreen = offscreenCache
+        return withContext(offscreen?.dispatcher ?: Dispatchers.IO) {
+            offscreen?.exportStarted()
             val frameDir = File(cacheDir, "kinetix-frames-${System.currentTimeMillis()}")
             try {
                 val sequenceFormat =
@@ -461,9 +467,10 @@ class ExportForegroundService : Service() {
                     }
                 val frameCount = requestedFrameCount(request)
                 val reader =
-                    project?.let {
-                        OffscreenDagFrameReader(it, profile, request.width, request.height)
-                    }
+                    offscreen?.readerFor(project, profile, request.width, request.height)
+                        ?: project?.let {
+                            OffscreenDagFrameReader(it, profile, request.width, request.height)
+                        }
                 val retriever = if (reader == null) MediaMetadataRetriever() else null
                 try {
                     if (retriever != null) retriever.setDataSource(request.sourcePath)
@@ -490,72 +497,83 @@ class ExportForegroundService : Service() {
                     zipDirectory(frameDir, output)
                     result.framesWritten
                 } finally {
-                    runCatching { reader?.close() }
+                    if (offscreen == null) runCatching { reader?.close() }
                     runCatching { retriever?.release() }
                 }
             } finally {
                 runCatching { frameDir.deleteRecursively() }
+                offscreen?.exportFinished()
             }
         }
+    }
 
     private suspend fun exportGif(
         request: ExportRequest,
         output: File,
         profile: DeviceCapabilityProfile,
         project: ProjectState?,
-    ): Int =
-        withContext(Dispatchers.IO) {
-            val frameCount = requestedFrameCount(request)
-            val width = request.width.coerceAtLeast(1)
-            val height = request.height.coerceAtLeast(1)
-            val reader = project?.let { OffscreenDagFrameReader(it, profile, width, height) }
-            val retriever = if (reader == null) MediaMetadataRetriever() else null
+    ): Int {
+        val offscreen = offscreenCache
+        return withContext(offscreen?.dispatcher ?: Dispatchers.IO) {
+            offscreen?.exportStarted()
             try {
-                if (retriever != null) retriever.setDataSource(request.sourcePath)
-                var recycle: Bitmap? = null
-                var pixelBuffer: IntArray? = null
-                output.outputStream().buffered().use { stream ->
-                    GifExporter().encodeStreaming(
-                        width = width,
-                        height = height,
-                        frameCount = frameCount,
-                        fps = request.fps.toInt().coerceIn(1, 24),
-                        outputStream = stream,
-                        isCancelled = { cancelRequested },
-                        onProgress = { done ->
-                            mutableState.value =
-                                ExportState.Running(done.toFloat() / frameCount.coerceAtLeast(1))
-                        },
-                        frameProvider = { index ->
-                            val ptsUs =
-                                request.startUs +
-                                    (index * 1_000_000L / request.fps.coerceAtLeast(1.0)).toLong()
-                            val bitmap =
-                                if (reader != null) {
-                                    reader.readFrame(ptsUs, recycle).also { recycle = it }
-                                } else {
-                                    retriever?.getFrameAtTime(
-                                        ptsUs,
-                                        MediaMetadataRetriever.OPTION_CLOSEST,
-                                    )
-                                } ?: return@encodeStreaming null
-                            // Single reused pixel buffer (bounded-RAM streaming):
-                            // encoder consumes synchronously; pass-1 samples are copied there.
-                            val needed = bitmap.width * bitmap.height
-                            val pixels =
-                                pixelBuffer?.takeIf { it.size >= needed }
-                                    ?: IntArray(needed).also { pixelBuffer = it }
-                            bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
-                            pixels
-                        },
-                    )
+                val frameCount = requestedFrameCount(request)
+                val width = request.width.coerceAtLeast(1)
+                val height = request.height.coerceAtLeast(1)
+                val reader =
+                    offscreen?.readerFor(project, profile, width, height)
+                        ?: project?.let { OffscreenDagFrameReader(it, profile, width, height) }
+                val retriever = if (reader == null) MediaMetadataRetriever() else null
+                try {
+                    if (retriever != null) retriever.setDataSource(request.sourcePath)
+                    var recycle: Bitmap? = null
+                    var pixelBuffer: IntArray? = null
+                    output.outputStream().buffered().use { stream ->
+                        GifExporter().encodeStreaming(
+                            width = width,
+                            height = height,
+                            frameCount = frameCount,
+                            fps = request.fps.toInt().coerceIn(1, 24),
+                            outputStream = stream,
+                            isCancelled = { cancelRequested },
+                            onProgress = { done ->
+                                mutableState.value =
+                                    ExportState.Running(done.toFloat() / frameCount.coerceAtLeast(1))
+                            },
+                            frameProvider = { index ->
+                                val ptsUs =
+                                    request.startUs +
+                                        (index * 1_000_000L / request.fps.coerceAtLeast(1.0)).toLong()
+                                val bitmap =
+                                    if (reader != null) {
+                                        reader.readFrame(ptsUs, recycle).also { recycle = it }
+                                    } else {
+                                        retriever?.getFrameAtTime(
+                                            ptsUs,
+                                            MediaMetadataRetriever.OPTION_CLOSEST,
+                                        )
+                                    } ?: return@encodeStreaming null
+                                // Single reused pixel buffer (bounded-RAM streaming):
+                                // encoder consumes synchronously; pass-1 samples are copied there.
+                                val needed = bitmap.width * bitmap.height
+                                val pixels =
+                                    pixelBuffer?.takeIf { it.size >= needed }
+                                        ?: IntArray(needed).also { pixelBuffer = it }
+                                bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
+                                pixels
+                            },
+                        )
+                    }
+                    frameCount
+                } finally {
+                    if (offscreen == null) runCatching { reader?.close() }
+                    runCatching { retriever?.release() }
                 }
-                frameCount
             } finally {
-                runCatching { reader?.close() }
-                runCatching { retriever?.release() }
+                offscreen?.exportFinished()
             }
         }
+    }
 
     private fun requestedFrameCount(request: ExportRequest): Int =
         ((request.durationUs / 1_000_000.0) * request.fps)

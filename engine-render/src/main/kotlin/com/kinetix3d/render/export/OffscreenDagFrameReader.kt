@@ -158,16 +158,17 @@ class OffscreenDagFrameReader(
                 com.kinetix3d.render.demoClipGraph()
             }
         val renderPlan =
-            cachedRenderPlan?.takeIf { cachedPlanGraph === graph } ?: DagRenderPlanner().plan(
-                graph = graph,
-                comp = comp.settings.copy(width = width, height = height),
-                previewScale = 1f,
-                profile = profile,
-                export = true,
-            ).also {
-                cachedPlanGraph = graph
-                cachedRenderPlan = it
-            }
+            cachedRenderPlan?.takeIf { cachedPlanGraph === graph } ?: DagRenderPlanner()
+                .plan(
+                    graph = graph,
+                    comp = comp.settings.copy(width = width, height = height),
+                    previewScale = 1f,
+                    profile = profile,
+                    export = true,
+                ).also {
+                    cachedPlanGraph = graph
+                    cachedRenderPlan = it
+                }
         val target = fboPool.acquire(width, height) ?: return null
         try {
             val ok =

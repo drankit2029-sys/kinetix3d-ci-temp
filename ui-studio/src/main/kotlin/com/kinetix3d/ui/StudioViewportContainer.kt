@@ -798,11 +798,12 @@ internal fun StudioTopBar(
         }
         // Phase 5D: TIMELINE <-> NODE_STUDIO workspace toggle (clock stays hoisted)
         // TASK-007I-D portrait crash guard: the segmented bar contains its own
-        // horizontalScroll; inside the scrollable portrait top bar it would
-        // otherwise be measured with infinite width (IllegalStateException on
-        // device). A bounded width keeps its natural ~188.dp size finite.
+        // horizontalScroll; inside a scrollable top bar it would otherwise be
+        // measured with infinite width (IllegalStateException on device). A
+        // bounded width keeps its natural ~188.dp size finite. Applies to every
+        // scrollable top bar (compact portrait AND medium foldable 673dp).
         ObsidianSegmentedBar(
-            modifier = if (isCompactPortrait) Modifier.widthIn(max = 200.dp) else Modifier,
+            modifier = if (scrollableTopBar) Modifier.widthIn(max = 200.dp) else Modifier,
             items = listOf("Timeline", "Node Studio"),
             selectedIndex =
                 if (holder.workspaceModeState.value == StudioWorkspaceMode.NODE_STUDIO) {

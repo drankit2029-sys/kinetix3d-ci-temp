@@ -151,7 +151,15 @@ class GifExporter(
             val index = if (sampleCount == 1) 0 else s * (frameCount - 1) / (sampleCount - 1)
             val frame = frameProvider(index) ?: continue
             val clamped = if (w == width && h == height) frame else downscale(frame, width, height, w, h)
-            samples.add(if (sampleW == w && sampleH == h) clamped.copyOf() else downscale(clamped, w, h, sampleW, sampleH))
+            samples.add(
+                if (sampleW == w &&
+                    sampleH == h
+                ) {
+                    clamped.copyOf()
+                } else {
+                    downscale(clamped, w, h, sampleW, sampleH)
+                },
+            )
         }
         val palette =
             if (samples.isEmpty()) {
