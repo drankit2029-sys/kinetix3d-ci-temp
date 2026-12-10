@@ -222,7 +222,7 @@ assert_zero_gl_errors() {
 
 UI_PY="/tmp/p0c_ui.py"
 cat > "$UI_PY" <<'PY'
-import re, subprocess, sys, time
+import html, re, subprocess, sys, time
 
 PHONE = sys.argv[1] if len(sys.argv) > 1 else "RZCY61Z8TPD"
 
@@ -246,7 +246,7 @@ def dump_xml(display=None):
         subprocess.run(["adb", "-s", PHONE, "shell", "uiautomator", "dump", path],
                        capture_output=True, text=True, timeout=60)
     r = subprocess.run(["adb", "-s", PHONE, "exec-out", "cat", path], capture_output=True, text=True, timeout=60)
-    return r.stdout
+    return html.unescape(r.stdout)
 
 def find_center(xml, kind, needle):
     # kind: text | desc ; needle substring match preferred exact first
