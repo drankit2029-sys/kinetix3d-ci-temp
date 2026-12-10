@@ -741,12 +741,25 @@ dismiss_sheets
 
 # ---------------------------------------------------------------------------
 # Check 2: Keyer matte views + arbitrary-hue despill.
+# The operator search sheet shifts layout under the IME, so instead of tapping
+# search results we use the app's deterministic Gate-B debug hook
+# (kinetix_debug_fx) to apply the keyer, then drive the real inspector.
 # ---------------------------------------------------------------------------
-open_fx_sheet
-ui_tap_text "+ Add Effect"
-sleep 1
-ui_insert_operator "Keyer" "Keyer"
-sleep 2
+open_keyer_sheet() {
+  open_fx_sheet
+  if ! python3 "$UI_PY" "$PHONE" has-text "Tolerance" 2>/dev/null; then
+    ui_tap_text_soft "Keyer" || true
+    sleep 1
+  fi
+}
+
+adb_phone shell am force-stop "$PACKAGE" >/dev/null 2>&1 || true
+adb_phone shell am start -n "$PACKAGE/.MainActivity" \
+  --es kinetix_import_path "$FIXTURE_DEVICE" \
+  --el kinetix_seek_us 2000000 \
+  --es kinetix_debug_fx keyer >/dev/null 2>&1 || true
+sleep 10
+open_keyer_sheet
 ui_scroll_until_text_soft "Tolerance" 3
 ui_swipe_text_rel "Tolerance" 40 120 320 120 900
 ui_scroll_until_text "Alpha Matte (B&W)" 5 || fail "matte segment not reached after scrolling"
@@ -773,7 +786,7 @@ assert std > 15.0, "luma std too low"
 assert p95 - p5 > 40.0, "contrast range too low"
 PY
 
-open_fx_sheet
+open_keyer_sheet
 ui_scroll_until_text_soft "Status" 5
 ui_tap_text "Status"
 sleep 1
@@ -791,13 +804,13 @@ print(f"amber-ish fraction={hits / max(1, len(pixels)):.4f}")
 assert hits / max(1, len(pixels)) > 0.01, "no diagnostic amber pixels"
 PY
 
-open_fx_sheet
+open_keyer_sheet
 ui_scroll_until_text_soft "Composite" 5
 ui_tap_text "Composite"
 sleep 1
 dismiss_sheets
 capture_display0 "$OUT_DIR/tmp_keyer_composite.png"
-open_fx_sheet
+open_keyer_sheet
 ui_scroll_until_text_soft "Despill" 5
 ui_swipe_text_rel "Despill" 40 120 320 120 900
 dismiss_sheets
