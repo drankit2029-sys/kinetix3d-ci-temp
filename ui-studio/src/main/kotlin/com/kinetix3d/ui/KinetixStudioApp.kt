@@ -907,10 +907,10 @@ fun KinetixStudioApp(
                                     val b = coords.boundsInWindow()
                                     val rect =
                                         intArrayOf(
-                                            b.left.toInt(),
-                                            b.top.toInt(),
-                                            b.width.toInt(),
-                                            b.height.toInt(),
+                                            b.left.roundToInt(),
+                                            b.top.roundToInt(),
+                                            b.width.roundToInt(),
+                                            b.height.roundToInt(),
                                         )
                                     val previous = previewRectHolder.value
                                     if (previous == null || !previous.contentEquals(rect)) {
