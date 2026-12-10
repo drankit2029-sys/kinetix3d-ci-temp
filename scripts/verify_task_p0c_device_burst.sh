@@ -389,15 +389,23 @@ ui_tap_text() {
 
 ui_insert_operator() {
   # ui_insert_operator <query> <resultText>
+  # Staged taps with sheet-closure verification between stages (IME layout shifts
+  # make any single coordinate convention unreliable):
+  #  1) dump-center tap with IME open
+  #  2) hide IME (BACK), settle, fresh dump-center tap
+  #  3) dump-center +320 visual offset tap
   ui_tap_desc "Operator search field"
   sleep 1
   adb_phone shell "input text '$1'" >/dev/null 2>&1 || true
   sleep 3
-  # With the IME open, dump bounds can lag the visual row by ~320px (IME resize
-  # animation). Try dump-center first, then the +320 visual offset, verifying
-  # sheet closure after a settle delay before any further tap.
   ui_tap_text "$2"
   sleep 3
+  if python3 "$UI_PY" "$PHONE" has-text "Add Operator" 2>/dev/null; then
+    adb_phone shell input keyevent KEYCODE_BACK >/dev/null 2>&1 || true
+    sleep 3
+    ui_tap_text "$2"
+    sleep 3
+  fi
   if python3 "$UI_PY" "$PHONE" has-text "Add Operator" 2>/dev/null; then
     python3 "$UI_PY" "$PHONE" tap-text-dy "$2" 320 || true
     sleep 3
