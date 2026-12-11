@@ -804,6 +804,14 @@ class HardwareExportSession(
             TAG,
             "audio encode start clips=${audioClips.size} pool=${decoderPool != null} hasMixPlan=${mixPlan != null}",
         )
+        Log.d(
+            "KinetixAudioDiag",
+            "audioEncode start hasMixPlan=${mixPlan != null} " +
+                "planTracks=${mixPlan?.tracks?.size ?: 0} " +
+                "planClips=${mixPlan?.tracks?.sumOf { it.clips.size } ?: 0} " +
+                "planPaths=${mixPlan?.tracks?.flatMap { t -> t.clips.map { it.sourcePath } }.orEmpty()} " +
+                "legacyClips=${audioClips.map { it.sourcePath }} pool=${decoderPool != null}",
+        )
         val format =
             MediaFormat.createAudioFormat(audioMimeType, audioSampleRate, audioChannels).apply {
                 setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)

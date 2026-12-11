@@ -15,8 +15,10 @@ package com.kinetix3d.media
 import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
+import android.util.Log
 import java.nio.ByteOrder
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.floor
 import kotlin.math.max
@@ -30,6 +32,8 @@ const val OFFLINE_OUTPUT_CHANNELS: Int = 2
 
 /** Bounded streaming block size in stereo frames (safe on 2 GB Tier-3 & 8 GB phones). */
 const val OFFLINE_BLOCK_FRAMES: Int = 2_048
+
+private const val AUDIO_DIAG_TAG = "KinetixAudioDiag"
 
 /**
  * Linear PCM resampler from an arbitrary source sample rate and channel count
@@ -436,6 +440,13 @@ class OfflineAudioMixer(
         sink: (FloatArray) -> Unit,
     ) {
         val plan = MultiClipAudioPlan.resolve(clips, startUs, rangeUs)
+        runCatching {
+            Log.d(
+                AUDIO_DIAG_TAG,
+                "mix legacy start clips=${clips.map { it.sourcePath }} segments=${plan.size} " +
+                    "startUs=$startUs rangeUs=$rangeUs pool=${decoderPool != null}",
+            )
+        }
         val combined = ArrayList<Float>()
         val boundaries = ArrayList<Int>() // interleaved-sample offsets of clip cuts
         for ((index, segment) in plan.withIndex()) {
@@ -447,6 +458,20 @@ class OfflineAudioMixer(
                 sourceInUs = segment.sourceStartUs,
                 sink = { block -> segBlocks.add(block) },
             )
+            runCatching {
+                var segPeak = 0f
+                for (block in segBlocks) {
+                    for (v in block) {
+                        val a = abs(v)
+                        if (a > segPeak) segPeak = a
+                    }
+                }
+                Log.d(
+                    AUDIO_DIAG_TAG,
+                    "mix legacy segment=$index path=${segment.sourcePath} gain=${segment.gain} " +
+                        "frames=${segBlocks.sumOf { it.size / 2 }} peak=$segPeak",
+                )
+            }
             if (index > 0) boundaries.add(combined.size)
             combined.addAll(flatten(segBlocks).toList())
         }
@@ -468,10 +493,26 @@ class OfflineAudioMixer(
         // Emit bounded blocks.
         val blockSamples = blockFrames * OFFLINE_OUTPUT_CHANNELS
         var pos = 0
+        var emittedFrames = 0L
+        var emittedBlocks = 0L
+        var emittedPeak = 0f
         while (pos < out.size) {
             val end = min(pos + blockSamples, out.size)
-            sink(out.copyOfRange(pos, end))
+            val chunk = out.copyOfRange(pos, end)
+            for (v in chunk) {
+                val a = abs(v)
+                if (a > emittedPeak) emittedPeak = a
+            }
+            emittedFrames += chunk.size / 2
+            emittedBlocks++
+            sink(chunk)
             pos = end
+        }
+        runCatching {
+            Log.d(
+                AUDIO_DIAG_TAG,
+                "mix legacy end emittedFrames=$emittedFrames blocks=$emittedBlocks peak=$emittedPeak",
+            )
         }
     }
 
@@ -528,6 +569,11 @@ class OfflineAudioMixer(
         val extractor = MediaExtractor()
         var decoder: MediaCodec? = null
         var lease: DecoderPool.Lease? = null
+        var diagNoTrack = false
+        var diagNoMime = false
+        var diagEmittedFrames = 0L
+        var diagPeak = 0f
+        var diagFailure: Throwable? = null
         try {
             extractor.setDataSource(sourcePath)
             val track =
@@ -537,10 +583,19 @@ class OfflineAudioMixer(
                         .getString(MediaFormat.KEY_MIME)
                         .orEmpty()
                         .startsWith("audio/")
-                } ?: return
+                }
+            if (track == null) {
+                diagNoTrack = true
+                return
+            }
             extractor.selectTrack(track)
             val inputFormat = extractor.getTrackFormat(track)
-            val mime = inputFormat.getString(MediaFormat.KEY_MIME) ?: return
+            val mime =
+                inputFormat.getString(MediaFormat.KEY_MIME)
+                    ?: run {
+                        diagNoMime = true
+                        return
+                    }
 
             var srcSampleRate = inputFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE).coerceAtLeast(1)
             var srcChannels = inputFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceAtLeast(1)
@@ -580,8 +635,13 @@ class OfflineAudioMixer(
                 val frames = block.size / OFFLINE_OUTPUT_CHANNELS
                 val take = minOf(frames, (maxOutputFrames - emittedFrames).toInt())
                 if (take <= 0) return
+                for (i in 0 until take * OFFLINE_OUTPUT_CHANNELS) {
+                    val a = abs(block[i])
+                    if (a > diagPeak) diagPeak = a
+                }
                 sink(if (take == frames) block else block.copyOf(take * OFFLINE_OUTPUT_CHANNELS))
                 emittedFrames += take
+                diagEmittedFrames = emittedFrames
             }
 
             var inputDone = false
@@ -689,7 +749,17 @@ class OfflineAudioMixer(
                 pending.read(last, 0, last.size)
                 emit(last)
             }
+        } catch (throwable: Throwable) {
+            diagFailure = throwable
+            throw throwable
         } finally {
+            runCatching {
+                Log.d(
+                    AUDIO_DIAG_TAG,
+                    "renderStereo48k end path=$sourcePath noTrack=$diagNoTrack noMime=$diagNoMime " +
+                        "emittedFrames=$diagEmittedFrames peak=$diagPeak gain=$gain failure=$diagFailure",
+                )
+            }
             runCatching { decoder?.stop() }
             runCatching { decoder?.release() }
             runCatching { extractor.release() }
@@ -727,6 +797,18 @@ class OfflineAudioMixer(
                 failOnDecoderOpenFailure = true,
             )
         var framesWritten = 0L
+        var blocksWritten = 0L
+        var peak = 0f
+        var failure: Throwable? = null
+        val planClips = plan.tracks.flatMap { it.clips }
+        runCatching {
+            Log.d(
+                AUDIO_DIAG_TAG,
+                "mixToPcmConsumer start tracks=${plan.tracks.size} clips=${planClips.size} " +
+                    "paths=${planClips.map { it.sourcePath }} masterGain=${plan.master.masterGain} " +
+                    "startUs=$startUs endUs=$endUs pool=${decoderPool != null}",
+            )
+        }
         try {
             var blockStartUs = startUs.coerceAtLeast(0L)
             val blockScratch = FloatArray(mixer.blockFrames * 2)
@@ -736,6 +818,8 @@ class OfflineAudioMixer(
                 // Float -> PCM16 LE into the mixer's reusable scratch.
                 for (i in 0 until frames * 2) {
                     val v = blockScratch[i].let { if (it.isFinite()) it.coerceIn(-1f, 1f) else 0f }
+                    val a = abs(v)
+                    if (a > peak) peak = a
                     mixer.pcm16Scratch[i] = (v * 32767f).toInt().toShort()
                 }
                 val bytes = frames * 2 * 2
@@ -746,9 +830,20 @@ class OfflineAudioMixer(
                 }
                 onBlockPcm16(mixer.pcmBytesScratch, 0, bytes)
                 framesWritten += frames
+                blocksWritten++
                 blockStartUs += frames * 1_000_000L / OFFLINE_OUTPUT_SAMPLE_RATE
             }
+        } catch (throwable: Throwable) {
+            failure = throwable
+            throw throwable
         } finally {
+            runCatching {
+                Log.d(
+                    AUDIO_DIAG_TAG,
+                    "mixToPcmConsumer end tracks=${plan.tracks.size} clips=${planClips.size} " +
+                        "framesWritten=$framesWritten blocks=$blocksWritten peak=$peak failure=$failure",
+                )
+            }
             mixer.close()
         }
         return framesWritten

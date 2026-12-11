@@ -246,6 +246,14 @@ interface ClipBlockReader : AutoCloseable {
     val decoderFailure: Throwable?
         get() = null
 
+    /** Stereo frames returned by [readStereo48k] since creation (diagnostics). */
+    val diagFramesReturned: Long
+        get() = 0L
+
+    /** Peak absolute sample returned by [readStereo48k] since creation (diagnostics). */
+    val diagPeak: Float
+        get() = 0f
+
     /**
      * True once the reader knows no more frames will ever arrive (source EOF /
      * codec EOS fully drained). Defaults to false for readers that cannot
@@ -307,6 +315,19 @@ class StreamingMultiTrackMixer(
     private val readers = HashMap<String, ClipBlockReader>()
     private val readerRing = HashMap<String, FloatRingBuffer>()
     private val zeroFrameStreaks = HashMap<String, Int>()
+    private val clipDiags = HashMap<String, ClipDiag>()
+
+    private class ClipDiag(
+        val clipId: String,
+        val sourcePath: String,
+    ) {
+        var framesRead: Long = 0L
+        var peak: Float = 0f
+        var zeroStreakMax: Int = 0
+        var lastState: ClipDecoderState = ClipDecoderState.NOT_ATTEMPTED
+        var logged: Boolean = false
+    }
+
     private val trackPeaks = FloatArray(plan.tracks.size.coerceAtLeast(1))
 
     @Volatile
@@ -357,11 +378,48 @@ class StreamingMultiTrackMixer(
 
     fun close() = closeReaders()
 
+    private fun logClipDiag(
+        diag: ClipDiag,
+        reader: ClipBlockReader?,
+    ) {
+        if (diag.logged || !failOnDecoderOpenFailure) return
+        diag.logged = true
+        val state = reader?.decoderState ?: diag.lastState
+        runCatching {
+            Log.d(
+                AUDIO_DIAG_TAG,
+                "clip final clip=${diag.clipId} path=${diag.sourcePath} state=$state " +
+                    "framesRead=${diag.framesRead} readerFrames=${reader?.diagFramesReturned ?: 0L} " +
+                    "peak=${diag.peak} readerPeak=${reader?.diagPeak ?: 0f} " +
+                    "zeroStreakMax=${diag.zeroStreakMax} eos=${reader?.isAtEndOfStream ?: false} " +
+                    "fail=${reader?.decoderFailure}",
+            )
+        }
+    }
+
     private fun closeReaders() {
+        for ((clipId, reader) in readers) {
+            clipDiags[clipId]?.let { diag ->
+                diag.lastState = reader.decoderState
+                logClipDiag(diag, reader)
+            }
+        }
+        if (failOnDecoderOpenFailure) {
+            for (track in plan.tracks) {
+                for (clip in track.clips) {
+                    if (clip.clipId !in clipDiags) {
+                        val diag = ClipDiag(clip.clipId, clip.sourcePath)
+                        clipDiags[clip.clipId] = diag
+                        logClipDiag(diag, null)
+                    }
+                }
+            }
+        }
         readers.values.forEach { runCatching { it.close() } }
         readers.clear()
         readerRing.clear()
         zeroFrameStreaks.clear()
+        clipDiags.clear()
     }
 
     /**
@@ -479,6 +537,8 @@ class StreamingMultiTrackMixer(
             val created = readerFactory(clip)
             if (created == null) {
                 if (failOnDecoderOpenFailure) {
+                    val diag = clipDiags.getOrPut(clip.clipId) { ClipDiag(clip.clipId, clip.sourcePath) }
+                    logClipDiag(diag, null)
                     throw IllegalStateException(
                         "Audio reader factory returned null for clip ${clip.clipId} path=${clip.sourcePath}",
                     )
@@ -487,11 +547,16 @@ class StreamingMultiTrackMixer(
             }
             reader = created
             readers[clip.clipId] = reader
+            clipDiags.getOrPut(clip.clipId) { ClipDiag(clip.clipId, clip.sourcePath) }
             readerRing.getOrPut(clip.clipId) { FloatRingBuffer() }
             runCatching { reader.seekSourceUs(sourcePosUsAt(clip, maxOf(blockStartUs, clip.timelineInUs))) }
         }
         if (reader == null) return
         if (blockStartUs >= clip.timelineOutUs) {
+            clipDiags[clip.clipId]?.let { diag ->
+                diag.lastState = reader.decoderState
+                logClipDiag(diag, reader)
+            }
             runCatching { reader.close() }
             readers.remove(clip.clipId)
             readerRing.remove(clip.clipId)
@@ -504,9 +569,17 @@ class StreamingMultiTrackMixer(
         val got = ring.read(clipScratch, 0, wantFrames * 2) / 2
         if (got > 0) {
             zeroFrameStreaks.remove(clip.clipId)
+            clipDiags[clip.clipId]?.let { diag ->
+                diag.framesRead += got
+                diag.lastState = reader.decoderState
+            }
         } else {
             val streak = (zeroFrameStreaks[clip.clipId] ?: 0) + 1
             zeroFrameStreaks[clip.clipId] = streak
+            clipDiags[clip.clipId]?.let { diag ->
+                diag.zeroStreakMax = maxOf(diag.zeroStreakMax, streak)
+                diag.lastState = reader.decoderState
+            }
             if (streak == 1 && reader.decoderState == ClipDecoderState.OPEN && !reader.isAtEndOfStream) {
                 // First zero block of an episode only: no per-block spam.
                 runCatching {
@@ -570,8 +643,14 @@ class StreamingMultiTrackMixer(
             }
             val g = clipGain * env
             val i = f * 2
-            trackScratch[i] += clipScratch[i] * g * panL
-            trackScratch[i + 1] += clipScratch[i + 1] * g * panR
+            val gl = clipScratch[i] * g * panL
+            val gr = clipScratch[i + 1] * g * panR
+            trackScratch[i] += gl
+            trackScratch[i + 1] += gr
+            clipDiags[clip.clipId]?.let { diag ->
+                val a = maxOf(abs(gl), abs(gr))
+                if (a > diag.peak) diag.peak = a
+            }
         }
     }
 
@@ -631,6 +710,7 @@ private val ClipMixEntry.durationUs: Long get() = timelineOutUs - timelineInUs
 internal fun seedSourceSampleRate(extractorFormatRate: Int?): Int = extractorFormatRate?.takeIf { it > 0 } ?: 48_000
 
 private const val MEDIA_CLIP_BLOCK_READER_TAG = "KinetixAudioReader"
+private const val AUDIO_DIAG_TAG = "KinetixAudioDiag"
 
 /** Android [ClipBlockReader]: MediaExtractor/MediaCodec forward streaming, or bounded reversed chunks. */
 class MediaClipBlockReader(
@@ -672,6 +752,13 @@ class MediaClipBlockReader(
 
     override val decoderFailure: Throwable? get() = decoderFailureInternal
 
+    private var diagFramesReturnedInternal: Long = 0L
+    private var diagPeakInternal: Float = 0f
+
+    override val diagFramesReturned: Long get() = diagFramesReturnedInternal
+
+    override val diagPeak: Float get() = diagPeakInternal
+
     override val isAtEndOfStream: Boolean get() = exhausted
 
     override fun seekSourceUs(sourceUs: Long) {
@@ -709,7 +796,16 @@ class MediaClipBlockReader(
         maxFrames: Int,
     ): Int {
         if (exhausted) return 0
-        return if (entry.reversed) readReversed(out, maxFrames) else readForward(out, maxFrames)
+        val n = if (entry.reversed) readReversed(out, maxFrames) else readForward(out, maxFrames)
+        if (n > 0) {
+            diagFramesReturnedInternal += n
+            val limit = minOf(n * 2, out.size)
+            for (i in 0 until limit) {
+                val a = abs(out[i])
+                if (a > diagPeakInternal) diagPeakInternal = a
+            }
+        }
+        return n
     }
 
     private fun readForward(

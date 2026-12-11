@@ -234,6 +234,31 @@ class ExportForegroundService : Service() {
                                 t.clips.map { it.sourcePath }
                             }.orEmpty()}",
                     )
+                    val diagComp =
+                        project?.compositions?.get(project.activeCompId)
+                    val diagTracks =
+                        mixPlanForLog
+                            ?.tracks
+                            ?.map { t ->
+                                "${t.trackId}:busDb=${t.audioBus.volumeDb},busPan=${t.audioBus.pan}," +
+                                    "clips=${t.clips.map { c ->
+                                        "${c.clipId}@${c.sourcePath}:volDb=${c.volumeDb},pan=${c.pan}," +
+                                            "tl=${c.timelineInUs}-${c.timelineOutUs}," +
+                                            "src=${c.sourceInUs}-${c.sourceOutUs},speed=${c.speed}," +
+                                            "fadeIn=${c.fadeInUs},fadeOut=${c.fadeOutUs}"
+                                    }}"
+                            }.orEmpty()
+                    android.util.Log.d(
+                        "KinetixAudioDiag",
+                        "project format=${request.format} includeAudio=${request.includeAudio} " +
+                            "sourcePath=${request.sourcePath} overlayPath=${request.overlayPath} " +
+                            "projectId=${request.projectId} snapshot=${request.projectSnapshotPath != null} " +
+                            "source=$projectSource audioClips=${audioClips.map { it.sourcePath }} " +
+                            "masterGain=${mixPlanForLog?.master?.masterGain} " +
+                            "compTracks=${diagComp?.tracks?.size} compClips=${diagComp?.clips?.size} " +
+                            "mediaPool=${project?.mediaPool?.values?.map { "${it.kind}:${it.uri}" }.orEmpty()} " +
+                            "tracks=$diagTracks",
+                    )
                     val output =
                         File(cacheDir, "kinetix-export-${System.currentTimeMillis()}.${request.format.extension()}")
                     outputRef = output
