@@ -39,6 +39,7 @@ import com.kinetix3d.render.ReferenceCountedFboPool
 import com.kinetix3d.render.SynchronousVideoSource
 import com.kinetix3d.render.plan.DagRenderPlanner
 import com.kinetix3d.render.plan.FboBudget
+import com.kinetix3d.render.plan.RenderPlan
 import com.kinetix3d.render.stage3d.Stage3DEngine
 import java.io.File
 import java.nio.ByteBuffer
@@ -353,14 +354,29 @@ class HardwareExportSession(
                 )
             executor = dag
             check(dag.initialize()) { "DAG executor initialization failed" }
-            val renderPlan =
-                DagRenderPlanner().plan(
-                    graph = graph,
-                    comp = comp,
-                    previewScale = 1f,
-                    profile = profile,
-                    export = true,
-                )
+            // A4: the plan must be built from the same graph rendered for the
+            // frame. The effective frame graph can switch between primary and
+            // overlay clip graphs as the playhead crosses clip boundaries, so
+            // cache one plan per graph instead of planning once from the
+            // constructor graph and rendering another graph (missing-node
+            // passes silently became no-ops).
+            var cachedFrameGraph: NodeGraph? = null
+            var cachedRenderPlan: RenderPlan? = null
+
+            fun renderPlanFor(frameGraph: NodeGraph): RenderPlan {
+                cachedRenderPlan?.takeIf { cachedFrameGraph === frameGraph }?.let { return it }
+                return DagRenderPlanner()
+                    .plan(
+                        graph = frameGraph,
+                        comp = comp,
+                        previewScale = 1f,
+                        profile = profile,
+                        export = true,
+                    ).also {
+                        cachedFrameGraph = frameGraph
+                        cachedRenderPlan = it
+                    }
+            }
             val info = MediaCodec.BufferInfo()
             for (frameIndex in 0 until frameCount) {
                 if (isCancelled()) throw CancellationException("Export cancelled")
@@ -397,6 +413,7 @@ class HardwareExportSession(
                             primaryClip = primaryClipNode,
                             timelineUs = timelineUs,
                             overlayFallbackPtsUs = primarySourcePtsUs,
+                            fallbackGraph = graph,
                         )
                     }
                 val secondary: VideoSegment? =
@@ -433,17 +450,14 @@ class HardwareExportSession(
                             primaryClip = primaryClipNode,
                             timelineUs = timelineUs,
                             overlayFallbackPtsUs = secondarySourcePtsUs ?: primarySourcePtsUs,
+                            fallbackGraph = graph,
                         )
                     }
                 val frameGraph =
-                    projectState
-                        ?.activeComposition()
-                        ?.clips
-                        ?.get(primary.clipId)
-                        ?.nodeGraph ?: graph
+                    renderParams?.frameGraph?.takeIf { it.nodes.containsKey(it.outputNodeId) } ?: graph
                 check(
                     dag.render(
-                        plan = renderPlan,
+                        plan = renderPlanFor(frameGraph),
                         graph = frameGraph,
                         windowWidth = width,
                         windowHeight = height,

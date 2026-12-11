@@ -151,29 +151,13 @@ class OffscreenDagFrameReader(
         } else {
             seq.request(1, null)
         }
-        val clipGraph = comp.clips[primary.clipId]?.nodeGraph
-        val graph =
-            if (clipGraph != null && clipGraph.nodes.containsKey(clipGraph.outputNodeId)) {
-                clipGraph
-            } else {
-                com.kinetix3d.render.demoClipGraph()
-            }
-        val renderPlan =
-            cachedRenderPlan?.takeIf { cachedPlanGraph === graph } ?: DagRenderPlanner()
-                .plan(
-                    graph = graph,
-                    comp = comp.settings.copy(width = width, height = height),
-                    previewScale = 1f,
-                    profile = profile,
-                    export = true,
-                ).also {
-                    cachedPlanGraph = graph
-                    cachedRenderPlan = it
-                }
         val target = fboPool.acquire(width, height) ?: return null
         try {
             // C3/A5: absolute timeline position (plan starts at 0 here) drives the
             // pure-JVM render params and the transparent-background clear policy.
+            // A4: resolve params first so the render plan is built from the same
+            // effective frame graph that is rendered below (overlay/preview graph),
+            // not unconditionally from the primary clip graph.
             val timelineUs = ptsUs
             val renderParams =
                 resolveExportRenderParams(
@@ -183,7 +167,23 @@ class OffscreenDagFrameReader(
                     overlayFallbackPtsUs =
                         secondary?.let { MultiClipExportTimeline.sourcePtsUsAt(it, ptsUs) }
                             ?: MultiClipExportTimeline.sourcePtsUsAt(primary, ptsUs),
+                    fallbackGraph = com.kinetix3d.render.demoClipGraph(),
                 )
+            val graph =
+                renderParams.frameGraph.takeIf { it.nodes.containsKey(it.outputNodeId) }
+                    ?: com.kinetix3d.render.demoClipGraph()
+            val renderPlan =
+                cachedRenderPlan?.takeIf { cachedPlanGraph == graph } ?: DagRenderPlanner()
+                    .plan(
+                        graph = graph,
+                        comp = comp.settings.copy(width = width, height = height),
+                        previewScale = 1f,
+                        profile = profile,
+                        export = true,
+                    ).also {
+                        cachedPlanGraph = graph
+                        cachedRenderPlan = it
+                    }
             val transparentBackground = resolveTransparentBackground(alphaFormat, comp, timelineUs)
             val ok =
                 dag.render(

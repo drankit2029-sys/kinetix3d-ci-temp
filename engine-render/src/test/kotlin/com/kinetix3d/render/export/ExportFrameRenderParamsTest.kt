@@ -4,8 +4,12 @@ import com.kinetix3d.model.ClipNode
 import com.kinetix3d.model.CompSettings
 import com.kinetix3d.model.CompositionGraph
 import com.kinetix3d.model.Easing
+import com.kinetix3d.model.GraphNode
 import com.kinetix3d.model.Keyframe
 import com.kinetix3d.model.KeyframeCurve
+import com.kinetix3d.model.NodeGraph
+import com.kinetix3d.model.NodeInput
+import com.kinetix3d.model.NodeSchemaIds
 import com.kinetix3d.model.ParametricPolygons
 import com.kinetix3d.model.TextClipPayload
 import com.kinetix3d.model.TextSource
@@ -160,6 +164,93 @@ class ExportFrameRenderParamsTest {
                 timelineUs = 6_000_000L,
             )
         assertEquals(v1Clip.durationUs, after.clipLocalPtsUs)
+    }
+
+    private fun fxGraph(
+        nodeId: String,
+        schemaId: String,
+    ): NodeGraph {
+        val base = NodeGraph.passthrough()
+        val output = base.nodes.getValue(NodeSchemaIds.GROUP_OUTPUT)
+        val fx =
+            GraphNode(
+                nodeId = nodeId,
+                schemaId = schemaId,
+                inputs =
+                    persistentMapOf(
+                        "clipSource" to NodeInput.FromNode(NodeSchemaIds.GROUP_INPUT),
+                    ),
+            )
+        return base.copy(
+            nodes =
+                base.nodes
+                    .putting(
+                        fx.nodeId,
+                        fx,
+                    ).putting(
+                        output.nodeId,
+                        output.copy(
+                            inputs =
+                                persistentMapOf(
+                                    "clipSource" to NodeInput.FromNode(fx.nodeId),
+                                ),
+                        ),
+                    ),
+        )
+    }
+
+    @Test
+    fun a4OverlayFrameGraphWinsOverPrimaryAndFallback() {
+        val primaryGraph = fxGraph("primary-fx", "kinetix.blur")
+        val overlayGraph = fxGraph("overlay-fx", "kinetix.composite")
+        val fallbackGraph = fxGraph("fallback-fx", "kinetix.color-suite")
+        val compFx =
+            composition.copy(
+                clips =
+                    composition.clips
+                        .putting(v1Clip.clipId, v1Clip.copy(nodeGraph = primaryGraph))
+                        .putting(v3Overlay.clipId, v3Overlay.copy(nodeGraph = overlayGraph)),
+            )
+        val params =
+            resolveExportRenderParams(
+                composition = compFx,
+                primaryClip = compFx.clips.getValue(v1Clip.clipId),
+                timelineUs = 2_500_000L,
+                fallbackGraph = fallbackGraph,
+            )
+        assertEquals(overlayGraph, params.frameGraph)
+    }
+
+    @Test
+    fun a4PrimaryFrameGraphWinsWhenOverlayOutsideRange() {
+        val primaryGraph = fxGraph("primary-fx", "kinetix.blur")
+        val fallbackGraph = fxGraph("fallback-fx", "kinetix.color-suite")
+        val compFx =
+            composition.copy(
+                clips = composition.clips.putting(v1Clip.clipId, v1Clip.copy(nodeGraph = primaryGraph)),
+            )
+        val params =
+            resolveExportRenderParams(
+                composition = compFx,
+                primaryClip = compFx.clips.getValue(v1Clip.clipId),
+                timelineUs = 2_500_000L,
+                fallbackGraph = fallbackGraph,
+            )
+        // v3 overlay covers 2.5s but has no FX graph, so the primary FX graph wins.
+        assertEquals(primaryGraph, params.frameGraph)
+    }
+
+    @Test
+    fun a4FallbackFrameGraphUsedWhenClipsHaveNoFx() {
+        val fallbackGraph = fxGraph("fallback-fx", "kinetix.color-suite")
+        val params =
+            resolveExportRenderParams(
+                composition = composition,
+                primaryClip = v1Clip,
+                timelineUs = 2_500_000L,
+                fallbackGraph = fallbackGraph,
+            )
+        assertEquals(fallbackGraph, params.frameGraph)
     }
 
     @Test
