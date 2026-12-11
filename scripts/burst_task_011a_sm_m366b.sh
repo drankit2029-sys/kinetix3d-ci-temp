@@ -614,6 +614,174 @@ scroll_and_tap_display0() {
 }
 
 
+# §4-local text-centre tap (local bypass of find_display0_node's 48px filter):
+# on SM-M366B (450dpi) the §4 Material text nodes are 45px tall (Settings
+# overflow item [583,292][721,337], "Open Source Licenses" button text
+# [355,1844][725,1889], OSS/settings "Done" text [803,1673][888,1718] /
+# [803,2047][888,2092]) while their clickable parent rows/buttons are 135px
+# (48dp). find_display0_node matches only the text/content-desc node, so the
+# 45px text is rejected and a bare tap dies silently under set -e (same trap
+# as §3 Export). This finder therefore locates the exact text node with sane
+# local bounds (fully on-screen, w>=24px, h>=20px), taps its centre (inside
+# the clickable parent), prints the tapped bounds, and verifies the expected
+# post-tap state. The global 48px filter is intentionally NOT lowered: other
+# steps rely on it to reject look-alike labels. scroll mode mirrors
+# scroll_and_tap_display0's swipe geometry for the Settings dialog list.
+# match_attr=desc_top matches content-desc instead of text, restricted to the
+# top region (cy<=22%H, mirroring find_display0_node "top"): needed only for
+# the compact-landscape "More actions" icon node ([1773,191][1829,235], h=44px
+# in the 32dp landscape bar, vs h=56px in portrait).
+tap_display0_center_text() {
+  local stage="$1"
+  local query="$2"
+  local verify="${3:-none}"
+  local scroll_mode="${4:-none}"
+  local tap_mode="${5:-tap}"
+  local match_attr="${6:-text}"
+  if ! python3 - "$PHONE" "$OUT_DIR/ui_display0.xml" "$stage" "$query" "$verify" "$scroll_mode" "$tap_mode" "$match_attr" << 'PY'
+import re, subprocess, sys, time
+import xml.etree.ElementTree as ET
+
+
+phone, out_xml, stage, query, verify, scroll_mode, tap_mode, match_attr = sys.argv[1:9]
+
+
+def fail(s, detail):
+    print(f"FAIL: S4 center-tap stage={s}: {detail}", file=sys.stderr)
+    raise SystemExit(1)
+
+
+def dump_nodes(s):
+    for _ in range(3):
+        r = subprocess.run(
+            ["adb", "-s", phone, "shell",
+             "uiautomator dump /sdcard/kinetix_ui.xml >/dev/null 2>&1 && cat /sdcard/kinetix_ui.xml"],
+            capture_output=True, text=True,
+        )
+        if "<hierarchy" in r.stdout:
+            open(out_xml, "w", encoding="utf-8").write(r.stdout)
+            return list(ET.fromstring(r.stdout).iter("node"))
+        time.sleep(0.5)
+    fail(s, "uiautomator dump failed after 3 attempts")
+
+
+def display_size(s):
+    r = subprocess.run(["adb", "-s", phone, "shell", "wm", "size"], capture_output=True, text=True)
+    m = re.search(r"Physical size:\s*(\d+)x(\d+)", r.stdout)
+    if not m:
+        fail(s, f"could not parse 'wm size' output: {r.stdout.strip()!r}")
+    sw, sh = int(m.group(1)), int(m.group(2))
+    r = subprocess.run(["adb", "-s", phone, "shell", "settings", "get", "system", "user_rotation"],
+                       capture_output=True, text=True)
+    if r.stdout.strip() in ("1", "3"):
+        sw, sh = sh, sw
+    return sw, sh
+
+
+def parse_bounds(node):
+    m = re.match(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", node.attrib.get("bounds", ""))
+    if not m:
+        return None
+    return tuple(map(int, m.groups()))
+
+
+def exact_candidates(nodes, value, sw, sh):
+    # Local sane-bounds bypass (see shell comment): fully on-screen exact
+    # match, w>=24px (same as global finder), h>=20px instead of global 48px.
+    # match_attr=desc_top matches content-desc restricted to cy<=22%H.
+    attr = "content-desc" if match_attr == "desc_top" else "text"
+    candidates = []
+    seen = []
+    for node in nodes:
+        if (node.attrib.get(attr) or "").strip() != value:
+            continue
+        b = parse_bounds(node)
+        if b is None:
+            continue
+        x1, y1, x2, y2 = b
+        seen.append(node.attrib.get("bounds", ""))
+        cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
+        if match_attr == "desc_top" and cy > int(sh * 0.22):
+            continue
+        if x1 >= 0 and x2 <= sw and y1 >= 0 and y2 <= sh and (x2 - x1) >= 24 and (y2 - y1) >= 20:
+            candidates.append((y1, x1, cx, cy, node.attrib.get("bounds", "")))
+    candidates.sort()
+    return candidates, seen
+
+
+def text_bounds(nodes, value):
+    for node in nodes:
+        if (node.attrib.get("text") or "").strip() == value and parse_bounds(node) is not None:
+            return node.attrib.get("bounds", "")
+    return None
+
+
+sw, sh = display_size(stage)
+if sh < sw:
+    y_start, y_end, max_swipes = int(sh * 0.58), int(sh * 0.28), 8
+else:
+    y_start, y_end, max_swipes = int(sh * 0.72), int(sh * 0.28), 6
+attempts = (max_swipes + 1) if scroll_mode == "scroll" else 5
+found = None
+seen = []
+for attempt in range(attempts):
+    nodes = dump_nodes(stage)
+    candidates, seen = exact_candidates(nodes, query, sw, sh)
+    if candidates:
+        found = candidates[0]
+        break
+    if attempt + 1 >= attempts:
+        break
+    if scroll_mode == "scroll":
+        subprocess.run(["adb", "-s", phone, "shell", "input", "-d", "0", "swipe",
+                        str(sw // 2), str(y_start), str(sw // 2), str(y_end), "250"],
+                       capture_output=True, text=True)
+        time.sleep(0.6)
+    else:
+        time.sleep(1)
+if found is None:
+    fail(stage, f"no on-screen exact {match_attr} {query!r} node (w>=24, h>=20, inside {sw}x{sh}) "
+                f"after {attempts} attempt(s) scroll={scroll_mode}; seen bounds={seen}")
+_, _, cx, cy, bounds = found
+if tap_mode == "check":
+    print(f"CENTER_TAP_STAGE_PASS({stage}): found {query!r} at {cx},{cy} bounds={bounds} (check-only)")
+    raise SystemExit(0)
+subprocess.run(["adb", "-s", phone, "shell", "input", "-d", "0", "tap", str(cx), str(cy)],
+               capture_output=True, text=True)
+time.sleep(1)
+print(f"CENTER_TAP_STAGE_PASS({stage}): tapped {query!r} center {cx},{cy} bounds={bounds}")
+
+if verify == "none":
+    raise SystemExit(0)
+for _ in range(5):
+    time.sleep(1)
+    nodes = dump_nodes(f"{stage}_verify")
+    if verify == "settings_dialog":
+        hit = text_bounds(nodes, "Project settings")
+        if hit is not None:
+            print(f"CENTER_TAP_STAGE_PASS({stage}_verify): Settings dialog 'Project settings' bounds={hit}")
+            raise SystemExit(0)
+    elif verify == "oss_viewer":
+        for node in nodes:
+            txt = (node.attrib.get("text") or "").strip()
+            if "Open Source Notices" in txt or txt == "Unable to load open source license notices.":
+                print(f"CENTER_TAP_STAGE_PASS({stage}_verify): OSS viewer notices text bounds={node.attrib.get('bounds', '')} len={len(txt)}")
+                raise SystemExit(0)
+    elif verify == "gone":
+        if text_bounds(nodes, query) is None:
+            print(f"CENTER_TAP_STAGE_PASS({stage}_verify): {query!r} gone after tap")
+            raise SystemExit(0)
+    else:
+        fail(f"{stage}_verify", f"unknown verify mode {verify!r}")
+fail(f"{stage}_verify", f"post-tap verification {verify!r} not satisfied within 5s after tapping {query!r} bounds={bounds}")
+PY
+  then
+    echo "FAIL: §4 centre-tap stage=$stage query='$query' verify=$verify failed on Display 0" >&2
+    return 1
+  fi
+}
+
+
 start_vd_session() {
   local geom="$1" label="$2"
   cleanup_vd
@@ -1162,23 +1330,67 @@ find_display0_node "More actions" "top" >/dev/null \
 
 
 # ---- 4. Settings -> Open Source Licenses on Display 0 (1.0x and 1.3x font scale) ----
-tap_display0_ui "More actions" "top"
-tap_display0_ui "Settings" "any"
-scroll_and_tap_display0 "Open Source Licenses" "any"
+# Settings/OSS/Done taps go through tap_display0_center_text (§4-local centre
+# tap): every one of those text nodes is 45px (< global 48px filter) inside a
+# 135px clickable parent. "More actions" is a >=48px icon node, so it keeps
+# tap_display0_ui, now fail-closed instead of dying silently under set -e.
+if ! tap_display0_ui "More actions" "top"; then
+  echo "FAIL: §4 'More actions' overflow button not found/tappable (1.0x) on Display 0" >&2
+  exit 1
+fi
+if ! tap_display0_center_text "settings_entry_1_0x" "Settings" "settings_dialog"; then
+  # One retry: a transient missed "More actions" tap leaves the overflow
+  # closed (finder sees no Settings node at all); re-tap and retry once.
+  echo "INFO: §4 Settings entry (1.0x) retry: re-tapping 'More actions' overflow button" >&2
+  if ! tap_display0_ui "More actions" "top"; then
+    echo "FAIL: §4 'More actions' overflow button not found/tappable (1.0x retry)" >&2
+    exit 1
+  fi
+  if ! tap_display0_center_text "settings_entry_1_0x_retry" "Settings" "settings_dialog"; then
+    echo "FAIL: §4 Settings entry (1.0x overflow item centre-tap) failed on Display 0" >&2
+    exit 1
+  fi
+fi
+if ! tap_display0_center_text "oss_licenses_1_0x" "Open Source Licenses" "oss_viewer" "scroll"; then
+  echo "FAIL: §4 'Open Source Licenses' button not found/tappable (1.0x) on Display 0" >&2
+  exit 1
+fi
 sleep 1
 capture_display0_png "$OUT_DIR/screenshots/03_display0_oss_licenses.png"
-tap_display0_ui "Done" "any"
+if ! tap_display0_center_text "oss_done_1_0x" "Done" "gone"; then
+  echo "FAIL: §4 OSS viewer 'Done' button not found/tappable (1.0x) on Display 0" >&2
+  exit 1
+fi
 
 
 # Verify Settings -> OSS Licenses dialog scrolling & pinned 48dp Done button under 1.3x font scale
 adb -s "$PHONE" shell "settings put system font_scale 1.3"
 sleep 1
-tap_display0_ui "More actions" "top"
-tap_display0_ui "Settings" "any"
-scroll_and_tap_display0 "Open Source Licenses" "any"
+if ! tap_display0_ui "More actions" "top"; then
+  echo "FAIL: §4 'More actions' overflow button not found/tappable (1.3x) on Display 0" >&2
+  exit 1
+fi
+if ! tap_display0_center_text "settings_entry_1_3x" "Settings" "settings_dialog"; then
+  echo "INFO: §4 Settings entry (1.3x) retry: re-tapping 'More actions' overflow button" >&2
+  if ! tap_display0_ui "More actions" "top"; then
+    echo "FAIL: §4 'More actions' overflow button not found/tappable (1.3x retry)" >&2
+    exit 1
+  fi
+  if ! tap_display0_center_text "settings_entry_1_3x_retry" "Settings" "settings_dialog"; then
+    echo "FAIL: §4 Settings entry (1.3x overflow item centre-tap) failed on Display 0" >&2
+    exit 1
+  fi
+fi
+if ! tap_display0_center_text "oss_licenses_1_3x" "Open Source Licenses" "oss_viewer" "scroll"; then
+  echo "FAIL: §4 'Open Source Licenses' button not found/tappable (1.3x) on Display 0" >&2
+  exit 1
+fi
 sleep 1
 capture_display0_png "$OUT_DIR/screenshots/04_display0_oss_licenses_13x.png"
-tap_display0_ui "Done" "any"
+if ! tap_display0_center_text "oss_done_1_3x" "Done" "gone"; then
+  echo "FAIL: §4 OSS viewer 'Done' button not found/tappable (1.3x) on Display 0" >&2
+  exit 1
+fi
 adb -s "$PHONE" shell "settings put system font_scale 1.0"
 sleep 1
 
@@ -1191,18 +1403,56 @@ ORIG_USER_ROT="$(adb -s "$PHONE" shell settings get system user_rotation 2>/dev/
 ROTATION_MODIFIED=1
 adb -s "$PHONE" shell "settings put system accelerometer_rotation 0 && settings put system user_rotation 1"
 sleep 1
-if find_display0_node "More actions" "top" >/dev/null 2>&1; then
-  tap_display0_ui "More actions" "top"
-  tap_display0_ui "Settings" "any"
+# Compact-landscape entry (measured on SM-M366B, 832dp wide): no direct
+# Settings gear (StudioTopBar showSettings needs >=840dp) and the "More
+# actions" icon node is only 44px tall in the 32dp landscape bar
+# ([1773,191][1829,235]), so a find_display0_node "More actions" "top" probe
+# always fails the global 48px filter and the old else-branch gear tap could
+# never succeed. Probe/tap the overflow button by content-desc centre
+# (desc_top, local h>=20 bypass); only on >=840dp-wide displays does the
+# direct gear exist, handled fail-closed in the else branch.
+if tap_display0_center_text "more_actions_landscape_probe" "More actions" "none" "none" "check" "desc_top" >/dev/null 2>&1; then
+  if ! tap_display0_center_text "more_actions_landscape" "More actions" "none" "none" "tap" "desc_top"; then
+    echo "FAIL: §4 'More actions' overflow button not found/tappable (compact landscape)" >&2
+    exit 1
+  fi
+  if ! tap_display0_center_text "settings_entry_landscape" "Settings" "settings_dialog"; then
+    echo "INFO: §4 Settings entry (compact landscape) retry: re-tapping 'More actions' overflow button" >&2
+    if ! tap_display0_center_text "more_actions_landscape_retry" "More actions" "none" "none" "tap" "desc_top"; then
+      echo "FAIL: §4 'More actions' overflow button not found/tappable (compact landscape retry)" >&2
+      exit 1
+    fi
+    if ! tap_display0_center_text "settings_entry_landscape_retry" "Settings" "settings_dialog"; then
+      echo "FAIL: §4 Settings entry (compact landscape overflow item centre-tap) failed on Display 0" >&2
+      exit 1
+    fi
+  fi
 else
-  tap_display0_ui "Settings" "top"
+  # Direct top-bar Settings gear (content-desc "Settings" icon node, >=48px):
+  # the global finder applies here; verify the dialog opened fail-closed.
+  if ! tap_display0_ui "Settings" "top"; then
+    echo "FAIL: §4 direct top-bar 'Settings' gear not found/tappable (compact landscape, no overflow button)" >&2
+    exit 1
+  fi
+  if ! tap_display0_center_text "settings_dialog_landscape_gear" "Project settings" "none" "none" "check"; then
+    echo "FAIL: §4 Settings dialog ('Project settings') did not open after compact-landscape gear tap on Display 0" >&2
+    exit 1
+  fi
 fi
-scroll_and_tap_display0 "Open Source Licenses" "any"
+if ! tap_display0_center_text "oss_licenses_landscape" "Open Source Licenses" "oss_viewer" "scroll"; then
+  echo "FAIL: §4 'Open Source Licenses' button not found/tappable (compact landscape) on Display 0" >&2
+  exit 1
+fi
 sleep 1
-find_display0_node "Done" "any" >/dev/null \
-  || { echo "FAIL: Pinned 'Done' button not visible/tappable in compact-landscape OSS Licenses dialog" >&2; exit 1; }
+if ! tap_display0_center_text "oss_done_landscape_check" "Done" "none" "none" "check"; then
+  echo "FAIL: §4 Pinned 'Done' button not visible/tappable in compact-landscape OSS Licenses dialog" >&2
+  exit 1
+fi
 capture_display0_png "$OUT_DIR/screenshots/04b_display0_oss_licenses_landscape.png"
-tap_display0_ui "Done" "any"
+if ! tap_display0_center_text "oss_done_landscape" "Done" "gone"; then
+  echo "FAIL: §4 OSS viewer 'Done' button not found/tappable (compact landscape) on Display 0" >&2
+  exit 1
+fi
 adb -s "$PHONE" shell "settings put system user_rotation $ORIG_USER_ROT && settings put system accelerometer_rotation $ORIG_ACCEL_ROT"
 ROTATION_MODIFIED=0
 sleep 1
