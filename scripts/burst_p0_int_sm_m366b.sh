@@ -1521,13 +1521,23 @@ adb -s "$PHONE" logcat -d -s KinetixWorkflow:V > "$OUT_DIR/a7_checks/a7_text_wor
 
 
 # A7.2: Open Preset Manager in portrait (no landscape rotation), assert "Share / Import Card" clears gesture-nav bar, and tap it directly
-if find_node_bounds "Presets" "any" "0" >/dev/null 2>&1; then
-  tap_display0_ui "Presets" "any" "0"
-else
-  tap_display0_ui "FX" "bottom" "0"
-  sleep 0.8
-  tap_display0_ui "Presets" "any" "1"
-fi
+# "Presets" is a content-desc-only icon in StudioTopBar's horizontally
+# scrollable Row (COMPACT_PORTRAIT): at scroll 0 it sits beyond the right
+# edge, so find_node_bounds rejects its bounds. There is NO Presets entry
+# inside the FX sheet. Scroll the top bar left until it is on-screen.
+A7_SZ="$(get_display0_size)"; A7_SW="${A7_SZ%x*}"
+A7_ANCHOR_XY="$(find_node_bounds "Kinetix3D" "any" "0" 2>/dev/null || true)"
+test -n "$A7_ANCHOR_XY" || { echo "FAIL: A7.2 cannot locate visible top-bar anchor ('Kinetix3D') to scroll 'Presets' into view" >&2; exit 1; }
+A7_TOP_Y="${A7_ANCHOR_XY#* }"
+A7_PRESETS_XY=""
+for _ in 1 2 3 4 5; do
+  if A7_PRESETS_XY="$(find_node_bounds "Presets" "any" "0" 2>/dev/null || true)" && [ -n "$A7_PRESETS_XY" ]; then break; fi
+  adb -s "$PHONE" shell input -d 0 swipe $((A7_SW * 85 / 100)) "$A7_TOP_Y" $((A7_SW * 20 / 100)) "$A7_TOP_Y" 250
+  sleep 0.5
+done
+test -n "$A7_PRESETS_XY" || { echo "FAIL: A7.2 'Presets' top-bar icon still off-screen after horizontal top-bar scroll" >&2; exit 1; }
+# shellcheck disable=SC2086
+adb -s "$PHONE" shell input -d 0 tap $A7_PRESETS_XY
 sleep 1.0
 A7_SHARE_XY="$(find_node_bounds "Share / Import Card" "any" "0")"
 test -n "$A7_SHARE_XY" || { echo "FAIL: A7.2 'Share / Import Card' button not found or clipped in portrait Preset Manager" >&2; exit 1; }
@@ -1600,6 +1610,23 @@ adb -s "$PHONE" shell am start -W -n "$ACTIVITY" \
   --es kinetix_import_path "$MEDIA_DIR/v1_base.mp4" \
   --ez kinetix_autoplay true >/dev/null
 sleep 2
+# Deterministic playback engagement via UI dump (autoplay extra is
+# fire-and-forget): "Pause" content-desc => already playing; "Play" => tap.
+# Must complete BEFORE logcat -c so toggle recomposition is outside the
+# KinetixRecomp==0 window.
+if find_node_bounds "Pause" "any" "0" >/dev/null 2>&1; then
+  :
+elif C_PLAY_XY="$(find_node_bounds "Play" "any" "0" 2>/dev/null || true)" && [ -n "$C_PLAY_XY" ]; then
+  # shellcheck disable=SC2086
+  adb -s "$PHONE" shell input -d 0 tap $C_PLAY_XY
+else
+  echo "FAIL: Scenario C neither 'Pause' (playing) nor 'Play' transport node found" >&2; exit 1
+fi
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  if find_node_bounds "Pause" "any" "0" >/dev/null 2>&1; then break; fi
+  sleep 0.5
+done
+find_node_bounds "Pause" "any" "0" >/dev/null 2>&1 || { echo "FAIL: Scenario C playback did not engage ('Pause' node never appeared)" >&2; exit 1; }
 adb -s "$PHONE" logcat -c
 sleep 6
 adb -s "$PHONE" logcat -d -s \
