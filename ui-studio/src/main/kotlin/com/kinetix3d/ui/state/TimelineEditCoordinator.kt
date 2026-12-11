@@ -42,6 +42,19 @@ class TimelineEditCoordinator(
 ) {
     val demoStateState = mutableStateOf(initialProject)
 
+    /** Holder-creation state identity; cold-start restore must not clobber edits made after it. */
+    val creationState: ProjectState = initialProject
+
+    /**
+     * True once demoState has been replaced since holder creation by any path
+     * (applyEdit, direct setter, proxy completion). The async store restore
+     * checks this so a slow load cannot silently wipe early edits/imports
+     * (device-proven: burst Launch1 V1 import wiped by a late Loaded restore,
+     * leaving only the silent V2 clip for export).
+     */
+    val hasMovedBeyondCreationState: Boolean
+        get() = demoStateState.value !== creationState
+
     /** Convenience accessor over [demoStateState]. */
     var demoState: ProjectState
         get() = demoStateState.value

@@ -46,6 +46,21 @@ class StudioCoordinatorsTest {
     }
 
     @Test
+    fun `creation state identity tracks edits for the cold-start restore guard`() {
+        val coordinator = TimelineEditCoordinator(demoProjectState())
+        assertFalse(coordinator.hasMovedBeyondCreationState)
+        coordinator.applyEdit(coordinator.demoState.copy(projectId = "edited"))
+        assertTrue(coordinator.hasMovedBeyondCreationState)
+    }
+
+    @Test
+    fun `direct demoState assignment also counts as moved beyond creation`() {
+        val coordinator = TimelineEditCoordinator(demoProjectState())
+        coordinator.demoState = coordinator.demoState.copy(projectId = "direct")
+        assertTrue(coordinator.hasMovedBeyondCreationState)
+    }
+
+    @Test
     fun `rebindV1ClipForAsset binds V1 clips to the asset`() {
         val coordinator = TimelineEditCoordinator(demoProjectState())
         val asset =

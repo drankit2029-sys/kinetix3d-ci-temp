@@ -120,7 +120,16 @@ class ExportCoordinator {
 
             is LoadResult.Loaded -> {
                 val recovered = kotlin.runCatching { store.recover(result.state) }.getOrDefault(result.state)
-                timeline.demoState = recovered
+                // Device-proven race: this load suspends on IO while the debug
+                // automation / first user edits apply to demoState; assigning
+                // the recovered state unconditionally afterwards silently
+                // wiped those early edits (burst exports then mixed only the
+                // silent V2 clip). Apply the restore only when nothing has
+                // replaced demoState since holder creation.
+                val applyRecovered = !timeline.hasMovedBeyondCreationState
+                if (applyRecovered) {
+                    timeline.demoState = recovered
+                }
                 val hydrated =
                     kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                         recovered.mediaPool.values
@@ -132,7 +141,11 @@ class ExportCoordinator {
                 if (hydrated.isNotEmpty()) {
                     media.proxyBySourceState.value = media.proxyBySourceState.value + hydrated
                 }
-                "restored ${recovered.projectId}"
+                if (applyRecovered) {
+                    "restored ${recovered.projectId}"
+                } else {
+                    "restore skipped (early edits already applied)"
+                }
             }
         }
 }
