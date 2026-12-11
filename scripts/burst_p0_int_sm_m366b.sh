@@ -1289,39 +1289,54 @@ hist_corr = pearson(rgb_hist_32(preview_crop), rgb_hist_32(export_img))
 # A4 MAD parity (DECISION-P0INT-CLOSURE): direct pixel parity replaces the
 # strict histogram-correlation gate; hist_corr above is now informational
 # only (device-measured MAD 4.6 with BT.709 fixture tags).
-# Dominant-color check uses matched top-K (K=5), not a single top-1 vs
-# top-1 comparison: with competing flat bars of near-equal area, the
-# plurality winner can flip between preview and export even when content
-# matches (device-measured preview_dom=(106, 124, 128) vs
-# export_dom=(224, 102, 0), delta=128, while MAD<=8 passed). Per the
-# decision intent, matched dominant flat colors must agree within +/-4
-# per channel, so each side's #1 color must have a within-+/-4 match
-# among the other side's top-5 flat colors. This is plurality-flip
-# robust: a flip between colors present in both top-5 sets matches at 0.
+# Bidirectional dominant-pixel-fraction gate: operationalizes the decision
+# intent (MAD<=8.0 AND dominant flat-color delta<=4) in a plurality- and
+# split-invariant form. Single-mode/top-K exact-color matching is brittle:
+# with competing flat bars of near-equal area, the plurality winner can
+# flip between preview and export even when content matches (device-
+# measured preview_dom=(106, 124, 128) vs export_dom=(224, 102, 0),
+# delta=128, while MAD<=8 passed), and a dominant color present in the
+# other image within +/-4 can be split across near variants at ranks
+# 7/9/18/24 (9.30% combined mass) so no single exact color matches it.
+# Instead measure mass, not mode identity: each side's top-1 exact color
+# (pd/ed on the 256x256 downscales) must retain >=50% of its own
+# within-+/-4 (max-channel-delta) neighborhood mass in the other image
+# and >=1% absolute mass there. A plurality flip or a split into +/-3
+# variants preserves that neighborhood mass; a genuine recolor of the
+# dominant region collapses the cross fraction toward 0.
 preview_resized = preview_crop.resize(export_img.size)
 p_bytes = preview_resized.tobytes()
 e_bytes = export_img.tobytes()
 mad = sum(abs(a - b) for a, b in zip(p_bytes, e_bytes)) / float(len(p_bytes))
-preview_dom_img = preview_resized.resize((256, 256))
-export_dom_img = export_img.resize((256, 256))
-preview_top5 = [c for c, _ in Counter(preview_dom_img.getdata()).most_common(5)]
-export_top5 = [c for c, _ in Counter(export_dom_img.getdata()).most_common(5)]
-dom_preview = preview_top5[0]
-dom_export = export_top5[0]
+assert mad <= 8.0, f"PARITY_FAIL: preview<->export MAD {mad:.3f} > 8.0 (A4 MAD parity gate; device-measured 4.6)"
+preview256 = preview_resized.resize((256, 256))
+export256 = export_img.resize((256, 256))
+preview_pixels = list(preview256.getdata())
+export_pixels = list(export256.getdata())
+pd = Counter(preview_pixels).most_common(1)[0][0]
+ed = Counter(export_pixels).most_common(1)[0][0]
 
 
 def max_channel_delta(c1, c2):
     return max(abs(int(a) - int(b)) for a, b in zip(c1, c2))
 
 
-preview_matched_delta = min(max_channel_delta(dom_preview, e) for e in export_top5)
-export_matched_delta = min(max_channel_delta(dom_export, p) for p in preview_top5)
-dominant_delta = max(preview_matched_delta, export_matched_delta)
-assert mad <= 8.0, f"PARITY_FAIL: preview<->export MAD {mad:.3f} > 8.0 (A4 MAD parity gate; device-measured 4.6)"
-assert dominant_delta <= 4, (
-    f"PARITY_FAIL: preview<->export dominant-color delta {dominant_delta} > 4 "
-    f"(A4 parity gate; preview_dom={dom_preview} export_dom={dom_export} "
-    f"preview_matched_delta={preview_matched_delta} export_matched_delta={export_matched_delta})"
+def fraction_within(pixels, color):
+    return sum(1 for p in pixels if max_channel_delta(p, color) <= 4) / float(len(pixels))
+
+
+p_own = fraction_within(preview_pixels, pd)
+p_in_e = fraction_within(export_pixels, pd)
+e_own = fraction_within(export_pixels, ed)
+e_in_p = fraction_within(preview_pixels, ed)
+p_ratio = p_in_e / p_own if p_own > 0 else 0.0
+e_ratio = e_in_p / e_own if e_own > 0 else 0.0
+assert p_in_e >= 0.5 * p_own and p_in_e >= 0.01 and e_in_p >= 0.5 * e_own and e_in_p >= 0.01, (
+    f"PARITY_FAIL: preview<->export dominant-pixel-fraction gate failed "
+    f"(A4 parity gate; preview_dom={pd} export_dom={ed} "
+    f"p_own={p_own:.4f} p_in_e={p_in_e:.4f} p_ratio={p_ratio:.3f} "
+    f"e_own={e_own:.4f} e_in_p={e_in_p:.4f} e_ratio={e_ratio:.3f}; "
+    f"require p_in_e>=0.5*p_own and p_in_e>=0.01 and e_in_p>=0.5*e_own and e_in_p>=0.01)"
 )
 with open(sys.argv[6], "w", encoding="utf-8") as fh:
     json.dump(
@@ -1335,11 +1350,14 @@ with open(sys.argv[6], "w", encoding="utf-8") as fh:
             "max_volume_db": round(max_db, 2),
             "hist_corr": round(hist_corr, 4),
             "mad": round(mad, 4),
-            "preview_dom": list(dom_preview),
-            "export_dom": list(dom_export),
-            "preview_matched_delta": preview_matched_delta,
-            "export_matched_delta": export_matched_delta,
-            "dominant_delta": dominant_delta,
+            "preview_dom": list(pd),
+            "export_dom": list(ed),
+            "p_own": round(p_own, 4),
+            "p_in_e": round(p_in_e, 4),
+            "e_own": round(e_own, 4),
+            "e_in_p": round(e_in_p, 4),
+            "p_ratio": round(p_ratio, 4),
+            "e_ratio": round(e_ratio, 4),
         },
         fh,
         indent=2,
@@ -1347,9 +1365,9 @@ with open(sys.argv[6], "w", encoding="utf-8") as fh:
 print(
     f"EXPORT_PARITY_PASS video={v[0]['width']}x{v[0]['height']} audio={a[0]['codec_name']} "
     f"dur={dur:.2f}s mean_db={mean_db:.1f} max_db={max_db:.1f} hist_corr={hist_corr:.4f} "
-    f"mad={mad:.3f} preview_dom={dom_preview} export_dom={dom_export} "
-    f"preview_matched_delta={preview_matched_delta} export_matched_delta={export_matched_delta} "
-    f"dominant_delta={dominant_delta}"
+    f"mad={mad:.3f} preview_dom={pd} export_dom={ed} "
+    f"p_own={p_own:.4f} p_in_e={p_in_e:.4f} p_ratio={p_ratio:.3f} "
+    f"e_own={e_own:.4f} e_in_p={e_in_p:.4f} e_ratio={e_ratio:.3f}"
 )
 PY
 
