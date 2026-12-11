@@ -279,7 +279,10 @@ class TimelineGestureAndPortraitUiTest {
         // left edge on a 768px-wide window and the drag never reached the canvas.
         var canvasBounds = awaitCanvasBounds()
         // emptyProjectState() fixture has V1+A1, so the canvas is 2 track rows tall.
-        val trackCount = coordinator.demoState.activeComposition().tracks.size
+        val trackCount =
+            coordinator.demoState
+                .activeComposition()
+                .tracks.size
         var pxPerDp = canvasPxPerDp(canvasBounds, trackCount)
         var centerY = 22f * pxPerDp
         // Tap clip center to select.
@@ -375,7 +378,12 @@ class TimelineGestureAndPortraitUiTest {
         canvas.assertIsDisplayed()
         // Same bounds-derived px-per-dp as the trim test (44.dp rows x track count).
         val pxPerDp =
-            canvasPxPerDp(awaitCanvasBounds(), coordinator.demoState.activeComposition().tracks.size)
+            canvasPxPerDp(
+                awaitCanvasBounds(),
+                coordinator.demoState
+                    .activeComposition()
+                    .tracks.size,
+            )
         val centerY = 22f * pxPerDp
         // Clip1 center: clip spans 0..216dp (3s * 72dp/s); center 108dp.
         canvas.performTouchInput {
