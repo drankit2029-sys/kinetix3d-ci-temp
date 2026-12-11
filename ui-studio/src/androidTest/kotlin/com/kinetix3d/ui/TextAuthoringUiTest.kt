@@ -5,11 +5,13 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
-import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextReplacement
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.kinetix3d.model.TextClipPayload
@@ -26,6 +28,40 @@ import org.junit.runner.RunWith
 class TextAuthoringUiTest {
     @get:Rule
     val composeRule = createAndroidComposeRule<ComponentActivity>()
+
+    // Word sits under the horizontal Range bar, so performScrollTo() on the chip
+    // scrolls that bar, not this Column. Scroll the tallest (vertical) scrollable
+    // ancestor directly by its own height until the chip is displayed.
+    private fun scrollVerticalAncestorToWord() {
+        repeat(10) {
+            try {
+                composeRule.onNodeWithText("Word").assertIsDisplayed()
+                return
+            } catch (e: AssertionError) {
+                val scrollables =
+                    composeRule
+                        .onAllNodes(hasScrollAction())
+                        .fetchSemanticsNodes(atLeastOneRootRequired = false)
+                var targetIndex = -1
+                var tallestHeight = -1f
+                scrollables.forEachIndexed { index, node ->
+                    val height = node.boundsInRoot.height
+                    if (height > tallestHeight) {
+                        tallestHeight = height
+                        targetIndex = index
+                    }
+                }
+                assertTrue("no scrollable ancestor found", targetIndex >= 0)
+                composeRule.onAllNodes(hasScrollAction())[targetIndex].performSemanticsAction(
+                    SemanticsActions.ScrollBy,
+                ) { scrollBy ->
+                    scrollBy(0f, tallestHeight)
+                }
+                composeRule.waitForIdle()
+            }
+        }
+        composeRule.onNodeWithText("Word").assertIsDisplayed()
+    }
 
     @Test
     fun addTextCreatesPayloadOnUpperTrackAndWordModeApplies() {
@@ -80,8 +116,7 @@ class TextAuthoringUiTest {
         }
 
         composeRule.waitForIdle()
-        composeRule.onNodeWithText("Word").performScrollTo()
-        composeRule.waitForIdle()
+        scrollVerticalAncestorToWord()
         composeRule.onNodeWithText("Word").assertIsDisplayed()
         composeRule.onNodeWithText("Word").performClick()
         composeRule.waitForIdle()
