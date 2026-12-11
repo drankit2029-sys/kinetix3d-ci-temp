@@ -35,9 +35,25 @@ class KinetixRenderView
         attrs: AttributeSet? = null,
     ) : SurfaceView(context, attrs),
         SurfaceHolder.Callback {
-        private val renderThread = RenderThread(File(context.applicationInfo.dataDir, "files"))
+        private val appContext = context.applicationContext
+
+        // TASK-011A contract: applicationInfo.dataDir keeps StrictMode disk I/O
+        // off the main thread (never context.filesDir on cold start).
+        private val renderThread =
+            RenderThread(
+                filesDir = File(context.applicationInfo.dataDir, "files"),
+                proxyCacheDirProvider = {
+                    File(appContext.getExternalFilesDir(null) ?: appContext.filesDir, "proxies")
+                },
+            )
         private var profile = DeviceCapabilityProfile.tier2Default()
+
+        @Volatile
         private var quirks = GpuCodecQuirks()
+
+        /** Latest applied GPU/codec quirks (export service reads this off the UI thread). */
+        val currentQuirks: GpuCodecQuirks get() = quirks
+
         private var projectState: ProjectState? = null
         private var projectGraph: NodeGraph? = null
         private var playheadUs = 0L

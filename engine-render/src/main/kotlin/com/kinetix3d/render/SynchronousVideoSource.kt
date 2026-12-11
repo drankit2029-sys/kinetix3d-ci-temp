@@ -9,15 +9,19 @@ package com.kinetix3d.render
 
 import android.graphics.SurfaceTexture
 import android.media.MediaCodec
+import android.media.MediaCodecList
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.opengl.GLES11Ext
 import android.opengl.GLES20
+import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.util.Log
 import android.view.Surface
 import com.kinetix3d.media.DecoderPool
+import com.kinetix3d.media.PtsIndexRepository
+import com.kinetix3d.model.GpuCodecQuirks
 import java.io.File
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -25,6 +29,8 @@ import java.util.concurrent.TimeUnit
 class SynchronousVideoSource(
     private val path: String,
     private val decoderPool: DecoderPool? = null,
+    private val quirks: GpuCodecQuirks = GpuCodecQuirks(),
+    private val ptsIndexRepository: PtsIndexRepository? = null,
 ) : SourceTexture {
     override var textureId = 0
         private set
@@ -39,6 +45,20 @@ class SynchronousVideoSource(
     override val sourceWidth: Int get() = latchedSourceWidth
 
     override val sourceHeight: Int get() = latchedSourceHeight
+
+    /** Active HDR tone-mapping mode (0=SDR, 1=HLG, 2=PQ), latched from the decoder. */
+    @Volatile
+    private var activeHdrMode = HdrToneMapPolicy.HDR_MODE_SDR
+
+    override val hdrMode: Int get() = activeHdrMode
+
+    /** Whether the active decoder config actually requested OS SDR transfer. */
+    @Volatile
+    private var requestedSdrTransfer = false
+
+    /** Input track color transfer (null when unspecified). */
+    @Volatile
+    private var inputColorTransfer: Int? = null
 
     override val isExternal: Boolean = true
 
@@ -117,6 +137,12 @@ class SynchronousVideoSource(
             val outputSurface = Surface(st)
             surface = outputSurface
             val mime = format.getString(MediaFormat.KEY_MIME) ?: return false
+            val inputColorTransfer =
+                if (format.containsKey(MediaFormat.KEY_COLOR_TRANSFER)) {
+                    format.getInteger(MediaFormat.KEY_COLOR_TRANSFER)
+                } else {
+                    null
+                }
             if (decoderPool != null) {
                 lease = decoderPool.acquire(path)
                 if (lease == null) {
@@ -127,11 +153,22 @@ class SynchronousVideoSource(
                     return false
                 }
             }
-            val decoder = MediaCodec.createDecoderByType(mime)
+            ptsIndexRepository?.lookupOrScheduleBuild(path)
+            val configured = createConfiguredDecoder(mime, format, outputSurface)
+            if (configured == null) {
+                mediaExtractor.release()
+                outputSurface.release()
+                st.release()
+                lease?.let { decoderPool?.release(it) }
+                lease = null
+                return false
+            }
+            val (decoder, requestedSdrTransfer) = configured
+            this.requestedSdrTransfer = requestedSdrTransfer
+            this.inputColorTransfer = inputColorTransfer
+            refreshActiveHdrMode(decoder)
             extractor = mediaExtractor
             codec = decoder
-            decoder.configure(format, outputSurface, null, 0)
-            decoder.start()
             true
         } catch (throwable: Throwable) {
             Log.w(TAG, "Synchronous source init failed for $path", throwable)
@@ -160,7 +197,8 @@ class SynchronousVideoSource(
         }
         try {
             if (currentPtsUs < 0L || targetUs < currentPtsUs || targetUs - currentPtsUs > SEEK_THRESHOLD_US) {
-                mediaExtractor.seekTo(targetUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+                val seekAnchorUs = ptsIndexRepository?.resolveSeekSyncPtsUs(path, targetUs) ?: targetUs
+                mediaExtractor.seekTo(seekAnchorUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
                 decoder.flush()
                 inputDone = false
                 outputDone = false
@@ -206,7 +244,7 @@ class SynchronousVideoSource(
                     }
 
                     outputIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                        Unit
+                        refreshActiveHdrMode(decoder)
                     }
 
                     outputIndex == MediaCodec.INFO_TRY_AGAIN_LATER -> {
@@ -253,6 +291,96 @@ class SynchronousVideoSource(
             GLES20.glDeleteTextures(1, intArrayOf(textureId), 0)
             textureId = 0
         }
+    }
+
+    /**
+     * TASK-011B §4.2: OEM/HDR-resilient configure loop mirroring
+     * [MediaCodecSource]. Attempt order comes from [DecoderFallbackPolicy]
+     * (SDR transfer on API 31+ unless a quirk forces GLSL tone-mapping).
+     * Returns the started decoder plus whether the SDR transfer request was
+     * applied, or null when every strategy failed.
+     */
+    private fun createConfiguredDecoder(
+        mime: String,
+        format: MediaFormat,
+        outputSurface: Surface,
+    ): Pair<MediaCodec, Boolean>? {
+        var lastFailure: Throwable? = null
+        for (attempt in DecoderFallbackPolicy.attemptSequence(Build.VERSION.SDK_INT, quirks.forceSdrToneMap)) {
+            var decoder: MediaCodec? = null
+            var requestedSdrTransfer = false
+            try {
+                decoder =
+                    when (attempt) {
+                        DecoderConfigureAttempt.HARDWARE_SDR_TRANSFER -> {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                                format.setInteger(
+                                    MediaFormat.KEY_COLOR_TRANSFER_REQUEST,
+                                    MediaFormat.COLOR_TRANSFER_SDR_VIDEO,
+                                )
+                            }
+                            requestedSdrTransfer = true
+                            MediaCodec.createDecoderByType(mime)
+                        }
+
+                        DecoderConfigureAttempt.HARDWARE_PLAIN -> {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                                format.removeKey(MediaFormat.KEY_COLOR_TRANSFER_REQUEST)
+                            }
+                            MediaCodec.createDecoderByType(mime)
+                        }
+
+                        DecoderConfigureAttempt.SOFTWARE -> {
+                            val softwareName = findSoftwareDecoderName(mime)
+                            if (softwareName == null) {
+                                Log.w(TAG, "no software decoder available for $mime")
+                                null
+                            } else {
+                                MediaCodec.createByCodecName(softwareName)
+                            }
+                        }
+                    }
+                if (decoder == null) continue
+                decoder.configure(format, outputSurface, null, 0)
+                decoder.start()
+                Log.d(TAG, "decoder configured attempt=$attempt mime=$mime codec=${decoder.name}")
+                return decoder to requestedSdrTransfer
+            } catch (t: Throwable) {
+                lastFailure = t
+                Log.w(TAG, "decoder configure attempt=$attempt failed for $mime", t)
+                runCatching { decoder?.release() }
+            }
+        }
+        Log.e(TAG, "all decoder configure attempts failed for $mime", lastFailure)
+        return null
+    }
+
+    private fun findSoftwareDecoderName(mime: String): String? =
+        runCatching {
+            MediaCodecList(MediaCodecList.REGULAR_CODECS)
+                .codecInfos
+                .firstOrNull { info ->
+                    DecoderFallbackPolicy.isSoftwareCodecCandidate(
+                        codecName = info.name,
+                        isEncoder = info.isEncoder,
+                        supportedTypes = info.supportedTypes.toList(),
+                        mime = mime,
+                    )
+                }?.name
+        }.getOrNull()
+
+    /** Re-resolves [activeHdrMode] from the decoder's current output format (zero double tone-mapping). */
+    private fun refreshActiveHdrMode(decoder: MediaCodec) {
+        val outputColorTransfer =
+            runCatching { decoder.outputFormat.getInteger(MediaFormat.KEY_COLOR_TRANSFER) }.getOrNull()
+        activeHdrMode =
+            HdrToneMapPolicy.resolveHdrMode(
+                sdkInt = Build.VERSION.SDK_INT,
+                requestedSdrTransfer = this.requestedSdrTransfer,
+                outputColorTransfer = outputColorTransfer,
+                inputColorTransfer = inputColorTransfer,
+                forceSdrToneMapQuirk = quirks.forceSdrToneMap,
+            )
     }
 
     private fun configureTexture(texture: Int) {

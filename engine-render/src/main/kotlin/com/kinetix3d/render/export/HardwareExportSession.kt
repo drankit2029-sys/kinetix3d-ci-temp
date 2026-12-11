@@ -23,9 +23,11 @@ import android.view.Surface
 import com.kinetix3d.media.AudioClipSource
 import com.kinetix3d.media.DecoderPool
 import com.kinetix3d.media.OfflineAudioMixer
+import com.kinetix3d.media.PtsIndexRepository
 import com.kinetix3d.media.TimelineAudioMixPlan
 import com.kinetix3d.model.CompSettings
 import com.kinetix3d.model.DeviceCapabilityProfile
+import com.kinetix3d.model.GpuCodecQuirks
 import com.kinetix3d.model.HardwareTier
 import com.kinetix3d.model.NodeGraph
 import com.kinetix3d.model.ProjectState
@@ -84,6 +86,8 @@ class HardwareExportSession(
     private val rateControl: RateControlMode = RateControlMode.VBR,
     private val projectState: ProjectState? = null,
     private val mixPlan: TimelineAudioMixPlan? = null,
+    private val quirks: GpuCodecQuirks = GpuCodecQuirks(),
+    private val ptsIndexRepository: PtsIndexRepository? = null,
 ) {
     /** Single reused direct PCM buffer for AAC feeding (TASK-P0D §3.2). */
     private val audioPcmBuffer: ByteBuffer =
@@ -171,11 +175,19 @@ class HardwareExportSession(
             egl.refreshGlVersion()
             val fboPool = ReferenceCountedFboPool(FboBudget.forProfile(profile).exportBudgetBytes)
             pool = fboPool
-            val videoSource = SynchronousVideoSource(sourcePath, decoderPool)
+            val videoSource = SynchronousVideoSource(sourcePath, decoderPool, quirks, ptsIndexRepository)
             source = videoSource
-            val overlay = overlayPath?.let { SynchronousVideoSource(it, decoderPool) }
+            val overlay = overlayPath?.let { SynchronousVideoSource(it, decoderPool, quirks, ptsIndexRepository) }
             overlaySource = overlay
-            val dag = DagRenderExecutor(fboPool, videoSource, overlay)
+            val dag =
+                DagRenderExecutor(
+                    pool = fboPool,
+                    source = videoSource,
+                    overlaySource = overlay,
+                    eglCore = egl,
+                    profile = profile,
+                    quirks = quirks,
+                )
             executor = dag
             check(dag.initialize()) { "DAG executor initialization failed" }
             val plan =
@@ -323,7 +335,7 @@ class HardwareExportSession(
             egl.refreshGlVersion()
             val fboPool = ReferenceCountedFboPool(FboBudget.forProfile(profile).exportBudgetBytes)
             pool = fboPool
-            val sequential = SequentialClipHandoff(decoderPool)
+            val sequential = SequentialClipHandoff(decoderPool, quirks, ptsIndexRepository)
             handoff = sequential
             // Two texture slots: primary + transition overlay.
             val primarySlot = sequential.slot(0)
@@ -337,8 +349,8 @@ class HardwareExportSession(
                             .any { it.schemaId == Stage3DAndSimSchemas.STAGE3D_ID }
                     } == true
             val exportStage3d =
-                if (needsStage3d) {
-                    Stage3DEngine(egl, profile).also { it.ensureCreated(width, height) }
+                if (needsStage3d && !quirks.disableFilament3d) {
+                    Stage3DEngine(egl, profile, quirks).also { it.ensureCreated(width, height) }
                 } else {
                     null
                 }
@@ -350,6 +362,7 @@ class HardwareExportSession(
                     overlaySource = secondarySlot,
                     eglCore = egl,
                     profile = profile,
+                    quirks = quirks,
                     injectedStage3dEngine = exportStage3d,
                 )
             executor = dag
@@ -866,7 +879,7 @@ class HardwareExportSession(
         val thread =
             Thread({
                 try {
-                    var fedFrames = 0
+                    var fedFrames = 0L
                     val plan = mixPlan
                     if (plan != null) {
                         // Shared StreamingMultiTrackMixer (preview-identical math, TASK-P0D §3.2).
@@ -898,16 +911,59 @@ class HardwareExportSession(
         return task
     }
 
+    /**
+     * Queue [pcm] into [encoder] in whole-frame chunks with one monotonic PTS
+     * per chunk. Shared by both audio feed paths, so 32-bit frame overflow,
+     * duplicate per-chunk PTS, unaligned PCM splits and input slot leaks are
+     * impossible. Returns the number of frames queued.
+     */
+    private fun queuePcmBuffer(
+        encoder: MediaCodec,
+        pcm: ByteBuffer,
+        channels: Int,
+        fedFrames: Long,
+        task: AudioEncodeTask,
+    ): Long {
+        val bytesPerFrame = channels * 2
+        var queued = 0
+        while (queued < pcm.limit()) {
+            if (task.isCancelled()) throw CancellationException("Export cancelled")
+            val index = encoder.dequeueInputBuffer(INPUT_TIMEOUT_US)
+            if (index >= 0) {
+                val input = encoder.getInputBuffer(index) ?: continue
+                input.clear()
+                val chunkFramesOffset = (queued / bytesPerFrame).toLong()
+                val chunkPtsUs = AacPriming.inputPtsUs(fedFrames + chunkFramesOffset, audioSampleRate)
+                val chunk = (minOf(input.remaining(), pcm.limit() - queued) / bytesPerFrame) * bytesPerFrame
+                if (chunk <= 0) {
+                    encoder.queueInputBuffer(index, 0, 0, chunkPtsUs, 0)
+                    break
+                }
+                val slice =
+                    pcm.duplicate().apply {
+                        position(queued)
+                        limit(queued + chunk)
+                    }
+                input.put(slice)
+                encoder.queueInputBuffer(index, 0, chunk, chunkPtsUs, 0)
+                queued += chunk
+            }
+        }
+        val writtenFrames = queued / bytesPerFrame
+        task.addFrames(writtenFrames)
+        return writtenFrames.toLong()
+    }
+
     /** Feed one interleaved stereo float block; returns frames consumed. */
     private fun feedAudioBlock(
         encoder: MediaCodec,
         block: FloatArray,
-        fedFrames: Int,
+        fedFrames: Long,
         task: AudioEncodeTask,
-    ): Int {
+    ): Long {
         val channels = audioChannels.coerceAtLeast(1)
         val frames = block.size / channels
-        if (frames == 0) return 0
+        if (frames == 0) return 0L
         val pcm =
             synchronized(audioPcmLock) {
                 val needed = frames * channels * 2
@@ -925,28 +981,7 @@ class HardwareExportSession(
                 buf.flip()
                 buf
             }
-
-        var queued = 0
-        val ptsUs = AacPriming.inputPtsUs(fedFrames, audioSampleRate)
-        while (queued < pcm.limit()) {
-            if (task.isCancelled()) throw CancellationException("Export cancelled")
-            val index = encoder.dequeueInputBuffer(INPUT_TIMEOUT_US)
-            if (index >= 0) {
-                val input = encoder.getInputBuffer(index) ?: continue
-                input.clear()
-                val chunk = minOf(input.remaining(), pcm.limit() - queued)
-                val slice =
-                    pcm.duplicate().apply {
-                        position(queued)
-                        limit(queued + chunk)
-                    }
-                input.put(slice)
-                encoder.queueInputBuffer(index, 0, chunk, ptsUs, 0)
-                queued += chunk
-            }
-        }
-        task.addFrames(frames)
-        return frames
+        return queuePcmBuffer(encoder, pcm, channels, fedFrames, task)
     }
 
     /** Feed pre-packed PCM16 LE bytes (from StreamingMultiTrackMixer) to the AAC encoder. */
@@ -955,12 +990,12 @@ class HardwareExportSession(
         bytes: ByteArray,
         offset: Int,
         length: Int,
-        fedFrames: Int,
+        fedFrames: Long,
         task: AudioEncodeTask,
-    ): Int {
+    ): Long {
         val channels = audioChannels.coerceAtLeast(1)
         val frames = length / (channels * 2)
-        if (frames == 0) return 0
+        if (frames == 0) return 0L
         val pcm =
             synchronized(audioPcmLock) {
                 val needed = length
@@ -975,27 +1010,7 @@ class HardwareExportSession(
                 buf.flip()
                 buf
             }
-        val ptsUs = AacPriming.inputPtsUs(fedFrames, audioSampleRate)
-        var queued = 0
-        while (queued < pcm.limit()) {
-            if (task.isCancelled()) throw CancellationException("Export cancelled")
-            val index = encoder.dequeueInputBuffer(INPUT_TIMEOUT_US)
-            if (index >= 0) {
-                val input = encoder.getInputBuffer(index) ?: continue
-                input.clear()
-                val chunk = minOf(input.remaining(), pcm.limit() - queued)
-                val slice =
-                    pcm.duplicate().apply {
-                        position(queued)
-                        limit(queued + chunk)
-                    }
-                input.put(slice)
-                encoder.queueInputBuffer(index, 0, chunk, ptsUs, 0)
-                queued += chunk
-            }
-        }
-        task.addFrames(frames)
-        return frames
+        return queuePcmBuffer(encoder, pcm, channels, fedFrames, task)
     }
 
     private fun queueAudioEos(encoder: MediaCodec) {
