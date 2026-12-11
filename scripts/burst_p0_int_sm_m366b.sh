@@ -1438,11 +1438,36 @@ capture_display0_png "$OUT_DIR/a7_checks/a7_clean_preview.png"
 adb -s "$PHONE" logcat -d -s KinetixWorkflow:V > "$OUT_DIR/a7_checks/a7_clean_workflow.log"
 
 
-# A7.1: Add Text2D clip via bottom dock "Add" -> "Add Text", dismiss Text inspector sheet, verify non-zero preview MAD after dismissal
+# A7.1: Add Text2D clip via bottom dock "Add" -> "Add Text", author a large title,
+# dismiss the Text inspector sheet, verify non-zero preview MAD after dismissal.
 tap_display0_ui "Add" "bottom" "0"
 sleep 0.8
 tap_display0_ui "Add Text" "any" "1"
 sleep 1.5
+# Author a large title so the persistence MAD is meaningful (a default 64 sp title
+# measures only ~2.3). Material3 slider thumbs ignore off-thumb swipes on this
+# device, so tap the Font Size track's right end (verified on-device).
+if find_node_bounds "Font Size" "any" "0" >/dev/null 2>&1; then
+  FONT_TAP="$(python3 - "$OUT_DIR/ui_dump.xml" "$(get_display0_size | cut -dx -f1)" << 'PY'
+import re, sys, xml.etree.ElementTree as ET
+
+tree = ET.parse(sys.argv[1])
+sw = int(sys.argv[2])
+for node in tree.iter("node"):
+    if (node.attrib.get("text") or "").strip() == "Font Size":
+        m = re.match(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", node.attrib.get("bounds", ""))
+        if m:
+            _, _, _, y2 = map(int, m.groups())
+            print(sw - 70, y2 + 90)
+            break
+PY
+)"
+  if [ -n "$FONT_TAP" ]; then
+    # shellcheck disable=SC2086
+    adb -s "$PHONE" shell input -d 0 tap $FONT_TAP
+    sleep 0.8
+  fi
+fi
 # Dismiss Text inspector sheet (tap Done/Close if mounted, otherwise KEYCODE_BACK) and verify overlay persists on main preview
 if find_node_bounds "Done" "any" "0" >/dev/null 2>&1; then
   tap_display0_ui "Done" "any" "0"
@@ -1452,6 +1477,9 @@ else
   adb -s "$PHONE" shell input -d 0 keyevent KEYCODE_BACK
 fi
 sleep 1.2
+# A BACK that leaves the app would make the MAD comparison meaningless; fail hard instead.
+A7_FG_AFTER="$(adb -s "$PHONE" shell "dumpsys activity activities 2>/dev/null | grep -E 'mResumedActivity|topResumedActivity|ResumedActivity'" 2>/dev/null | tr -d '\r' || true)"
+printf '%s\n' "$A7_FG_AFTER" | grep -q "$PKG" || { echo "FAIL: A7.1 dismissal sent $PKG to background; preview MAD would be meaningless" >&2; exit 1; }
 capture_display0_png "$OUT_DIR/a7_checks/a7_text_post_dismiss.png"
 adb -s "$PHONE" logcat -d -s KinetixWorkflow:V > "$OUT_DIR/a7_checks/a7_text_workflow.log"
 

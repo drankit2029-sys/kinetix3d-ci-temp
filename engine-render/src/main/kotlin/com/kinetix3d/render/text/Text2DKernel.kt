@@ -224,7 +224,7 @@ class Text2DKernel(
                 typeface = face
                 letterSpacing = source.letterSpacingEm
             }
-        val pxScale = fontSizePx / (height.toFloat() * 0.5f)
+        val pxScale = ndcScaleForHeight(height)
         val padPx = ceil(source.strokeWidthPx + source.shadowBlurPx * 2f).toInt() + 4
         val padNorm = padPx * pxScale
         val maxLineWidthPx = width * 0.86f
@@ -243,13 +243,10 @@ class Text2DKernel(
         lines.forEachIndexed { lineIndex, lineClusters ->
             val lineWidthPx = lineClusters.sumOf { paint.measureText(it.text).toDouble() }.toFloat()
             val lineWidthNorm = lineWidthPx * pxScale
-            var penX =
-                when (source.alignment) {
-                    TextAlignment.LEFT -> 0f
-                    TextAlignment.CENTER -> (2f - lineWidthNorm) / 2f
-                    TextAlignment.RIGHT -> 2f - lineWidthNorm
-                }
-            val lineTop = 1f - lineIndex * lineHeightNorm
+            var penX = alignedX(source.alignment, lineWidthNorm)
+            // Vertically center the text block; lineTop is measured top-down in [0,1].
+            val blockTop = centeredBlockTop(lines.size, lineHeightNorm)
+            val lineTop = blockTop + lineIndex * lineHeightNorm
             for (cluster in lineClusters) {
                 if (cluster.text == "\n") continue
                 val cpIndex =
@@ -260,7 +257,7 @@ class Text2DKernel(
                 val sizeW = advance * t.scale
                 val sizeH = fontSizePx * 1.4f * pxScale * t.scale
                 val x0 = penX + t.offsetX
-                val y0 = lineTop - sizeH + t.offsetY
+                val y0 = lineTop + t.offsetY
                 placed.add(PlacedGlyph(cluster.text, cluster.start, x0, y0, sizeW, sizeH, t))
                 minX = minOf(minX, x0)
                 maxX = maxOf(maxX, x0 + sizeW)
@@ -739,6 +736,30 @@ class Text2DKernel(
 
     companion object {
         private const val VERTEX_STRIDE = 5 // x,y,u,v,opacity
+
+        /**
+         * Pixel -> NDC scale for a [height]-px viewport. Glyph bitmaps are
+         * rasterized at their target pixel size, so this must not include the
+         * font size (the pre-A7.1 code double-applied it and drew off-screen).
+         */
+        internal fun ndcScaleForHeight(height: Int): Float = 2f / height.coerceAtLeast(1).toFloat()
+
+        /** Horizontal origin in [0,1] for [alignment] and a [lineWidthNorm] line. */
+        internal fun alignedX(
+            alignment: TextAlignment,
+            lineWidthNorm: Float,
+        ): Float =
+            when (alignment) {
+                TextAlignment.LEFT -> 0f
+                TextAlignment.CENTER -> (1f - lineWidthNorm) / 2f
+                TextAlignment.RIGHT -> 1f - lineWidthNorm
+            }
+
+        /** Top of a vertically centered text block in top-down [0,1] space. */
+        internal fun centeredBlockTop(
+            lineCount: Int,
+            lineHeightNorm: Float,
+        ): Float = (1f - lineCount * lineHeightNorm) / 2f
 
         /**
          * Resolve render params. The three TextSource-backed keys fall back to
