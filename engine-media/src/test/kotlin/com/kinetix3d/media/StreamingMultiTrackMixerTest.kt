@@ -47,13 +47,56 @@ class StreamingMultiTrackMixerTest {
         override val decoderState: ClipDecoderState,
         override val decoderFailure: Throwable? = null,
         override val isAtEndOfStream: Boolean = false,
+        private val probeHasAudioTrack: Boolean? = null,
+        private val probeMime: String? = null,
     ) : ClipBlockReader {
+        override val diagProbeHasAudioTrack: Boolean? get() = probeHasAudioTrack
+
+        override val diagProbeAudioMime: String? get() = probeMime
+
         override fun seekSourceUs(sourceUs: Long) = Unit
 
         override fun readStereo48k(
             out: FloatArray,
             maxFrames: Int,
         ): Int = 0
+
+        override fun close() = Unit
+    }
+
+    /**
+     * OPEN reader with a positive cached extractor probe that yields real
+     * frames at a constant [level] (0f = all-zero samples) and honestly
+     * reports its decoded-frame count and peak.
+     */
+    private class ReportingReader(
+        private val level: Float,
+    ) : ClipBlockReader {
+        override val decoderState: ClipDecoderState = ClipDecoderState.OPEN
+
+        override val diagProbeHasAudioTrack: Boolean = true
+
+        override val diagProbeAudioMime: String = "audio/mp4a-latm"
+
+        private var framesReturned = 0L
+
+        override val diagFramesReturned: Long get() = framesReturned
+
+        private var peak = 0f
+
+        override val diagPeak: Float get() = peak
+
+        override fun seekSourceUs(sourceUs: Long) = Unit
+
+        override fun readStereo48k(
+            out: FloatArray,
+            maxFrames: Int,
+        ): Int {
+            for (i in 0 until maxFrames * 2) out[i] = level
+            framesReturned += maxFrames
+            if (abs(level) > peak) peak = abs(level)
+            return maxFrames
+        }
 
         override fun close() = Unit
     }
@@ -353,6 +396,230 @@ class StreamingMultiTrackMixerTest {
                 block.all { it == 0f }
             },
             "legacy readers that never attempted keep old behavior",
+        )
+    }
+
+    @Test
+    fun `open reader delivering all zero samples throws in fail loud mode at clip end`() {
+        val plan =
+            TimelineAudioMixPlan(
+                tracks =
+                    listOf(
+                        track("A1", listOf(clip("a1", "A1").copy(timelineOutUs = 200_000L))),
+                    ),
+                master = MasterDspConfig(),
+            )
+        val mixer =
+            StreamingMultiTrackMixer(
+                plan,
+                readerFactory = { ReportingReader(0f) },
+                failOnDecoderOpenFailure = true,
+            )
+        val stepUs = StreamingMultiTrackMixer.BLOCK_FRAMES * 1_000_000L / StreamingMultiTrackMixer.SAMPLE_RATE_HZ
+        // Blocks inside the clip render decoded-but-zero frames; the guard
+        // judges the full clip window, so none of these may throw yet.
+        var blockStartUs = 0L
+        while (blockStartUs < 200_000L) {
+            mixer.renderBlock(blockStartUs, FloatArray(StreamingMultiTrackMixer.BLOCK_FRAMES * 2))
+            blockStartUs += stepUs
+        }
+        val err =
+            assertFailsWith<IllegalStateException> {
+                mixer.renderBlock(blockStartUs, FloatArray(StreamingMultiTrackMixer.BLOCK_FRAMES * 2))
+            }
+        // Close must not rethrow the already-fired guard.
+        mixer.close()
+        assertTrue(err.message.orEmpty().contains("zero-PCM"), "message names guard: ${err.message}")
+        assertTrue(err.message.orEmpty().contains("a1"), "message names clip: ${err.message}")
+        assertTrue(err.message.orEmpty().contains("/tmp/a1.wav"), "message names path: ${err.message}")
+        assertTrue(
+            err.message.orEmpty().contains("probeMime=audio/mp4a-latm"),
+            "message names extractor mime: ${err.message}",
+        )
+        assertTrue(err.message.orEmpty().contains("state=OPEN"), "message names state: ${err.message}")
+        assertTrue(
+            err.message.orEmpty().contains("framesRead=") && !err.message.orEmpty().contains("framesRead=0 "),
+            "message reports decoded framesRead>0: ${err.message}",
+        )
+        assertTrue(err.message.orEmpty().contains("peak=0.0"), "message reports peak: ${err.message}")
+    }
+
+    @Test
+    fun `open reader delivering all zero samples throws on close before clip end`() {
+        val plan =
+            TimelineAudioMixPlan(
+                tracks = listOf(track("A1", listOf(clip("a1", "A1")))),
+                master = MasterDspConfig(),
+            )
+        val mixer =
+            StreamingMultiTrackMixer(
+                plan,
+                readerFactory = { ReportingReader(0f) },
+                failOnDecoderOpenFailure = true,
+            )
+        // Export window ends mid-clip: mixer close judges the window so far.
+        renderBlocks(mixer, 2)
+        val err = assertFailsWith<IllegalStateException> { mixer.close() }
+        assertTrue(err.message.orEmpty().contains("zero-PCM"), "message names guard: ${err.message}")
+        assertTrue(err.message.orEmpty().contains("/tmp/a1.wav"), "message names path: ${err.message}")
+    }
+
+    @Test
+    fun `open reader delivering all zero samples stays silent in preview mode`() {
+        val plan =
+            TimelineAudioMixPlan(
+                tracks =
+                    listOf(
+                        track("A1", listOf(clip("a1", "A1").copy(timelineOutUs = 200_000L))),
+                    ),
+                master = MasterDspConfig(),
+            )
+        val mixer =
+            StreamingMultiTrackMixer(
+                plan,
+                readerFactory = { ReportingReader(0f) },
+            )
+        val stepUs = StreamingMultiTrackMixer.BLOCK_FRAMES * 1_000_000L / StreamingMultiTrackMixer.SAMPLE_RATE_HZ
+        val blocks = ArrayList<FloatArray>()
+        var blockStartUs = 0L
+        while (blockStartUs <= 200_000L) {
+            blocks.add(
+                FloatArray(StreamingMultiTrackMixer.BLOCK_FRAMES * 2).also { out ->
+                    mixer.renderBlock(blockStartUs, out)
+                },
+            )
+            blockStartUs += stepUs
+        }
+        mixer.close()
+        assertTrue(blocks.all { block -> block.all { it == 0f } }, "preview never throws: silent fallback")
+    }
+
+    @Test
+    fun `no audio track legit silent clip does not throw in fail loud mode`() {
+        val plan =
+            TimelineAudioMixPlan(
+                tracks =
+                    listOf(
+                        track("A1", listOf(clip("a1", "A1").copy(timelineOutUs = 200_000L))),
+                    ),
+                master = MasterDspConfig(),
+            )
+        val mixer =
+            StreamingMultiTrackMixer(
+                plan,
+                readerFactory = { ZeroReader(ClipDecoderState.NO_AUDIO_TRACK, probeHasAudioTrack = false) },
+                failOnDecoderOpenFailure = true,
+            )
+        val stepUs = StreamingMultiTrackMixer.BLOCK_FRAMES * 1_000_000L / StreamingMultiTrackMixer.SAMPLE_RATE_HZ
+        val blocks = ArrayList<FloatArray>()
+        var blockStartUs = 0L
+        while (blockStartUs <= 200_000L) {
+            blocks.add(
+                FloatArray(StreamingMultiTrackMixer.BLOCK_FRAMES * 2).also { out ->
+                    mixer.renderBlock(blockStartUs, out)
+                },
+            )
+            blockStartUs += stepUs
+        }
+        mixer.close()
+        assertTrue(
+            blocks.all { block -> block.all { it == 0f } },
+            "legitimate NO_AUDIO_TRACK silence reaches clip end and close without throwing",
+        )
+    }
+
+    @Test
+    fun `probe contradicting NO_AUDIO_TRACK classification throws in fail loud mode`() {
+        val plan =
+            TimelineAudioMixPlan(
+                tracks = listOf(track("A1", listOf(clip("a1", "A1")))),
+                master = MasterDspConfig(),
+            )
+        val mixer =
+            StreamingMultiTrackMixer(
+                plan,
+                readerFactory = {
+                    ZeroReader(
+                        ClipDecoderState.NO_AUDIO_TRACK,
+                        probeHasAudioTrack = true,
+                        probeMime = "audio/mp4a-latm",
+                    )
+                },
+                failOnDecoderOpenFailure = true,
+            )
+        val err =
+            assertFailsWith<IllegalStateException> {
+                mixer.renderBlock(0L, FloatArray(StreamingMultiTrackMixer.BLOCK_FRAMES * 2))
+            }
+        mixer.close()
+        assertTrue(err.message.orEmpty().contains("zero-PCM"), "message names guard: ${err.message}")
+        assertTrue(err.message.orEmpty().contains("mismatch=true"), "message names mismatch: ${err.message}")
+        assertTrue(
+            err.message.orEmpty().contains("probeMime=audio/mp4a-latm"),
+            "message names extractor mime: ${err.message}",
+        )
+        assertTrue(err.message.orEmpty().contains("/tmp/a1.wav"), "message names path: ${err.message}")
+    }
+
+    @Test
+    fun `probe contradicting NO_AUDIO_TRACK classification stays silent in preview mode`() {
+        val plan =
+            TimelineAudioMixPlan(
+                tracks = listOf(track("A1", listOf(clip("a1", "A1")))),
+                master = MasterDspConfig(),
+            )
+        val mixer =
+            StreamingMultiTrackMixer(
+                plan,
+                readerFactory = {
+                    ZeroReader(
+                        ClipDecoderState.NO_AUDIO_TRACK,
+                        probeHasAudioTrack = true,
+                        probeMime = "audio/mp4a-latm",
+                    )
+                },
+            )
+        val blocks = renderBlocks(mixer, 3)
+        mixer.close()
+        assertTrue(blocks.all { block -> block.all { it == 0f } }, "preview never throws: silent fallback")
+    }
+
+    @Test
+    fun `intentionally muted clip with non-zero reader samples does not throw`() {
+        val plan =
+            TimelineAudioMixPlan(
+                tracks =
+                    listOf(
+                        track(
+                            "A1",
+                            listOf(
+                                clip("a1", "A1", levelDb = -96f).copy(timelineOutUs = 200_000L),
+                            ),
+                        ),
+                    ),
+                master = MasterDspConfig(),
+            )
+        val mixer =
+            StreamingMultiTrackMixer(
+                plan,
+                readerFactory = { ReportingReader(0.4f) },
+                failOnDecoderOpenFailure = true,
+            )
+        val stepUs = StreamingMultiTrackMixer.BLOCK_FRAMES * 1_000_000L / StreamingMultiTrackMixer.SAMPLE_RATE_HZ
+        val blocks = ArrayList<FloatArray>()
+        var blockStartUs = 0L
+        while (blockStartUs <= 200_000L) {
+            blocks.add(
+                FloatArray(StreamingMultiTrackMixer.BLOCK_FRAMES * 2).also { out ->
+                    mixer.renderBlock(blockStartUs, out)
+                },
+            )
+            blockStartUs += stepUs
+        }
+        mixer.close()
+        assertTrue(
+            blocks.all { block -> block.all { it == 0f } },
+            "clip gain silences the mix deliberately; reader peak proves samples existed",
         )
     }
 

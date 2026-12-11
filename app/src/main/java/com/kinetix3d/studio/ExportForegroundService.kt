@@ -418,9 +418,9 @@ class ExportForegroundService : Service() {
                         audioClips = audioClips,
                         audioMixer =
                             if (audioClips.isNotEmpty()) {
-                                OfflineAudioMixer(
-                                    decoderPool = kinetix?.decoderPool,
-                                )
+                                // No decoderPool: audio software AAC is
+                                // decoupled from the video pool (Q2).
+                                OfflineAudioMixer()
                             } else {
                                 null
                             },
@@ -459,7 +459,7 @@ class ExportForegroundService : Service() {
         project: ProjectState?,
     ): Int =
         withContext(Dispatchers.IO) {
-            val mixer = OfflineAudioMixer(decoderPool = (application as? KinetixApplication)?.decoderPool)
+            val mixer = OfflineAudioMixer()
             var writtenFrames = 0
             WavStemWriter(output, sampleRate = 48_000, channels = 2, bitsPerSample = 16).use { writer ->
                 val plan = project?.let { TimelineAudioMixPlan.fromProjectState(it) }

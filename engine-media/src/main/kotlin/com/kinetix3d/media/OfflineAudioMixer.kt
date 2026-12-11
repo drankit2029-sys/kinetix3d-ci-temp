@@ -370,17 +370,13 @@ class OfflineAudioMixer(
     private val compressorReleaseSeconds: Float = 0.1f,
     private val outputLimit: Float = 0.98f,
     private val blockFrames: Int = OFFLINE_BLOCK_FRAMES,
-    decoderPool: DecoderPool? = null,
 ) {
-    /**
-     * Shared decoder pool gating every audio decoder this mixer creates
-     * (lease-or-fail, released on reader close / decode finish). Null means
-     * ungated legacy behavior (tests, non-Kinetix hosts). An export session may
-     * set this before calling [mix]/[mixToPcmConsumer] when it owns the pool;
-     * it must not be changed while a mix is running on this instance.
-     */
-    @Volatile
-    var decoderPool: DecoderPool? = decoderPool
+    // Deliberately decoupled from the hardware video DecoderPool
+    // (DECISION-P0INT-CLOSURE Q2): the software AAC decoders created here
+    // (renderStereo48k and the MediaClipBlockReaders behind
+    // mixToPcmConsumer) must not consume hardware video decoder slots
+    // (Tier-2 pool=2, Tier-3=1; 2 video + 1 audio deterministically breaks
+    // transitions/overlays).
 
     /** Per-clip native DSP state (EQ 12 floats + compressor 1 float). */
     class NativeDspState {
@@ -444,7 +440,7 @@ class OfflineAudioMixer(
             Log.d(
                 AUDIO_DIAG_TAG,
                 "mix legacy start clips=${clips.map { it.sourcePath }} segments=${plan.size} " +
-                    "startUs=$startUs rangeUs=$rangeUs pool=${decoderPool != null}",
+                    "startUs=$startUs rangeUs=$rangeUs",
             )
         }
         val combined = ArrayList<Float>()
@@ -568,7 +564,6 @@ class OfflineAudioMixer(
     ) {
         val extractor = MediaExtractor()
         var decoder: MediaCodec? = null
-        var lease: DecoderPool.Lease? = null
         var diagNoTrack = false
         var diagNoMime = false
         var diagEmittedFrames = 0L
@@ -600,13 +595,8 @@ class OfflineAudioMixer(
             var srcSampleRate = inputFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE).coerceAtLeast(1)
             var srcChannels = inputFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceAtLeast(1)
 
-            // Lease-or-fail before creating the codec (mirrors the streaming
-            // reader); released in finally on every exit, including early returns.
-            decoderPool?.let { pool ->
-                lease =
-                    pool.acquire(sourcePath)
-                        ?: throw IllegalStateException("DecoderPool exhausted for $sourcePath")
-            }
+            // No DecoderPool lease: software AAC must not consume a hardware
+            // video slot (see class doc).
             val codec = MediaCodec.createDecoderByType(mime)
             decoder = codec
             codec.configure(inputFormat, null, null, 0)
@@ -763,10 +753,6 @@ class OfflineAudioMixer(
             runCatching { decoder?.stop() }
             runCatching { decoder?.release() }
             runCatching { extractor.release() }
-            lease?.let { held ->
-                lease = null
-                decoderPool?.release(held)
-            }
         }
     }
 
@@ -783,8 +769,10 @@ class OfflineAudioMixer(
         onBlockPcm16: (bytes: ByteArray, offset: Int, length: Int) -> Unit,
         isCancelled: () -> Boolean = { false },
     ): Long {
-        // Offline/export path: pooled readers + fail loud on decoder-open
-        // failure (preview constructs its mixer with the default false).
+        // Offline/export path: readers are software-decoder readers
+        // deliberately decoupled from the video DecoderPool (see class doc)
+        // + fail loud on decoder-open failure (preview constructs its mixer
+        // with the default false).
         // Readers also get the bounded first-frame wait: export has no
         // realtime deadline, and a cold-start codec under burst contention
         // must not be misread as starved within the normal 16-round budget.
@@ -792,7 +780,7 @@ class OfflineAudioMixer(
             StreamingMultiTrackMixer(
                 plan,
                 readerFactory = { entry ->
-                    MediaClipBlockReader(entry, decoderPool, boundedFirstFrameWait = true)
+                    MediaClipBlockReader(entry, boundedFirstFrameWait = true)
                 },
                 failOnDecoderOpenFailure = true,
             )
@@ -806,7 +794,7 @@ class OfflineAudioMixer(
                 AUDIO_DIAG_TAG,
                 "mixToPcmConsumer start tracks=${plan.tracks.size} clips=${planClips.size} " +
                     "paths=${planClips.map { it.sourcePath }} masterGain=${plan.master.masterGain} " +
-                    "startUs=$startUs endUs=$endUs pool=${decoderPool != null}",
+                    "startUs=$startUs endUs=$endUs",
             )
         }
         try {

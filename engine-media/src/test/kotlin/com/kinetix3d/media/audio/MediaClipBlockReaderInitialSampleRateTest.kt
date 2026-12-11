@@ -2,7 +2,9 @@ package com.kinetix3d.media.audio
 
 import com.kinetix3d.media.ClipDecoderState
 import com.kinetix3d.media.ClipMixEntry
+import com.kinetix3d.media.DecoderPool
 import com.kinetix3d.media.MediaClipBlockReader
+import com.kinetix3d.media.OfflineAudioMixer
 import com.kinetix3d.media.StreamingLinearResampler
 import com.kinetix3d.media.seedSourceSampleRate
 import kotlin.math.PI
@@ -10,6 +12,7 @@ import kotlin.math.abs
 import kotlin.math.sin
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 /**
@@ -79,6 +82,52 @@ class MediaClipBlockReaderInitialSampleRateTest {
         reader.seekSourceUs(0L)
         assertEquals(ClipDecoderState.NOT_ATTEMPTED, reader.decoderState)
         assertTrue(reader.decoderFailure == null, "seek clears the cached failure")
+        reader.close()
+    }
+
+    @Test
+    fun audioDecodersAreDecoupledFromVideoDecoderPool() {
+        // DECISION-P0INT-CLOSURE Q2: software AAC audio must not consume
+        // hardware video DecoderPool slots (Tier-2 pool=2, Tier-3=1), so
+        // neither the streaming reader nor the offline mixer may accept or
+        // expose a DecoderPool at the JVM API level.
+        assertTrue(
+            MediaClipBlockReader::class.java.constructors.none { ctor ->
+                ctor.parameterTypes.any { it == DecoderPool::class.java }
+            },
+            "MediaClipBlockReader takes no DecoderPool",
+        )
+        assertTrue(
+            OfflineAudioMixer::class.java.constructors.none { ctor ->
+                ctor.parameterTypes.any { it == DecoderPool::class.java }
+            },
+            "OfflineAudioMixer takes no DecoderPool",
+        )
+        assertTrue(
+            OfflineAudioMixer::class.java.methods.none { it.name == "getDecoderPool" || it.name == "setDecoderPool" },
+            "OfflineAudioMixer exposes no decoderPool accessor",
+        )
+        assertTrue(
+            MediaClipBlockReader::class.java.methods.none { it.name == "getDecoderPool" },
+            "MediaClipBlockReader exposes no decoderPool accessor",
+        )
+    }
+
+    @Test
+    fun probeIsUnknownBeforeFirstOpenAttempt() {
+        val entry =
+            ClipMixEntry(
+                clipId = "probe",
+                trackId = "A1",
+                sourcePath = "/nonexistent/nope.mp4",
+                timelineInUs = 0L,
+                timelineOutUs = 1_000_000L,
+                sourceInUs = 0L,
+                sourceOutUs = 1_000_000L,
+            )
+        val reader = MediaClipBlockReader(entry)
+        assertNull(reader.diagProbeHasAudioTrack, "no probe has run yet")
+        assertNull(reader.diagProbeAudioMime, "no probe mime has run yet")
         reader.close()
     }
 }

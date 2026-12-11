@@ -223,7 +223,7 @@ enum class ClipDecoderState {
     /** Source has no audio track; silence is legitimate and cached. */
     NO_AUDIO_TRACK,
 
-    /** A track was found but extractor/codec/pool-lease open failed. */
+    /** A track was found but extractor/codec open failed. */
     OPEN_FAILED,
 }
 
@@ -263,6 +263,21 @@ interface ClipBlockReader : AutoCloseable {
      */
     val isAtEndOfStream: Boolean
         get() = false
+
+    /**
+     * Cached extractor probe result for this clip's source: true when the
+     * probe found an audio track, false when it found none, null when the
+     * reader never probed (legacy/custom readers). Distinct from
+     * [decoderState]: the offline zero-PCM guard compares the two so a
+     * NO_AUDIO_TRACK classification that contradicts a positive probe (a
+     * misclassification) can be told apart from legitimate no-track silence.
+     */
+    val diagProbeHasAudioTrack: Boolean?
+        get() = null
+
+    /** Cached extractor audio-track MIME from the probe, when a track was found. */
+    val diagProbeAudioMime: String?
+        get() = null
 }
 
 /** Live VU snapshot (lock-free reads for the Audio Mixer UI). */
@@ -326,6 +341,7 @@ class StreamingMultiTrackMixer(
         var zeroStreakMax: Int = 0
         var lastState: ClipDecoderState = ClipDecoderState.NOT_ATTEMPTED
         var logged: Boolean = false
+        var zeroPcmGuardFired: Boolean = false
     }
 
     private val trackPeaks = FloatArray(plan.tracks.size.coerceAtLeast(1))
@@ -391,17 +407,90 @@ class StreamingMultiTrackMixer(
                 "clip final clip=${diag.clipId} path=${diag.sourcePath} state=$state " +
                     "framesRead=${diag.framesRead} readerFrames=${reader?.diagFramesReturned ?: 0L} " +
                     "peak=${diag.peak} readerPeak=${reader?.diagPeak ?: 0f} " +
+                    "probeHasAudioTrack=${reader?.diagProbeHasAudioTrack} " +
+                    "probeMime=${reader?.diagProbeAudioMime} " +
                     "zeroStreakMax=${diag.zeroStreakMax} eos=${reader?.isAtEndOfStream ?: false} " +
                     "fail=${reader?.decoderFailure}",
             )
         }
     }
 
+    /**
+     * Third silent-path guard (offline only; belt-and-braces on top of the
+     * OPEN_FAILED and starved-reader guards, and of the 01338d7 cold-start
+     * restore-race fix already in HEAD). Fires when a clip is known to have
+     * an audio track yet its rendered output is digital silence:
+     *
+     *  - probe-vs-state mismatch: the reader's cached extractor probe found
+     *    an audio track but the reader classified the clip NO_AUDIO_TRACK.
+     *    Deterministic the moment that first zero block is seen, so this
+     *    branch also fires immediately from the zero-frame path.
+     *  - zero-PCM: an OPEN reader reported decoded frames
+     *    ([ClipDiag.framesRead] > 0 and reader frames > 0) but the peak
+     *    across every block rendered for the clip is exactly 0.0 — both the
+     *    mixed per-clip peak and the reader's own peak are zero. Judged
+     *    only at clip end / mixer close, i.e. over the full export window
+     *    for the clip, never mid-clip, so legitimate leading silence or a
+     *    fade-in cannot false-fail while later signal is still coming.
+     *
+     * Threshold choice / false-fail trade-off: a truly silent source clip
+     * that nevertheless carries an audio track (its decoder emits real
+     * zero samples) will fail loud offline under the zero-PCM branch. That
+     * is the mandated trade-off: such a stream is indistinguishable from a
+     * decode/mapping path that silently produced zeros, whereas silence
+     * is still representable legitimately as NO_AUDIO_TRACK (probe found
+     * no track, framesRead stays 0) and as an intentionally muted clip
+     * (reader peak non-zero, mixed peak zeroed by clip gain — the
+     * reader-peak conjunct below keeps that case silent). Preview
+     * ([failOnDecoderOpenFailure] = false) never throws here.
+     */
+    private fun checkZeroPcmGuard(
+        clipId: String,
+        sourcePath: String,
+        reader: ClipBlockReader,
+        diag: ClipDiag,
+        mismatchOnly: Boolean = false,
+    ) {
+        if (!failOnDecoderOpenFailure || diag.zeroPcmGuardFired) return
+        val state = reader.decoderState
+        val probeHasAudioTrack = reader.diagProbeHasAudioTrack
+        val probeMime = reader.diagProbeAudioMime
+        val mismatch = state == ClipDecoderState.NO_AUDIO_TRACK && probeHasAudioTrack == true
+        val zeroPcm =
+            !mismatchOnly &&
+                state == ClipDecoderState.OPEN &&
+                diag.framesRead > 0L &&
+                diag.peak == 0f &&
+                reader.diagPeak == 0f &&
+                probeHasAudioTrack != false
+        if (!mismatch && !zeroPcm) return
+        diag.zeroPcmGuardFired = true
+        diag.lastState = state
+        runCatching {
+            Log.w(
+                AUDIO_DIAG_TAG,
+                "zero-PCM guard clip=$clipId path=$sourcePath state=$state " +
+                    "probeHasAudioTrack=$probeHasAudioTrack probeMime=$probeMime " +
+                    "framesRead=${diag.framesRead} readerFrames=${reader.diagFramesReturned} " +
+                    "peak=${diag.peak} readerPeak=${reader.diagPeak} mismatch=$mismatch zeroPcm=$zeroPcm",
+            )
+        }
+        throw IllegalStateException(
+            "Audio zero-PCM guard: clip $clipId path=$sourcePath state=$state " +
+                "probeHasAudioTrack=$probeHasAudioTrack probeMime=$probeMime " +
+                "framesRead=${diag.framesRead} readerFrames=${reader.diagFramesReturned} " +
+                "peak=${diag.peak} readerPeak=${reader.diagPeak} mismatch=$mismatch zeroPcm=$zeroPcm",
+            reader.decoderFailure,
+        )
+    }
+
     private fun closeReaders() {
+        val guardSnapshots = ArrayList<Pair<ClipDiag, ClipBlockReader>>()
         for ((clipId, reader) in readers) {
             clipDiags[clipId]?.let { diag ->
                 diag.lastState = reader.decoderState
                 logClipDiag(diag, reader)
+                guardSnapshots.add(diag to reader)
             }
         }
         if (failOnDecoderOpenFailure) {
@@ -420,6 +509,11 @@ class StreamingMultiTrackMixer(
         readerRing.clear()
         zeroFrameStreaks.clear()
         clipDiags.clear()
+        // Zero-PCM guard runs only after every reader above is closed, so a
+        // throw here can never leak a reader/codec.
+        for ((diag, reader) in guardSnapshots) {
+            checkZeroPcmGuard(diag.clipId, diag.sourcePath, reader, diag)
+        }
     }
 
     /**
@@ -488,7 +582,21 @@ class StreamingMultiTrackMixer(
     ) {
         trackScratch.fill(0f)
         for (clip in track.clips) {
-            if (clip.timelineOutUs <= blockStartUs || clip.timelineInUs >= blockEndUs) continue
+            if (clip.timelineOutUs <= blockStartUs) {
+                // Clip window fully rendered in earlier blocks: judge the
+                // zero-PCM guard over its whole window now (renderClipIntoTrack
+                // is never called at/past timelineOut, so this skip is the
+                // real clip-end evaluation point). No-op when no reader was
+                // ever opened for the clip.
+                readers[clip.clipId]?.let { reader ->
+                    clipDiags[clip.clipId]?.let { diag ->
+                        diag.lastState = reader.decoderState
+                        checkZeroPcmGuard(clip.clipId, clip.sourcePath, reader, diag)
+                    }
+                }
+                continue
+            }
+            if (clip.timelineInUs >= blockEndUs) continue
             renderClipIntoTrack(clip, blockStartUs, frames)
         }
         // Per-track bus EQ (native applyEq when present; harmless no-op on host JVM).
@@ -555,6 +663,9 @@ class StreamingMultiTrackMixer(
         if (blockStartUs >= clip.timelineOutUs) {
             clipDiags[clip.clipId]?.let { diag ->
                 diag.lastState = reader.decoderState
+                // Clip rendered in full: judge the zero-PCM guard over its
+                // whole window before closing the reader (see guard doc).
+                checkZeroPcmGuard(clip.clipId, clip.sourcePath, reader, diag)
                 logClipDiag(diag, reader)
             }
             runCatching { reader.close() }
@@ -622,6 +733,13 @@ class StreamingMultiTrackMixer(
                         "limit=$STARVED_ZERO_BLOCK_LIMIT decoderState=${reader.decoderState} " +
                         "blockStartUs=$blockStartUs",
                 )
+            }
+            // Probe-vs-state mismatch (third silent path): cached probe
+            // found a track, yet the reader says NO_AUDIO_TRACK. Fire
+            // immediately — this classification is deterministic, unlike
+            // the full-window zero-PCM branch (mismatchOnly=true).
+            clipDiags[clip.clipId]?.let { diag ->
+                checkZeroPcmGuard(clip.clipId, clip.sourcePath, reader, diag, mismatchOnly = true)
             }
             return
         }
@@ -712,10 +830,19 @@ internal fun seedSourceSampleRate(extractorFormatRate: Int?): Int = extractorFor
 private const val MEDIA_CLIP_BLOCK_READER_TAG = "KinetixAudioReader"
 private const val AUDIO_DIAG_TAG = "KinetixAudioDiag"
 
-/** Android [ClipBlockReader]: MediaExtractor/MediaCodec forward streaming, or bounded reversed chunks. */
+/**
+ * Android [ClipBlockReader]: MediaExtractor/MediaCodec forward streaming, or bounded reversed chunks.
+ *
+ * Deliberately decoupled from the hardware video DecoderPool (DECISION-P0INT-
+ * CLOSURE Q2): this reader's software AAC decoder must not consume hardware
+ * video decoder slots. The video pool is sized for video alone (Tier-2 = 2
+ * slots, Tier-3 = 1); leasing one slot to audio deterministically breaks
+ * transitions/overlays that need every video slot at export start. Audio
+ * decoders here are ungated — the leak-proof open/close cleanup and cached
+ * NO_AUDIO_TRACK / OPEN_FAILED states below are unchanged by that.
+ */
 class MediaClipBlockReader(
     private val entry: ClipMixEntry,
-    private val decoderPool: DecoderPool? = null,
     /**
      * Offline/export only: spend one bounded wait (up to
      * [FIRST_FRAME_WAIT_ITERATIONS] dequeue rounds, ~1-2 s wall) on the first
@@ -727,7 +854,6 @@ class MediaClipBlockReader(
 ) : ClipBlockReader {
     private var extractor: android.media.MediaExtractor? = null
     private var codec: android.media.MediaCodec? = null
-    private var lease: DecoderPool.Lease? = null
     private var resampler: StreamingLinearResampler? = null
     private var seededSourceRate: Int = 48_000
     private var pendingPosUs: Long = entry.sourceInUs
@@ -761,6 +887,17 @@ class MediaClipBlockReader(
 
     override val isAtEndOfStream: Boolean get() = exhausted
 
+    // Cached extractor probe (forward streaming path): set once in
+    // ensureDecoder and kept across seeks — a seek cannot invent or remove
+    // an audio track. Null until the first probe.
+    private var probeHasAudioTrackInternal: Boolean? = null
+
+    private var probeAudioMimeInternal: String? = null
+
+    override val diagProbeHasAudioTrack: Boolean? get() = probeHasAudioTrackInternal
+
+    override val diagProbeAudioMime: String? get() = probeAudioMimeInternal
+
     override fun seekSourceUs(sourceUs: Long) {
         pendingPosUs = sourceUs.coerceAtLeast(0L)
         reversedCursorUs = sourceUs.coerceAtLeast(0L)
@@ -771,9 +908,10 @@ class MediaClipBlockReader(
         firstFrameWaitConsumed = false
         starvationLogged = false
         // A seek is the one place a cached open failure may be retried (e.g.
-        // preview after a pool slot frees). NO_AUDIO_TRACK stays cached: a
-        // seek cannot invent an audio track. Between seeks, failures are
-        // terminal so blocks never re-probe and leak another codec per retry.
+        // preview retry after a transient open failure). NO_AUDIO_TRACK
+        // stays cached: a seek cannot invent an audio track. Between seeks,
+        // failures are terminal so blocks never re-probe and leak another
+        // codec per retry.
         if (decoderStateInternal == ClipDecoderState.OPEN_FAILED) {
             decoderStateInternal = ClipDecoderState.NOT_ATTEMPTED
             decoderFailureInternal = null
@@ -993,7 +1131,6 @@ class MediaClipBlockReader(
         }
         var ex: android.media.MediaExtractor? = null
         var dec: android.media.MediaCodec? = null
-        var acquiredLease: DecoderPool.Lease? = null
         var adopted = false
         return try {
             val newEx = android.media.MediaExtractor()
@@ -1010,6 +1147,8 @@ class MediaClipBlockReader(
                 }
             }
             if (trackIdx < 0 || format == null) {
+                probeHasAudioTrackInternal = false
+                probeAudioMimeInternal = null
                 decoderStateInternal = ClipDecoderState.NO_AUDIO_TRACK
                 // Logging is best-effort so a host-JVM stub can never mask the outcome.
                 runCatching {
@@ -1017,6 +1156,12 @@ class MediaClipBlockReader(
                 }
                 return false
             }
+            // Cache the probe before select/configure so probeHasAudioTrack
+            // stays true even if codec creation then fails (OPEN_FAILED):
+            // the track exists regardless of the decoder outcome.
+            probeHasAudioTrackInternal = true
+            probeAudioMimeInternal =
+                runCatching { format.getString(android.media.MediaFormat.KEY_MIME) }.getOrNull()
             newEx.selectTrack(trackIdx)
             seededSourceRate =
                 seedSourceSampleRate(
@@ -1025,14 +1170,8 @@ class MediaClipBlockReader(
             val mime =
                 format.getString(android.media.MediaFormat.KEY_MIME)
                     ?: throw IllegalStateException("audio track has no mime for ${entry.sourcePath}")
-            // Lease-or-fail before creating the codec, mirroring
-            // SynchronousVideoSource, so audio cannot race video decoders past
-            // the shared DecoderPool ceiling at export start.
-            if (decoderPool != null) {
-                acquiredLease =
-                    decoderPool.acquire(entry.sourcePath)
-                        ?: throw IllegalStateException("DecoderPool exhausted for ${entry.sourcePath}")
-            }
+            // No DecoderPool lease here by design (see class doc): this
+            // software AAC decoder must not consume a hardware video slot.
             val newDec = android.media.MediaCodec.createDecoderByType(mime)
             dec = newDec
             newDec.configure(format, null, null, 0)
@@ -1041,8 +1180,6 @@ class MediaClipBlockReader(
             // Only adopt the locals once every fallible step above succeeded.
             extractor = newEx
             codec = newDec
-            lease = acquiredLease
-            acquiredLease = null
             adopted = true
             decoderStateInternal = ClipDecoderState.OPEN
             decoderFailureInternal = null
@@ -1063,7 +1200,6 @@ class MediaClipBlockReader(
                 runCatching { dec?.stop() }
                 runCatching { dec?.release() }
                 runCatching { ex?.release() }
-                acquiredLease?.let { decoderPool?.release(it) }
             }
         }
     }
@@ -1081,10 +1217,6 @@ class MediaClipBlockReader(
         runCatching { extractor?.release() }
         codec = null
         extractor = null
-        lease?.let { held ->
-            lease = null
-            decoderPool?.release(held)
-        }
         exhausted = true
     }
 

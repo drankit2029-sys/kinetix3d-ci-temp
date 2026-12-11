@@ -795,14 +795,13 @@ class HardwareExportSession(
         isCancelled: () -> Boolean,
     ): AudioEncodeTask {
         val mixer = requireNotNull(audioMixer)
-        // Gate audio decoders by the same shared pool as the video sources.
-        // Set before the audio threads start, so no mix is running yet on this
-        // per-export mixer instance; a null session pool leaves the caller's
-        // mixer configuration untouched.
-        if (decoderPool != null) mixer.decoderPool = decoderPool
+        // Audio decoders are deliberately NOT gated by this session's video
+        // DecoderPool (DECISION-P0INT-CLOSURE Q2): the software AAC decoder
+        // must not consume a hardware video slot (Tier-2 pool=2, Tier-3=1).
+        // The pool above gates video sources only.
         Log.d(
             TAG,
-            "audio encode start clips=${audioClips.size} pool=${decoderPool != null} hasMixPlan=${mixPlan != null}",
+            "audio encode start clips=${audioClips.size} hasMixPlan=${mixPlan != null}",
         )
         Log.d(
             "KinetixAudioDiag",
@@ -810,7 +809,7 @@ class HardwareExportSession(
                 "planTracks=${mixPlan?.tracks?.size ?: 0} " +
                 "planClips=${mixPlan?.tracks?.sumOf { it.clips.size } ?: 0} " +
                 "planPaths=${mixPlan?.tracks?.flatMap { t -> t.clips.map { it.sourcePath } }.orEmpty()} " +
-                "legacyClips=${audioClips.map { it.sourcePath }} pool=${decoderPool != null}",
+                "legacyClips=${audioClips.map { it.sourcePath }}",
         )
         val format =
             MediaFormat.createAudioFormat(audioMimeType, audioSampleRate, audioChannels).apply {
