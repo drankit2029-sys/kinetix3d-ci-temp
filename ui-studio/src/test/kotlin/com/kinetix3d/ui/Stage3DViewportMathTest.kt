@@ -105,7 +105,7 @@ class Stage3DViewportMathTest {
         val foldable = Stage3DViewportMath.touchTarget(StudioLayoutMode.MEDIUM_FOLDABLE, 841)
         val desktop = Stage3DViewportMath.touchTarget(StudioLayoutMode.EXPANDED_DESKTOP, 800)
 
-        assertEquals(32f, landscape.value, 0.01f)
+        assertEquals(44f, landscape.value, 0.01f)
         assertEquals(44f, portrait.value, 0.01f)
         assertEquals(44f, foldable.value, 0.01f)
         assertEquals(44f, desktop.value, 0.01f)
@@ -118,8 +118,8 @@ class Stage3DViewportMathTest {
     fun `touch target compliance rejects undersized controls`() {
         assertTrue(Stage3DViewportMath.isTouchTargetCompliant(44.dp, StudioLayoutMode.COMPACT_PORTRAIT, 800))
         assertFalse(Stage3DViewportMath.isTouchTargetCompliant(43.dp, StudioLayoutMode.COMPACT_PORTRAIT, 800))
-        assertTrue(Stage3DViewportMath.isTouchTargetCompliant(32.dp, StudioLayoutMode.COMPACT_LANDSCAPE, 360))
-        assertFalse(Stage3DViewportMath.isTouchTargetCompliant(31.dp, StudioLayoutMode.COMPACT_LANDSCAPE, 360))
+        assertTrue(Stage3DViewportMath.isTouchTargetCompliant(44.dp, StudioLayoutMode.COMPACT_LANDSCAPE, 360))
+        assertFalse(Stage3DViewportMath.isTouchTargetCompliant(43.dp, StudioLayoutMode.COMPACT_LANDSCAPE, 360))
         assertFalse(Stage3DViewportMath.isTouchTargetCompliant(24.dp, StudioLayoutMode.COMPACT_PORTRAIT, 800))
     }
 

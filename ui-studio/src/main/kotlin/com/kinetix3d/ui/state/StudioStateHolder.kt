@@ -137,6 +137,10 @@ class StudioStateHolder(
     val loupeContainerSizeState = mutableStateOf(Size.Zero)
     val previewAxisLockState = mutableStateOf(AxisLock.NONE)
     val safeZonePresetState = mutableStateOf(SafeZonePreset.OFF)
+    val selectedPenVertexIndexState = mutableStateOf<Int?>(null)
+    val uniformScaleLockState = mutableStateOf(true)
+    val activeTrackpadModeState = mutableStateOf(com.kinetix3d.ui.OmniTrackpadMode.MOVE)
+    val showLandscapeFxDrawerState = mutableStateOf(false)
 
     // ---- Audio EQ ----
     val eqLowDbState = mutableStateOf(0f)

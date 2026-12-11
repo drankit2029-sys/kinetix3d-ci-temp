@@ -22,7 +22,9 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -37,7 +39,11 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.kinetix3d.evaluator.SpringConfig
 import com.kinetix3d.model.Easing
 import com.kinetix3d.model.Keyframe
@@ -52,6 +58,7 @@ import com.kinetix3d.ui.theme.ObsidianCard
 import com.kinetix3d.ui.theme.ObsidianHairline
 import com.kinetix3d.ui.theme.ObsidianPanel
 import com.kinetix3d.ui.theme.ObsidianSegmentedBar
+import kotlin.math.abs
 
 /** Toggleable graph mode. */
 enum class GraphEditorMode { VALUE, VELOCITY }
@@ -103,7 +110,7 @@ fun DualModeGraphEditor(
             ),
         ),
     onCurveChanged: (KeyframeCurve<Float>) -> Unit = {},
-    onCurveCommit: (KeyframeCurve<Float>) -> Unit = {},
+    onCurveCommit: (KeyframeCurve<Float>, String) -> Unit = { _, _ -> },
     easing: Easing = Easing.Linear,
     onEasingChanged: (Easing) -> Unit = {},
     onEasingCommit: (Easing) -> Unit = onEasingChanged,
@@ -118,81 +125,69 @@ fun DualModeGraphEditor(
     canPasteCurve: Boolean = false,
     onResetSpeedToConstant: (() -> Unit)? = null,
     emptyMessage: String? = null,
+    playheadUsProvider: () -> Long = { 0L },
+    clipDurationUs: Long = 1_000_000L,
+    valueBounds: CurveValueBounds = CurveValueBounds(-1f, 1f),
+    selectedKeyIndex: Int = 0,
+    selectedSegmentIndex: Int = 0,
+    onSelectKey: (Int) -> Unit = {},
+    onSelectSegment: (Int) -> Unit = {},
+    onSegmentEasingCommit: (Int, Easing) -> Unit = { _, _ -> },
+    onApplyEasingToAll: (Easing) -> Unit = {},
+    onScrubPlayhead: (Long) -> Unit = {},
+    onSeekPlayhead: (Long) -> Unit = {},
 ) {
     var localMode by remember(mode) { mutableStateOf(mode) }
     val currentMode = localMode
     val haptics = hapticsAndInput ?: rememberHapticsAndInputApiManager()
     val density = LocalDensity.current.density
-    val handleHitRadiusPx = GraphEditorMath.HANDLE_HIT_RADIUS_DP * density
-    val compactHeight = LocalConfiguration.current.screenHeightDp < 500
-    val canvasHeight = if (compactHeight) 112.dp else 180.dp
+    val handleHitRadiusPx = GraphEditorMath.bezierHandleHitRadiusPx(density)
+    val isCompactLandscape = LocalConfiguration.current.screenHeightDp < 500
 
-    Column(
-        modifier =
-            modifier
-                .fillMaxWidth()
-                .background(ObsidianPanel, RoundedCornerShape(12.dp))
-                .border(1.dp, ObsidianHairline, RoundedCornerShape(12.dp))
-                .verticalScroll(rememberScrollState())
-                .padding(if (compactHeight) 8.dp else 12.dp),
-        verticalArrangement = Arrangement.spacedBy(if (compactHeight) 4.dp else 8.dp),
-    ) {
-        // TASK-009A §2.3: responsive header so VALUE | VELOCITY + Copy/Paste never
-        // clip on narrow side panels (251 dp foldable inner, 296 dp landscape drawer).
-        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
-            val segmented: @Composable (Modifier) -> Unit = { barModifier ->
-                ObsidianSegmentedBar(
-                    items = listOf("VALUE", "VELOCITY"),
-                    selectedIndex = if (currentMode == GraphEditorMode.VALUE) 0 else 1,
-                    onSelect = { idx ->
-                        val m = if (idx == 0) GraphEditorMode.VALUE else GraphEditorMode.VELOCITY
-                        localMode = m
-                        onModeChange(m)
-                    },
-                    minTouchTarget = 44.dp,
-                    modifier = barModifier,
-                )
-            }
-            if (maxWidth >= 300.dp) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    segmented(Modifier.weight(1f))
-                    if (onCopyCurve != null) {
-                        TextButton(
-                            onClick = onCopyCurve,
-                            enabled = canCopyCurve,
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                            modifier = Modifier.defaultMinSize(minWidth = 44.dp, minHeight = 44.dp),
-                        ) {
-                            Text("Copy", maxLines = 1, softWrap = false)
-                        }
-                    }
-                    if (onPasteCurve != null) {
-                        TextButton(
-                            onClick = onPasteCurve,
-                            enabled = canPasteCurve,
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                            modifier = Modifier.defaultMinSize(minWidth = 44.dp, minHeight = 44.dp),
-                        ) {
-                            Text("Paste", maxLines = 1, softWrap = false)
-                        }
-                    }
+    BoxWithConstraints(modifier = modifier.fillMaxWidth()) {
+        val compactHeight = maxHeight < 360.dp || isCompactLandscape
+        val rulerHeight = if (isCompactLandscape) 32.dp else 44.dp
+        val canvasHeight = if (compactHeight) 80.dp else 140.dp
+        val rootPadding = if (compactHeight) 6.dp else 12.dp
+        Column(
+            modifier =
+                Modifier
+                    .fillMaxWidth()
+                    .background(ObsidianPanel, RoundedCornerShape(12.dp))
+                    .border(1.dp, ObsidianHairline, RoundedCornerShape(12.dp))
+                    .verticalScroll(rememberScrollState())
+                    .padding(rootPadding),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            // TASK-009A §2.3: responsive header so VALUE | VELOCITY + Copy/Paste never
+            // clip on narrow side panels (251 dp foldable inner, 296 dp landscape drawer).
+            BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                val segmented: @Composable (Modifier) -> Unit = { barModifier ->
+                    ObsidianSegmentedBar(
+                        items = listOf("VALUE", "VELOCITY"),
+                        selectedIndex = if (currentMode == GraphEditorMode.VALUE) 0 else 1,
+                        onSelect = { idx ->
+                            val m = if (idx == 0) GraphEditorMode.VALUE else GraphEditorMode.VELOCITY
+                            localMode = m
+                            onModeChange(m)
+                        },
+                        minTouchTarget = 44.dp,
+                        modifier = barModifier,
+                    )
                 }
-            } else {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    segmented(Modifier.fillMaxWidth())
+                if (maxWidth >= 300.dp) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
+                        segmented(Modifier.weight(1f))
                         if (onCopyCurve != null) {
                             TextButton(
                                 onClick = onCopyCurve,
                                 enabled = canCopyCurve,
-                                modifier = Modifier.weight(1f).defaultMinSize(minHeight = 44.dp),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                modifier = Modifier.defaultMinSize(minWidth = 44.dp, minHeight = 44.dp),
                             ) {
                                 Text("Copy", maxLines = 1, softWrap = false)
                             }
@@ -201,120 +196,384 @@ fun DualModeGraphEditor(
                             TextButton(
                                 onClick = onPasteCurve,
                                 enabled = canPasteCurve,
-                                modifier = Modifier.weight(1f).defaultMinSize(minHeight = 44.dp),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                modifier = Modifier.defaultMinSize(minWidth = 44.dp, minHeight = 44.dp),
                             ) {
                                 Text("Paste", maxLines = 1, softWrap = false)
                             }
                         }
                     }
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        segmented(Modifier.fillMaxWidth())
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            if (onCopyCurve != null) {
+                                TextButton(
+                                    onClick = onCopyCurve,
+                                    enabled = canCopyCurve,
+                                    modifier = Modifier.weight(1f).defaultMinSize(minHeight = 44.dp),
+                                ) {
+                                    Text("Copy", maxLines = 1, softWrap = false)
+                                }
+                            }
+                            if (onPasteCurve != null) {
+                                TextButton(
+                                    onClick = onPasteCurve,
+                                    enabled = canPasteCurve,
+                                    modifier = Modifier.weight(1f).defaultMinSize(minHeight = 44.dp),
+                                ) {
+                                    Text("Paste", maxLines = 1, softWrap = false)
+                                }
+                            }
+                        }
+                    }
                 }
             }
-        }
 
-        // canvas + axis labels
-        Box(
-            modifier =
-                Modifier
-                    .fillMaxWidth()
-                    .height(
-                        canvasHeight,
-                    ).background(ObsidianCanvas, RoundedCornerShape(8.dp)),
-        ) {
-            GraphCanvas(
-                modifier = Modifier.matchParentSize(),
+            // Keyframe nav bar (leaf derivedStateOf isolation)
+            GraphKeyframeNavLeaf(
                 curve = curve,
-                mode = currentMode,
-                easing = easing,
-                handleHitRadiusPx = handleHitRadiusPx,
-                haptics = haptics,
-                onCurveChanged = onCurveChanged,
+                playheadUsProvider = playheadUsProvider,
+                clipDurationUs = clipDurationUs,
+                onSeekPlayhead = onSeekPlayhead,
                 onCurveCommit = onCurveCommit,
+                onCurveChanged = onCurveChanged,
             )
-            // tabular monospace axis labels
-            Text(
-                text = "t (s)",
-                color = InkSecondary,
-                style = KinetixTimecodeStyle,
-                modifier = Modifier.align(Alignment.BottomStart).padding(4.dp),
-            )
-            Text(
-                text = if (currentMode == GraphEditorMode.VALUE) "value" else "speed ×",
-                color = InkSecondary,
-                style = KinetixTimecodeStyle,
-                modifier = Modifier.align(Alignment.TopStart).padding(4.dp),
-            )
-        }
 
-        // parameter selector strip (VALUE mode): choose which real
-        // ParamChannel curve this editor binds to.
-        if (currentMode == GraphEditorMode.VALUE && paramOptions.isNotEmpty()) {
+            // Dedicated scrubbable time ruler (44dp primary / 32dp compact landscape)
+            GraphTimeRuler(
+                curve = curve,
+                clipDurationUs = clipDurationUs,
+                rulerHeight = rulerHeight,
+                playheadUsProvider = playheadUsProvider,
+                onScrubPlayhead = onScrubPlayhead,
+            )
+
+            // canvas + axis labels
+            Box(
+                modifier =
+                    Modifier
+                        .fillMaxWidth()
+                        .height(canvasHeight)
+                        .semantics { contentDescription = "curve_graph_canvas" }
+                        .background(ObsidianCanvas, RoundedCornerShape(8.dp)),
+            ) {
+                GraphCanvas(
+                    modifier = Modifier.matchParentSize(),
+                    curve = curve,
+                    mode = currentMode,
+                    easing = easing,
+                    handleHitRadiusPx = handleHitRadiusPx,
+                    haptics = haptics,
+                    onCurveChanged = onCurveChanged,
+                    onCurveCommit = onCurveCommit,
+                    playheadUsProvider = playheadUsProvider,
+                    clipDurationUs = clipDurationUs,
+                    valueBounds = valueBounds,
+                    selectedKeyIndex = selectedKeyIndex,
+                    selectedSegmentIndex = selectedSegmentIndex,
+                    onSelectKey = onSelectKey,
+                    onSelectSegment = onSelectSegment,
+                )
+                // tabular monospace axis labels
+                Text(
+                    text = "t (s)",
+                    color = InkSecondary,
+                    style = KinetixTimecodeStyle,
+                    modifier = Modifier.align(Alignment.BottomStart).padding(4.dp),
+                )
+                Text(
+                    text = if (currentMode == GraphEditorMode.VALUE) "value" else "speed ×",
+                    color = InkSecondary,
+                    style = KinetixTimecodeStyle,
+                    modifier = Modifier.align(Alignment.TopStart).padding(4.dp),
+                )
+            }
+
+            // parameter selector strip (VALUE mode): choose which real
+            // ParamChannel curve this editor binds to.
+            if (currentMode == GraphEditorMode.VALUE && paramOptions.isNotEmpty()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    paramOptions.forEach { target ->
+                        EasingChip(
+                            label = target.label,
+                            selected =
+                                selectedParam != null &&
+                                    selectedParam.nodeId == target.nodeId &&
+                                    selectedParam.paramKey == target.paramKey,
+                            onClick = { onSelectParam(target) },
+                        )
+                    }
+                }
+            }
+
+            if (!emptyMessage.isNullOrBlank()) {
+                Text(
+                    text = emptyMessage,
+                    color = InkSecondary,
+                    style = KinetixTimecodeStyle,
+                    modifier = Modifier.padding(horizontal = 4.dp),
+                )
+            }
+
+            // one-tap easing preset chips (horizontally scrollable on compact phones)
             Row(
                 modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                paramOptions.forEach { target ->
+                GRAPH_EASING_PRESETS.forEach { preset ->
                     EasingChip(
-                        label = target.label,
-                        selected =
-                            selectedParam != null &&
-                                selectedParam.nodeId == target.nodeId &&
-                                selectedParam.paramKey == target.paramKey,
-                        onClick = { onSelectParam(target) },
+                        label = preset.label,
+                        // exact Easing value equality (only active preset highlights)
+                        selected = easing == preset.easing,
+                        onClick = {
+                            onEasingChanged(preset.easing)
+                            onSegmentEasingCommit(selectedSegmentIndex, preset.easing)
+                        },
                     )
                 }
-            }
-        }
-
-        if (!emptyMessage.isNullOrBlank()) {
-            Text(
-                text = emptyMessage,
-                color = InkSecondary,
-                style = KinetixTimecodeStyle,
-                modifier = Modifier.padding(horizontal = 4.dp),
-            )
-        }
-
-        // one-tap easing preset chips (horizontally scrollable on compact phones)
-        Row(
-            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            GRAPH_EASING_PRESETS.forEach { preset ->
-                EasingChip(
-                    label = preset.label,
-                    // exact Easing value equality (only active preset highlights)
-                    selected = easing == preset.easing,
-                    onClick = {
-                        // Discrete tap: live-preview signal, then one commit
-                        // (skipped when commit defaults to the changed callback).
-                        onEasingChanged(preset.easing)
-                        if (onEasingCommit !== onEasingChanged) onEasingCommit(preset.easing)
-                    },
-                )
-            }
-            if (currentMode == GraphEditorMode.VELOCITY && onResetSpeedToConstant != null) {
-                TextButton(
-                    onClick = onResetSpeedToConstant,
-                    modifier = Modifier.defaultMinSize(minWidth = 44.dp, minHeight = 44.dp),
-                ) {
-                    Text("Reset 1x", color = KinetixCyan, style = KinetixTimecodeStyle, maxLines = 1)
+                EasingChip(label = "Apply All", selected = false, onClick = { onApplyEasingToAll(easing) })
+                if (currentMode == GraphEditorMode.VELOCITY && onResetSpeedToConstant != null) {
+                    TextButton(
+                        onClick = onResetSpeedToConstant,
+                        modifier = Modifier.defaultMinSize(minWidth = 44.dp, minHeight = 44.dp),
+                    ) {
+                        Text("Reset 1x", color = KinetixCyan, style = KinetixTimecodeStyle, maxLines = 1)
+                    }
                 }
             }
-        }
 
-        // interactive AnalyticalSpringSolver XY pad when Spring active
-        if (easing is Easing.Spring) {
-            SpringXyPad(
-                easing = easing,
-                onSpringChanged = { onEasingChanged(it) },
-                onSpringCommit = { onEasingCommit(it) },
-                haptics = haptics,
+            // interactive AnalyticalSpringSolver XY pad when Spring active
+            if (easing is Easing.Spring) {
+                SpringXyPad(
+                    easing = easing,
+                    onSpringChanged = { onEasingChanged(it) },
+                    onSpringCommit = { seg -> onSegmentEasingCommit(selectedSegmentIndex, seg) },
+                    haptics = haptics,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun GraphKeyframeNavLeaf(
+    curve: KeyframeCurve<Float>,
+    playheadUsProvider: () -> Long,
+    clipDurationUs: Long,
+    onSeekPlayhead: (Long) -> Unit,
+    onCurveCommit: (KeyframeCurve<Float>, String) -> Unit,
+    onCurveChanged: (KeyframeCurve<Float>) -> Unit,
+) {
+    val provider by rememberUpdatedState(playheadUsProvider)
+    val nearKeyIdxState = remember(curve) { derivedStateOf { GraphEditorMath.hasKeyframeNear(curve, provider()) } }
+    val canPrevState =
+        remember(curve) { derivedStateOf { GraphEditorMath.prevKeyframeTimeUs(curve, provider()) != null } }
+    val canNextState =
+        remember(curve) { derivedStateOf { GraphEditorMath.nextKeyframeTimeUs(curve, provider()) != null } }
+    val nearKeyIdx = nearKeyIdxState.value
+    val canPrev = canPrevState.value
+    val canNext = canNextState.value
+    val currentCurve by rememberUpdatedState(curve)
+    val currentCommit by rememberUpdatedState(onCurveCommit)
+    val currentChanged by rememberUpdatedState(onCurveChanged)
+    Row(
+        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            Modifier
+                .defaultMinSize(
+                    minWidth = 44.dp,
+                    minHeight = 44.dp,
+                ).clickable(role = Role.Button, enabled = canPrev) {
+                    GraphEditorMath.prevKeyframeTimeUs(currentCurve, provider())?.let(onSeekPlayhead)
+                }.padding(horizontal = 8.dp, vertical = 6.dp),
+            contentAlignment = Alignment.Center,
+        ) { Text(text = "<", color = InkPrimary, maxLines = 1, softWrap = false) }
+        Box(
+            Modifier
+                .defaultMinSize(minWidth = 64.dp, minHeight = 44.dp)
+                .clickable(role = Role.Button) {
+                    val t = provider()
+                    val updated =
+                        if (nearKeyIdx >= 0 && currentCurve.keyframes.size > 1) {
+                            GraphEditorMath.deleteKeyframeAt(currentCurve, nearKeyIdx)
+                        } else {
+                            val v =
+                                runCatching {
+                                    com.kinetix3d.evaluator.KeyframeEvaluator.evaluateFloat(
+                                        currentCurve,
+                                        t,
+                                    )
+                                }.getOrElse { 0f }
+                            GraphEditorMath.addOrUpdateKeyframe(currentCurve, t, v, clipDurationUs)
+                        }
+                    currentChanged(updated)
+                    currentCommit(updated, "key_toggle")
+                }.padding(horizontal = 8.dp, vertical = 6.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text =
+                    if (nearKeyIdx >= 0 &&
+                        curve.keyframes.size > 1
+                    ) {
+                        "− Key"
+                    } else {
+                        "+ Key"
+                    },
+                color = InkPrimary,
+                maxLines = 1,
+                softWrap = false,
+            )
+        }
+        Box(
+            Modifier
+                .defaultMinSize(
+                    minWidth = 44.dp,
+                    minHeight = 44.dp,
+                ).clickable(role = Role.Button, enabled = canNext) {
+                    GraphEditorMath.nextKeyframeTimeUs(currentCurve, provider())?.let(onSeekPlayhead)
+                }.padding(horizontal = 8.dp, vertical = 6.dp),
+            contentAlignment = Alignment.Center,
+        ) { Text(text = ">", color = InkPrimary, maxLines = 1, softWrap = false) }
+        // selected keyframe readout (reads provider only via derived above; format from near key if any)
+        val readoutText =
+            if (nearKeyIdx >= 0) {
+                val k = curve.keyframes.getOrNull(nearKeyIdx)
+                if (k != null) "%.2fs · %.2f".format(k.timeUs / 1_000_000f, k.value) else ""
+            } else {
+                ""
+            }
+        if (readoutText.isNotEmpty()) {
+            Box(
+                Modifier
+                    .defaultMinSize(
+                        minWidth = 104.dp,
+                        minHeight = 44.dp,
+                    ).padding(horizontal = 8.dp, vertical = 6.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = readoutText,
+                    color = InkSecondary,
+                    style = KinetixTimecodeStyle.copy(fontFeatureSettings = "tnum"),
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Clip,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun GraphTimeRuler(
+    curve: KeyframeCurve<Float>,
+    clipDurationUs: Long,
+    rulerHeight: androidx.compose.ui.unit.Dp,
+    playheadUsProvider: () -> Long,
+    onScrubPlayhead: (Long) -> Unit,
+) {
+    val currentOnScrub by rememberUpdatedState(onScrubPlayhead)
+    val currentProvider by rememberUpdatedState(playheadUsProvider)
+    val currentDuration by rememberUpdatedState(clipDurationUs)
+    Box(
+        modifier =
+            Modifier
+                .fillMaxWidth()
+                .height(rulerHeight)
+                .pointerInput(Unit) {
+                    awaitPointerEventScope {
+                        var scrubbing = false
+                        try {
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val change = event.changes.firstOrNull() ?: continue
+                                val w = size.width.toFloat()
+                                if (w <= 0f) continue
+                                when (event.type) {
+                                    PointerEventType.Press -> {
+                                        scrubbing = true
+                                        change.consume()
+                                        val frac = (change.position.x / w).coerceIn(0f, 1f)
+                                        currentOnScrub((frac * currentDuration).toLong())
+                                    }
+
+                                    PointerEventType.Move -> {
+                                        if (scrubbing) {
+                                            change.consume()
+                                            val frac = (change.position.x / w).coerceIn(0f, 1f)
+                                            currentOnScrub((frac * currentDuration).toLong())
+                                        }
+                                    }
+
+                                    PointerEventType.Release -> {
+                                        scrubbing = false
+                                        change.consume()
+                                    }
+
+                                    else -> {}
+                                }
+                            }
+                        } finally {
+                            scrubbing = false
+                        }
+                    }
+                },
+    ) {
+        Canvas(modifier = Modifier.matchParentSize()) {
+            val w = size.width
+            val h = size.height
+            val tickColor = ObsidianHairline
+            val cy = h / 2f
+            drawLine(
+                tickColor,
+                androidx.compose.ui.geometry
+                    .Offset(0f, cy),
+                androidx.compose.ui.geometry
+                    .Offset(w, cy),
+                strokeWidth = 1f,
+            )
+            val ticks = 10
+            for (i in 0..ticks) {
+                val x = w * i / ticks
+                drawLine(
+                    tickColor,
+                    androidx.compose.ui.geometry
+                        .Offset(x, cy - 4.dp.toPx()),
+                    androidx.compose.ui.geometry.Offset(
+                        x,
+                        cy + 4.dp.toPx(),
+                    ),
+                    strokeWidth = 1f,
+                )
+            }
+            val dur = currentDuration.coerceAtLeast(1L)
+            val frac = (currentProvider().toFloat() / dur).coerceIn(0f, 1f)
+            drawLine(
+                KinetixCyan,
+                androidx.compose.ui.geometry
+                    .Offset(w * frac, 2.dp.toPx()),
+                androidx.compose.ui.geometry
+                    .Offset(w * frac, h - 2.dp.toPx()),
+                strokeWidth = 2.dp.toPx(),
             )
         }
     }
 }
+
+private enum class GraphDragTarget { NONE, KEYFRAME, OUT_HANDLE, IN_HANDLE }
 
 @Composable
 private fun GraphCanvas(
@@ -325,150 +584,373 @@ private fun GraphCanvas(
     handleHitRadiusPx: Float,
     haptics: HapticsAndInputApiManager,
     onCurveChanged: (KeyframeCurve<Float>) -> Unit,
-    onCurveCommit: (KeyframeCurve<Float>) -> Unit = {},
+    onCurveCommit: (KeyframeCurve<Float>, String) -> Unit = { _, _ -> },
+    playheadUsProvider: () -> Long = { 0L },
+    clipDurationUs: Long = 1_000_000L,
+    valueBounds: CurveValueBounds = CurveValueBounds(-1f, 1f),
+    selectedKeyIndex: Int = 0,
+    selectedSegmentIndex: Int = 0,
+    onSelectKey: (Int) -> Unit = {},
+    onSelectSegment: (Int) -> Unit = {},
 ) {
-    // non-recomp drag state
     val drag =
         remember {
             object {
-                var active = false
+                var target: GraphDragTarget = GraphDragTarget.NONE
+                var keyIndex = -1
+                var segmentIndex = -1
             }
         }
-    // Updated-state reads inside a never-restarting pointerInput(Unit) coroutine:
-    // live preview callbacks/curve changes must not restart the gesture mid-drag.
     val currentCurve by rememberUpdatedState(curve)
     val currentMode by rememberUpdatedState(mode)
     val currentHandleHitRadiusPx by rememberUpdatedState(handleHitRadiusPx)
     val currentOnCurveChanged by rememberUpdatedState(onCurveChanged)
     val currentOnCurveCommit by rememberUpdatedState(onCurveCommit)
+    val currentProvider by rememberUpdatedState(playheadUsProvider)
+    val currentDuration by rememberUpdatedState(clipDurationUs)
+    val currentBounds by rememberUpdatedState(valueBounds)
+    val currentSelectedSegment by rememberUpdatedState(selectedSegmentIndex)
+    val currentOnSelectKey by rememberUpdatedState(onSelectKey)
+    val currentOnSelectSegment by rememberUpdatedState(onSelectSegment)
+    val currentSelectedKey by rememberUpdatedState(selectedKeyIndex)
+
+    fun yRangeFor(
+        c: KeyframeCurve<Float>,
+        m: GraphEditorMode,
+    ): Pair<Float, Float> {
+        val b = currentBounds
+        return GraphEditorMath.computeDynamicYRange(c, b, m)
+    }
+
+    fun valueToYLocal(
+        v: Float,
+        h: Float,
+        yMin: Float,
+        yMax: Float,
+    ): Float {
+        val range = (yMax - yMin).coerceAtLeast(1e-4f)
+        return h * (1f - ((v - yMin) / range).coerceIn(0f, 1f))
+    }
+
+    fun yToValueLocal(
+        py: Float,
+        h: Float,
+        yMin: Float,
+        yMax: Float,
+    ): Float {
+        val range = (yMax - yMin).coerceAtLeast(1e-4f)
+        return yMin + (1f - (py / h).coerceIn(0f, 1f)) * range
+    }
 
     Canvas(
         modifier =
             modifier.pointerInput(Unit) {
                 awaitPointerEventScope {
                     var pendingCurve: KeyframeCurve<Float>? = null
-                    while (true) {
-                        val event = awaitPointerEvent()
-                        val change = event.changes.firstOrNull() ?: continue
-                        val w = size.width.toFloat()
-                        val h = size.height.toFloat()
-                        if (w <= 0f || h <= 0f) continue
-                        // handleHitRadiusPx is read through updated state so the
-                        // >=28.dp hit radius can change without restarting the drag.
-                        @Suppress("UNUSED_VARIABLE")
-                        val hitRadiusPx = currentHandleHitRadiusPx
-                        when (event.type) {
-                            PointerEventType.Press -> {
-                                drag.active = true
-                                pendingCurve = null
-                                change.consume()
-                            }
+                    try {
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull() ?: continue
+                            val w = size.width.toFloat()
+                            val h = size.height.toFloat()
+                            if (w <= 0f || h <= 0f) continue
+                            val hitRadiusPx = currentHandleHitRadiusPx
+                            val liveCurve = currentCurve
+                            val (yMin, yMax) = yRangeFor(liveCurve, currentMode)
+                            val duration = currentDuration.coerceAtLeast(1L)
 
-                            PointerEventType.Release -> {
-                                drag.active = false
-                                change.consume()
-                                pendingCurve?.let { currentOnCurveCommit(it) }
-                                pendingCurve = null
-                            }
+                            fun xForTime(t: Long): Float = (t.toFloat() / duration) * w
 
-                            PointerEventType.Move -> {
-                                change.consume()
-                                // non-recomp drag updates; snapping + haptic on snap
-                                val liveCurve = currentCurve
-                                if (drag.active && liveCurve.keyframes.isNotEmpty()) {
-                                    val keys = liveCurve.keyframes
-                                    val startUs = liveCurve.startTimeUs
-                                    val endUs = liveCurve.endTimeUs.coerceAtLeast(startUs + 1)
-                                    // map tap to time + value
-                                    val nx = (change.position.x / w).coerceIn(0f, 1f)
-                                    val ny = (1f - change.position.y / h).coerceIn(0f, 1f)
-                                    val snapped =
-                                        if (currentMode == GraphEditorMode.VELOCITY) {
-                                            val rawSpeed = 0.1f + ny * 3.9f
-                                            val snappedSpeed =
-                                                GraphEditorMath.snapToPreset(
-                                                    rawSpeed,
-                                                    targets = listOf(0.5f, 1f, 2f, 4f),
-                                                    threshold = 0.1f,
-                                                )
-                                            if (snappedSpeed != rawSpeed) haptics.clickKeyframeSnap()
-                                            snappedSpeed
+                            fun timeForX(x: Float): Long = ((x / w).coerceIn(0f, 1f) * duration).toLong()
+                            when (event.type) {
+                                PointerEventType.Press -> {
+                                    change.consume()
+                                    pendingCurve = null
+                                    drag.target = GraphDragTarget.NONE
+                                    if (liveCurve.keyframes.isEmpty()) continue
+                                    // 1. handles of selected segment
+                                    val segIdx =
+                                        currentSelectedSegment.coerceIn(
+                                            0,
+                                            (liveCurve.keyframes.size - 2).coerceAtLeast(0),
+                                        )
+                                    val segEasing =
+                                        if (liveCurve.keyframes.size >=
+                                            2
+                                        ) {
+                                            liveCurve.segmentEasing(segIdx)
                                         } else {
-                                            // VALUE plots [-1f, 1f] across [h, 0] (valueToY):
-                                            // map the normalized canvas Y 1:1 so diamonds and
-                                            // touch coordinates align and negatives are reachable.
-                                            val rawValue = -1f + 2f * ny
-                                            val snappedValue = GraphEditorMath.snapToPreset(rawValue)
-                                            if (snappedValue != rawValue) haptics.clickKeyframeSnap()
-                                            snappedValue
+                                            Easing.Linear
                                         }
-                                    // find nearest keyframe to retime/set value
-                                    val idx = nearestKeyIndex(keys, startUs, endUs, nx)
-                                    val updated = keys.toMutableList()
-                                    updated[idx] = updated[idx].copy(value = snapped)
-                                    val updatedCurve =
-                                        liveCurve.copy(keyframes = updated.sortedBy { it.timeUs })
-                                    pendingCurve = updatedCurve
-                                    currentOnCurveChanged(updatedCurve)
+                                    if (segEasing is Easing.CubicBezier && liveCurve.keyframes.size >= 2) {
+                                        val k0 = liveCurve.keyframes[segIdx]
+                                        val k1 = liveCurve.keyframes[segIdx + 1]
+                                        val x0 = xForTime(k0.timeUs)
+                                        val y0 = valueToYLocal(k0.value, h, yMin, yMax)
+                                        val x1 = xForTime(k1.timeUs)
+                                        val y1 = valueToYLocal(k1.value, h, yMin, yMax)
+                                        val handles = GraphEditorMath.computeBezierHandles(x0, y0, x1, y1, segEasing, h)
+                                        val outPos =
+                                            androidx.compose.ui.geometry
+                                                .Offset(handles.outX, handles.outY)
+                                        val inPos =
+                                            androidx.compose.ui.geometry
+                                                .Offset(handles.inX, handles.inY)
+                                        if (kotlin.math.hypot(
+                                                (change.position.x - outPos.x).toDouble(),
+                                                (
+                                                    change.position.y -
+                                                        outPos.y
+                                                ).toDouble(),
+                                            ) <=
+                                            hitRadiusPx
+                                        ) {
+                                            drag.target = GraphDragTarget.OUT_HANDLE
+                                            drag.segmentIndex = segIdx
+                                            drag.keyIndex =
+                                                segIdx
+                                            currentOnSelectSegment(segIdx)
+                                            currentOnSelectKey(segIdx)
+                                        } else if (kotlin.math.hypot(
+                                                (change.position.x - inPos.x).toDouble(),
+                                                (
+                                                    change.position.y -
+                                                        inPos.y
+                                                ).toDouble(),
+                                            ) <=
+                                            hitRadiusPx
+                                        ) {
+                                            drag.target = GraphDragTarget.IN_HANDLE
+                                            drag.segmentIndex = segIdx
+                                            drag.keyIndex =
+                                                segIdx + 1
+                                            currentOnSelectSegment(segIdx)
+                                            currentOnSelectKey(segIdx + 1)
+                                        }
+                                    }
+                                    // 2. keyframe diamonds
+                                    if (drag.target == GraphDragTarget.NONE) {
+                                        var bestIdx = -1
+                                        var bestDist = hitRadiusPx
+                                        liveCurve.keyframes.forEachIndexed { idx, k ->
+                                            val px = xForTime(k.timeUs)
+                                            val py = valueToYLocal(k.value, h, yMin, yMax)
+                                            val d =
+                                                kotlin.math
+                                                    .hypot(
+                                                        (change.position.x - px).toDouble(),
+                                                        (
+                                                            change.position.y -
+                                                                py
+                                                        ).toDouble(),
+                                                    ).toFloat()
+                                            if (d <= bestDist) {
+                                                bestDist = d
+                                                bestIdx = idx
+                                            }
+                                        }
+                                        if (bestIdx >= 0) {
+                                            drag.target = GraphDragTarget.KEYFRAME
+                                            drag.keyIndex = bestIdx
+                                            val seg =
+                                                if (bestIdx <
+                                                    liveCurve.keyframes.size - 1
+                                                ) {
+                                                    bestIdx
+                                                } else {
+                                                    (bestIdx - 1).coerceAtLeast(0)
+                                                }
+                                            drag.segmentIndex = seg
+                                            currentOnSelectKey(bestIdx)
+                                            currentOnSelectSegment(seg)
+                                        }
+                                    }
                                 }
-                            }
 
-                            else -> {}
+                                PointerEventType.Move -> {
+                                    if (drag.target != GraphDragTarget.NONE) change.consume()
+                                    when (drag.target) {
+                                        GraphDragTarget.OUT_HANDLE, GraphDragTarget.IN_HANDLE -> {
+                                            val segIdx =
+                                                drag.segmentIndex.coerceIn(
+                                                    0,
+                                                    (liveCurve.keyframes.size - 2).coerceAtLeast(0),
+                                                )
+                                            if (liveCurve.keyframes.size >= 2) {
+                                                val segEasing = liveCurve.segmentEasing(segIdx)
+                                                val bezier = segEasing as? Easing.CubicBezier ?: Easing.CubicBezier()
+                                                val k0 = liveCurve.keyframes[segIdx]
+                                                val k1 =
+                                                    liveCurve.keyframes[
+                                                        segIdx +
+                                                            1,
+                                                    ]
+                                                val x0 = xForTime(k0.timeUs)
+                                                val y0 = valueToYLocal(k0.value, h, yMin, yMax)
+                                                val x1 = xForTime(k1.timeUs)
+                                                val y1 = valueToYLocal(k1.value, h, yMin, yMax)
+                                                val (updatedBezier, snapped) =
+                                                    GraphEditorMath.bezierFromHandleDrag(
+                                                        x0,
+                                                        y0,
+                                                        x1,
+                                                        y1,
+                                                        change.position.x,
+                                                        change.position.y,
+                                                        drag.target == GraphDragTarget.OUT_HANDLE,
+                                                        bezier,
+                                                        h,
+                                                    )
+                                                if (snapped) haptics.clickKeyframeSnap()
+                                                val updatedCurve =
+                                                    CurveGraphBinding.applyEasingToSegment(
+                                                        liveCurve,
+                                                        segIdx,
+                                                        updatedBezier,
+                                                    )
+                                                pendingCurve = updatedCurve
+                                                currentOnCurveChanged(updatedCurve)
+                                            }
+                                        }
+
+                                        GraphDragTarget.KEYFRAME -> {
+                                            val idx = drag.keyIndex
+                                            if (idx in liveCurve.keyframes.indices) {
+                                                val newTime = timeForX(change.position.x)
+                                                val newValue = yToValueLocal(change.position.y, h, yMin, yMax)
+                                                val updatedCurve =
+                                                    GraphEditorMath.retimeAndSetKeyframe(
+                                                        liveCurve,
+                                                        idx,
+                                                        newTime,
+                                                        newValue,
+                                                        duration,
+                                                    )
+                                                pendingCurve = updatedCurve
+                                                currentOnCurveChanged(updatedCurve)
+                                            }
+                                        }
+
+                                        else -> {}
+                                    }
+                                }
+
+                                PointerEventType.Release -> {
+                                    change.consume()
+                                    val src =
+                                        if (drag.target == GraphDragTarget.OUT_HANDLE ||
+                                            drag.target == GraphDragTarget.IN_HANDLE
+                                        ) {
+                                            "handle_drag"
+                                        } else {
+                                            "key_drag"
+                                        }
+                                    pendingCurve?.let { currentOnCurveCommit(it, src) }
+                                    pendingCurve = null
+                                    drag.target = GraphDragTarget.NONE
+                                }
+
+                                else -> {}
+                            }
                         }
+                    } finally {
+                        drag.target = GraphDragTarget.NONE
                     }
                 }
             },
     ) {
         val w = size.width
         val h = size.height
-        // background
         drawRect(ObsidianCanvas)
-        // grid
+        val (dynMin, dynMax) = GraphEditorMath.computeDynamicYRange(curve, valueBounds, mode)
         val grid = ObsidianHairline
         for (i in 1..3) {
             val yy = h * i / 4f
             drawLine(grid, Offset(0f, yy), Offset(w, yy), strokeWidth = 1f)
         }
-        // curve samples
+        // Y tick labels drawn as small rects fallback (text in overlays handled by parent); draw tick lines
         val keys = curve.keyframes
         if (keys.size >= 2) {
-            val startUs = curve.startTimeUs
-            val endUs = curve.endTimeUs.coerceAtLeast(startUs + 1)
-            val path = Path()
-            val steps = 96
-            for (i in 0..steps) {
-                val t = startUs + (endUs - startUs) * i / steps
-                val v =
-                    if (mode == GraphEditorMode.VALUE) {
-                        GraphEditorMath.sampleValueCurve(curve, t)
-                    } else {
-                        // VELOCITY plots the speed-multiplier curve itself, not
-                        // its dV/dt derivative (see valueToY 0..4 mapping below).
-                        GraphEditorMath.sampleValueCurve(curve, t)
-                    }
-                val px = w * i / steps
-                val py = valueToY(v, h, mode)
-                if (i == 0) path.moveTo(px, py) else path.lineTo(px, py)
-            }
-            drawPath(path, KinetixCyan, style = Stroke(width = 2.dp.toPx()))
+            val duration = clipDurationUs.coerceAtLeast(1L)
 
-            // keyframe diamonds + bezier handles
-            keys.forEachIndexed { i, k ->
-                val nx = ((k.timeUs - startUs).toFloat() / (endUs - startUs)).coerceIn(0f, 1f)
-                val px = w * nx
-                val py = valueToY(k.value, h, mode)
-                // incoming/outgoing handles for CubicBezier
-                val e = curve.segmentEasing(i.coerceAtMost(keys.size - 2).coerceAtLeast(0))
-                if (e is Easing.CubicBezier && i < keys.size) {
-                    val segLen = (1f / keys.size.coerceAtLeast(1)) * w
-                    val out = Offset(px + e.x1.coerceIn(0f, 1f) * segLen, py - e.y1 * (h * 0.25f))
-                    val inP = Offset(px + e.x2.coerceIn(0f, 1f) * segLen, py - e.y2 * (h * 0.25f))
-                    drawLine(KinetixCyan.copy(alpha = 0.5f), Offset(px, py), out, strokeWidth = 1f)
-                    drawLine(KinetixCyan.copy(alpha = 0.5f), Offset(px, py), inP, strokeWidth = 1f)
-                    drawCircle(KinetixCyan, 4.dp.toPx(), out)
-                    drawCircle(KinetixCyan, 4.dp.toPx(), inP)
+            fun xFor(t: Long): Float = (t.toFloat() / duration) * w
+
+            fun yFor(v: Float): Float {
+                val range = (dynMax - dynMin).coerceAtLeast(1e-4f)
+                return h * (1f - ((v - dynMin) / range).coerceIn(0f, 1f))
+            }
+            // segments
+            for (seg in 0 until keys.size - 1) {
+                val path = Path()
+                val steps = 48
+                val isActive = seg == selectedSegmentIndex
+                for (i in 0..steps) {
+                    val t = keys[seg].timeUs + (keys[seg + 1].timeUs - keys[seg].timeUs) * i / steps
+                    val v =
+                        if (mode ==
+                            GraphEditorMode.VALUE
+                        ) {
+                            GraphEditorMath.sampleValueCurve(curve, t)
+                        } else {
+                            GraphEditorMath.sampleVelocityCurve(curve, t)
+                        }
+                    val dynamicV = if (mode == GraphEditorMode.VELOCITY) v else v
+                    val px = xFor(t)
+                    val py = yFor(dynamicV)
+                    if (i == 0) path.moveTo(px, py) else path.lineTo(px, py)
                 }
-                // diamond
+                drawPath(
+                    path,
+                    if (isActive) KinetixCyan else KinetixCyan.copy(alpha = 0.55f),
+                    style = Stroke(width = if (isActive) 2.5.dp.toPx() else 1.8.dp.toPx()),
+                )
+            }
+            // handles for selected segment (and all bezier segments faint)
+            for (seg in 0 until keys.size - 1) {
+                val e = curve.segmentEasing(seg)
+                if (e is Easing.CubicBezier) {
+                    val k0 = keys[seg]
+                    val k1 = keys[seg + 1]
+                    val x0 = xFor(k0.timeUs)
+                    val y0 = yFor(k0.value)
+                    val x1 = xFor(k1.timeUs)
+                    val y1 = yFor(k1.value)
+                    val handles = GraphEditorMath.computeBezierHandles(x0, y0, x1, y1, e, h)
+                    drawLine(
+                        KinetixCyan.copy(alpha = 0.5f),
+                        Offset(x0, y0),
+                        Offset(handles.outX, handles.outY),
+                        strokeWidth = 1f,
+                    )
+                    drawLine(
+                        KinetixCyan.copy(alpha = 0.5f),
+                        Offset(x1, y1),
+                        Offset(handles.inX, handles.inY),
+                        strokeWidth = 1f,
+                    )
+                    val r = if (seg == selectedSegmentIndex) 6.dp.toPx() else 4.dp.toPx()
+                    drawCircle(KinetixCyan, r, Offset(handles.outX, handles.outY))
+                    drawCircle(KinetixCyan, r, Offset(handles.inX, handles.inY))
+                    if (seg == selectedSegmentIndex) {
+                        drawCircle(
+                            androidx.compose.ui.graphics.Color.White,
+                            r,
+                            Offset(handles.outX, handles.outY),
+                            style = Stroke(width = 1.dp.toPx()),
+                        )
+                        drawCircle(
+                            androidx.compose.ui.graphics.Color.White,
+                            r,
+                            Offset(handles.inX, handles.inY),
+                            style = Stroke(width = 1.dp.toPx()),
+                        )
+                    }
+                }
+            }
+            // diamonds
+            keys.forEachIndexed { i, k ->
+                val px = xFor(k.timeUs)
+                val py = yFor(k.value)
                 val r = 5.dp.toPx()
                 val diamond = Path()
                 diamond.moveTo(px, py - r)
@@ -477,6 +959,25 @@ private fun GraphCanvas(
                 diamond.lineTo(px - r, py)
                 diamond.close()
                 drawPath(diamond, KinetixCyan)
+                if (i == selectedKeyIndex) {
+                    drawCircle(
+                        androidx.compose.ui.graphics.Color.White,
+                        r + 2.dp.toPx(),
+                        Offset(px, py),
+                        style = Stroke(width = 1.dp.toPx()),
+                    )
+                }
+            }
+            // playhead line (read provider inside draw scope only)
+            val ph = playheadUsProvider().toFloat()
+            val phX = (ph / duration) * w
+            if (phX in 0f..w) {
+                drawLine(
+                    com.kinetix3d.ui.theme.KinetixAmber,
+                    Offset(phX, 0f),
+                    Offset(phX, h),
+                    strokeWidth = 2.dp.toPx(),
+                )
             }
         }
     }

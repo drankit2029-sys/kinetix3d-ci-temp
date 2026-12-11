@@ -197,17 +197,18 @@ class PresetShareCardUiHelperTest {
             first.inputs.getValue("clipSource"),
         )
         assertTrue(first.enabled)
-        assertEquals(Vec2(x = 0.25f, y = 0f), first.canvasPosition)
+        assertEquals(Vec2(x = 735f, y = 0f), first.canvasPosition)
 
         val second = graph.nodes.getValue("preset_node_1")
         assertEquals("kinetix.glow", second.schemaId)
         assertEquals(ParamChannel.constant(0.75f), second.params.getValue("intensity"))
         assertEquals(NodeInput.FromNode("preset_node_0"), second.inputs.getValue("clipSource"))
-        assertEquals(Vec2(x = 0.5f, y = 0f), second.canvasPosition)
+        assertEquals(Vec2(x = 1470f, y = 0f), second.canvasPosition)
 
         val output = graph.nodes.getValue(NodeSchemaIds.GROUP_OUTPUT)
         assertEquals(NodeSchemaIds.GROUP_OUTPUT, output.schemaId)
         assertEquals(NodeInput.FromNode("preset_node_1"), output.inputs.getValue("clipSource"))
+        assertEquals(Vec2(x = 2205f, y = 0f), output.canvasPosition)
 
         assertIs<TopoSortResult.Success>(graph.topoSort())
     }

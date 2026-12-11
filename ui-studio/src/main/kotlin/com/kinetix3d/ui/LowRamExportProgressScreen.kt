@@ -21,7 +21,9 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
@@ -29,6 +31,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -38,6 +41,7 @@ import com.kinetix3d.ui.theme.InkPrimary
 import com.kinetix3d.ui.theme.InkSecondary
 import com.kinetix3d.ui.theme.KinetixCyan
 import com.kinetix3d.ui.theme.KinetixDanger
+import com.kinetix3d.ui.theme.KinetixOnCyan
 import com.kinetix3d.ui.theme.KinetixTimecodeStyle
 import com.kinetix3d.ui.theme.ObsidianCanvas
 import com.kinetix3d.ui.theme.ObsidianElevated
@@ -64,13 +68,19 @@ fun LowRamExportProgressScreen(
     modifier: Modifier = Modifier,
     title: String = "Exporting",
     projectLabel: String? = null,
+    onDone: () -> Unit = {},
+    onOpen: (String) -> Unit = {},
+    onShare: (String) -> Unit = {},
+    onRetry: () -> Unit = {},
 ) {
+    val heightDp = LocalConfiguration.current.screenHeightDp
+    val outerPadding = if (heightDp < 480) 12.dp else 24.dp
     Box(
         modifier =
             modifier
                 .fillMaxSize()
                 .background(ObsidianCanvas)
-                .padding(24.dp),
+                .padding(outerPadding),
         contentAlignment = Alignment.Center,
     ) {
         Column(
@@ -79,7 +89,8 @@ fun LowRamExportProgressScreen(
                     .fillMaxWidth()
                     .background(ObsidianPanel, RoundedCornerShape(12.dp))
                     .border(1.dp, ObsidianHairline, RoundedCornerShape(12.dp))
-                    .padding(20.dp),
+                    .padding(20.dp)
+                    .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(14.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
@@ -99,7 +110,97 @@ fun LowRamExportProgressScreen(
             }
             LowRamProgressReadout(exportStateFlow = exportStateFlow)
             CancelExportButton(exportStateFlow = exportStateFlow, onCancel = onCancel)
+            LowRamCompletionLeaf(
+                exportStateFlow = exportStateFlow,
+                onOpen = onOpen,
+                onShare = onShare,
+                onRetry = onRetry,
+                onDone = onDone,
+            )
         }
+    }
+}
+
+/** Persistent completion card: Success (Open/Share/Done) or Failure (Retry/Done). */
+@Composable
+private fun LowRamCompletionLeaf(
+    exportStateFlow: StateFlow<ExportState>,
+    onOpen: (String) -> Unit,
+    onShare: (String) -> Unit,
+    onRetry: () -> Unit,
+    onDone: () -> Unit,
+) {
+    val state by exportStateFlow.collectAsState()
+    when (val current = state) {
+        is ExportState.Success -> {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = "Export complete",
+                    color = InkPrimary,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    LowRamActionButton("Open", Modifier.weight(1f)) { onOpen(current.uri) }
+                    LowRamActionButton("Share", Modifier.weight(1f)) { onShare(current.uri) }
+                    LowRamActionButton("Done", Modifier.weight(1f), accent = true) { onDone() }
+                }
+            }
+        }
+
+        is ExportState.Failure -> {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = current.message,
+                    color = KinetixDanger,
+                    fontSize = 12.sp,
+                    maxLines = 2,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    LowRamActionButton("Retry", Modifier.weight(1f), accent = true) { onRetry() }
+                    LowRamActionButton("Done", Modifier.weight(1f)) { onDone() }
+                }
+            }
+        }
+
+        else -> {
+            Unit
+        }
+    }
+}
+
+@Composable
+private fun LowRamActionButton(
+    label: String,
+    modifier: Modifier = Modifier,
+    accent: Boolean = false,
+    onClick: () -> Unit,
+) {
+    Box(
+        modifier =
+            modifier
+                .defaultMinSize(minHeight = LOW_RAM_CANCEL_MIN_TARGET)
+                .clip(RoundedCornerShape(10.dp))
+                .background(if (accent) KinetixCyan else ObsidianElevated)
+                .border(1.dp, ObsidianHairline, RoundedCornerShape(10.dp))
+                .clickable(role = Role.Button, onClick = onClick)
+                .padding(vertical = 12.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            color = if (accent) KinetixOnCyan else InkPrimary,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            softWrap = false,
+        )
     }
 }
 

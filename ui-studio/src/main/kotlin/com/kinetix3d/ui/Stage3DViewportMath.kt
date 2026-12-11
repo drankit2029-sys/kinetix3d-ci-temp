@@ -172,15 +172,17 @@ object Stage3DViewportMath {
 
     /**
      * Primary touch target for the viewport chrome, derived from the shared
-     * adaptive layout metrics and floored at 24.dp:
-     * 32.dp COMPACT_LANDSCAPE, 44.dp otherwise.
+     * adaptive layout metrics and floored at 44.dp on ALL 5 form factors
+     * including COMPACT_LANDSCAPE (TASK-P0D §2.3/§3.5).
      */
     fun touchTarget(
         layoutMode: StudioLayoutMode,
         heightDp: Int,
     ): Dp {
         val metrics = studioLayoutMetrics(layoutMode, heightDp)
-        return metrics.minTouchTarget.coerceAtLeast(ABSOLUTE_TOUCH_FLOOR_DP.dp)
+        return metrics.minTouchTarget
+            .coerceAtLeast(ABSOLUTE_TOUCH_FLOOR_DP.dp)
+            .coerceAtLeast(PRIMARY_TOUCH_FLOOR_DP.dp)
     }
 
     /** True when [size] satisfies the adaptive floor for the form factor. */

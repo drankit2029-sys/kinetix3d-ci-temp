@@ -58,6 +58,46 @@ class Camera3DController(
 
     fun dollyTo(distanceOffset: Float): Camera3DController = apply { state = state.copy(dolly = distanceOffset) }
 
+    /** Auto-frame a model bounds sphere; dolly resets to 0f (TASK-P0D §2.1). */
+    fun frameBounds(
+        center: FloatArray,
+        halfExtent: FloatArray,
+    ): Camera3DController =
+        apply {
+            val cx = center.getOrElse(0) { 0f }
+            val cy = center.getOrElse(1) { 0f }
+            val cz = center.getOrElse(2) { 0f }
+            val hx = halfExtent.getOrElse(0) { 0f }
+            val hy = halfExtent.getOrElse(1) { 0f }
+            val hz = halfExtent.getOrElse(2) { 0f }
+            val radius = sqrt(hx * hx + hy * hy + hz * hz).coerceAtLeast(0.1f)
+            val sinHalf = sin(Math.toRadians(state.fovDegrees.coerceIn(1f, 179f) * 0.5).toFloat()).coerceAtLeast(0.01f)
+            val baseDistance = (radius / sinHalf).coerceAtLeast(radius * 1.5f) * 1.25f
+            state =
+                state.copy(
+                    targetX = cx,
+                    targetY = cy,
+                    targetZ = cz,
+                    baseDistance = baseDistance,
+                    dolly = 0f,
+                    near = (baseDistance - radius * 3f).coerceAtLeast(0.01f),
+                    far = (baseDistance + radius * 10f).coerceAtLeast(50f),
+                )
+        }
+
+    /** Set clip planes (inspector overrides around the auto-framed defaults). */
+    fun setClipPlanes(
+        near: Float,
+        far: Float,
+    ): Camera3DController =
+        apply {
+            state =
+                state.copy(
+                    near = near.coerceAtLeast(0.001f),
+                    far = far.coerceAtLeast(near.coerceAtLeast(0.001f) * 1.01f),
+                )
+        }
+
     /** Effective camera distance from target. */
     fun distance(): Float = (state.baseDistance + state.dolly).coerceAtLeast(0.001f)
 

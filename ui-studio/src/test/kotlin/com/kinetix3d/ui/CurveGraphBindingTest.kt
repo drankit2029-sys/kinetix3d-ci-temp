@@ -249,3 +249,46 @@ class CurveGraphBindingTest {
         assertNull(coordinator.redoStack.firstOrNull())
     }
 }
+
+class CurveGraphBindingP0BTest {
+    @org.junit.Test fun transformTargetsAndOverrideKeys() {
+        val targets = CurveGraphBinding.listTransformTargets("clip1")
+        org.junit.Assert.assertEquals(8, targets.size)
+        val rot = targets.first { it.paramKey == "rotationDeg" }
+        org.junit.Assert.assertEquals("transform.rotation.z", CurveGraphBinding.overrideKeyFor(rot).propertyPath)
+        val op = targets.first { it.paramKey == "opacity" }
+        org.junit.Assert.assertEquals("transform.opacity", CurveGraphBinding.overrideKeyFor(op).propertyPath)
+        org.junit.Assert.assertEquals(com.kinetix3d.render.ClipTransformMath.PROP_OPACITY, "transform.opacity")
+    }
+
+    @org.junit.Test fun applyEasingToSegmentIsolation() {
+        val curve =
+            com.kinetix3d.model.KeyframeCurve(
+                listOf(
+                    com.kinetix3d.model.Keyframe(0L, 0f, com.kinetix3d.model.Easing.Linear),
+                    com.kinetix3d.model.Keyframe(1_000_000L, 1f, com.kinetix3d.model.Easing.Linear),
+                    com.kinetix3d.model.Keyframe(2_000_000L, 2f, com.kinetix3d.model.Easing.Linear),
+                ),
+            )
+        val snap =
+            com.kinetix3d.model.Easing
+                .CubicBezier(0.19f, 1f, 0.22f, 1f)
+        val out = CurveGraphBinding.applyEasingToSegment(curve, 0, snap)
+        org.junit.Assert.assertEquals(snap, out.segmentEasing(0))
+        org.junit.Assert.assertEquals(com.kinetix3d.model.Easing.Linear, out.segmentEasing(1))
+        val reset = CurveGraphBinding.applyEasingToSegment(out, 0, com.kinetix3d.model.Easing.Linear)
+        org.junit.Assert.assertEquals(com.kinetix3d.model.Easing.Linear, reset.segmentEasing(0))
+    }
+
+    @org.junit.Test fun resolveTransformCurveSeedsStatic() {
+        val tb =
+            com.kinetix3d.model.TransformBlock(
+                position = com.kinetix3d.model.Vec3(0.25f, -0.5f, 0f),
+                opacity = 0.75f,
+            )
+        val c = CurveGraphBinding.resolveTransformCurve(tb, "posX", 3_000_000L)
+        org.junit.Assert.assertEquals(0.25f, c.keyframes[0].value, 0.001f)
+        val oc = CurveGraphBinding.resolveTransformCurve(tb, "opacity", 3_000_000L)
+        org.junit.Assert.assertEquals(0.75f, oc.keyframes[0].value, 0.001f)
+    }
+}

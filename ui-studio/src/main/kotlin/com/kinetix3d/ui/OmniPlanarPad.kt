@@ -105,6 +105,9 @@ fun OmniPlanarPad(
      */
     vec2ParamKey: String? = null,
     deltaScale: Float = 1f,
+    uniformScaleLock: Boolean = false,
+    onLiveReadout: (Float, Float) -> Unit = { _, _ -> },
+    seedProvider: (() -> Pair<Float, Float>)? = null,
 ) {
     val haptics = hapticsAndInput ?: rememberHapticsAndInputApiManager()
     val s = remember { PadState() }
@@ -126,6 +129,9 @@ fun OmniPlanarPad(
     val currentOnTwoFingerGearChanged by rememberUpdatedState(onTwoFingerGearChanged)
     val currentOnCommit by rememberUpdatedState(onCommit)
     val currentDeltaScale by rememberUpdatedState(deltaScale)
+    val currentUniformScaleLock by rememberUpdatedState(uniformScaleLock)
+    val currentOnLiveReadout by rememberUpdatedState(onLiveReadout)
+    val currentSeedProvider by rememberUpdatedState(seedProvider)
     val currentHaptics by rememberUpdatedState(haptics)
     val currentTransientMutationManager by rememberUpdatedState(transientMutationManager)
 
@@ -149,10 +155,12 @@ fun OmniPlanarPad(
 
                             when (event.type) {
                                 PointerEventType.Press -> {
+                                    event.changes.forEach { it.consume() }
                                     val firstPointerDown = s.lastCount == 0
                                     if (firstPointerDown) {
-                                        s.accX = currentX
-                                        s.accY = currentY
+                                        val seeded = currentSeedProvider?.invoke()
+                                        s.accX = seeded?.first ?: currentX
+                                        s.accY = seeded?.second ?: currentY
                                         s.downRawX = cx
                                         s.downRawY = cy
                                         s.rawAccumDxPx = 0f
@@ -174,6 +182,7 @@ fun OmniPlanarPad(
                                 }
 
                                 PointerEventType.Move -> {
+                                    event.changes.forEach { it.consume() }
                                     val transition = count != s.lastCount
                                     if (transition) {
                                         // 1<->2 finger: re-anchor, emit nothing, flip gear (zero anchor jump)
@@ -221,22 +230,37 @@ fun OmniPlanarPad(
                                         val effDx = if (s.axisLock == AxisLock.LOCKED_Y) 0f else outDx
                                         val effDy = if (s.axisLock == AxisLock.LOCKED_X) 0f else outDy
 
-                                        val scaledDx = effDx * currentDeltaScale
-                                        val scaledDy = effDy * currentDeltaScale
+                                        var scaledDx = effDx * currentDeltaScale
+                                        var scaledDy = effDy * currentDeltaScale
+                                        val singleAxis = currentEffYPropertyPath.isEmpty()
+                                        if (singleAxis) {
+                                            scaledDy = 0f
+                                        }
+                                        if (currentUniformScaleLock && !singleAxis) {
+                                            val uniformDelta = (scaledDx - scaledDy) * 0.5f
+                                            scaledDx = uniformDelta
+                                            scaledDy = uniformDelta
+                                        }
 
                                         s.accX += scaledDx
-                                        s.accY += scaledDy
+                                        if (!singleAxis) s.accY += scaledDy
+                                        if (currentUniformScaleLock && !singleAxis) s.accY = s.accX
 
                                         currentOnDelta(scaledDx, scaledDy, count >= 2)
+                                        currentOnLiveReadout(s.accX, s.accY)
 
                                         val targetId = currentTargetId
                                         val tmm = currentTransientMutationManager
                                         if (targetId.isNotEmpty()) {
                                             val overrides =
-                                                mapOf(
-                                                    OverrideKey(targetId, currentEffXPropertyPath) to s.accX,
-                                                    OverrideKey(targetId, currentEffYPropertyPath) to s.accY,
-                                                )
+                                                if (singleAxis) {
+                                                    mapOf(OverrideKey(targetId, currentEffXPropertyPath) to s.accX)
+                                                } else {
+                                                    mapOf(
+                                                        OverrideKey(targetId, currentEffXPropertyPath) to s.accX,
+                                                        OverrideKey(targetId, currentEffYPropertyPath) to s.accY,
+                                                    )
+                                                }
                                             tmm.setBatch(overrides)
                                             currentOnTransientOverridesChanged(tmm.snapshot())
                                         }

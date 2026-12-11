@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -70,6 +71,8 @@ fun ObsidianSegmentedBar(
     onSelect: (Int) -> Unit,
     modifier: Modifier = Modifier,
     minTouchTarget: Dp = 44.dp,
+    /** Equal-weight, non-scrolling cells so every label stays on-screen (Display 0 export). */
+    equalWeight: Boolean = false,
 ) {
     val verticalPadding = if (minTouchTarget < 40.dp) 4.dp else 8.dp
     Row(
@@ -78,7 +81,7 @@ fun ObsidianSegmentedBar(
                 .background(Color(0xFF0D1016), RoundedCornerShape(8.dp))
                 .border(1.dp, ObsidianHairline, RoundedCornerShape(8.dp))
                 .padding(3.dp)
-                .horizontalScroll(rememberScrollState()),
+                .then(if (equalWeight) Modifier else Modifier.horizontalScroll(rememberScrollState())),
         horizontalArrangement = Arrangement.spacedBy(4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -89,11 +92,13 @@ fun ObsidianSegmentedBar(
             Box(
                 modifier =
                     Modifier
-                        .defaultMinSize(minHeight = minTouchTarget)
+                        .then(if (equalWeight) Modifier.weight(1f) else Modifier)
+                        .widthIn(min = minTouchTarget)
+                        .defaultMinSize(minWidth = minTouchTarget, minHeight = minTouchTarget)
                         .clip(RoundedCornerShape(6.dp))
                         .background(bg)
                         .clickable(role = Role.Tab) { onSelect(index) }
-                        .padding(horizontal = 12.dp, vertical = verticalPadding),
+                        .padding(horizontal = if (equalWeight) 2.dp else 12.dp, vertical = verticalPadding),
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
@@ -102,7 +107,14 @@ fun ObsidianSegmentedBar(
                     fontSize = 12.sp,
                     fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                     maxLines = 1,
+                    softWrap = false,
                     overflow = TextOverflow.Ellipsis,
+                    style =
+                        if (label.any { it.isDigit() }) {
+                            MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum")
+                        } else {
+                            MaterialTheme.typography.labelLarge
+                        },
                 )
             }
         }
@@ -166,7 +178,9 @@ fun ObsidianPillBadge(
             fontSize = 10.sp,
             fontWeight = FontWeight.Medium,
             maxLines = 1,
+            softWrap = false,
             overflow = TextOverflow.Ellipsis,
+            style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
         )
     }
 }
@@ -237,6 +251,7 @@ fun ObsidianBottomSheet(
     onDismiss: () -> Unit,
     title: String,
     sheetGesturesEnabled: Boolean = true,
+    shouldDismissOnBackPress: Boolean = true,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     if (!show) return
@@ -245,6 +260,10 @@ fun ObsidianBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
         sheetGesturesEnabled = sheetGesturesEnabled,
+        properties =
+            androidx.compose.material3.ModalBottomSheetProperties(
+                shouldDismissOnBackPress = shouldDismissOnBackPress,
+            ),
         containerColor = ObsidianPanel,
         contentColor = InkPrimary,
         dragHandle = {

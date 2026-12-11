@@ -15,6 +15,7 @@ package com.kinetix3d.render.export
 
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
+import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.media.MediaMuxer
 import android.util.Log
@@ -22,16 +23,24 @@ import android.view.Surface
 import com.kinetix3d.media.AudioClipSource
 import com.kinetix3d.media.DecoderPool
 import com.kinetix3d.media.OfflineAudioMixer
+import com.kinetix3d.media.TimelineAudioMixPlan
 import com.kinetix3d.model.CompSettings
 import com.kinetix3d.model.DeviceCapabilityProfile
 import com.kinetix3d.model.HardwareTier
 import com.kinetix3d.model.NodeGraph
+import com.kinetix3d.model.ProjectState
+import com.kinetix3d.model.Stage3DAndSimSchemas
+import com.kinetix3d.model.TrackType
+import com.kinetix3d.model.TransformBlock
+import com.kinetix3d.model.VideoClipPayload
 import com.kinetix3d.render.DagRenderExecutor
 import com.kinetix3d.render.EglCore
 import com.kinetix3d.render.ReferenceCountedFboPool
 import com.kinetix3d.render.SynchronousVideoSource
 import com.kinetix3d.render.plan.DagRenderPlanner
 import com.kinetix3d.render.plan.FboBudget
+import com.kinetix3d.render.plan.RenderPlan
+import com.kinetix3d.render.stage3d.Stage3DEngine
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -39,6 +48,8 @@ import java.util.concurrent.CancellationException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
+
+internal fun RateControlMode.toBitrateMode(): Int = androidBitrateMode
 
 data class ExportResult(
     val file: File,
@@ -70,7 +81,16 @@ class HardwareExportSession(
     private val audioBitRate: Int = DEFAULT_AUDIO_BIT_RATE,
     private val audioSampleRate: Int = 48_000,
     private val audioChannels: Int = 2,
+    private val rateControl: RateControlMode = RateControlMode.VBR,
+    private val projectState: ProjectState? = null,
+    private val mixPlan: TimelineAudioMixPlan? = null,
 ) {
+    /** Single reused direct PCM buffer for AAC feeding (TASK-P0D §3.2). */
+    private val audioPcmBuffer: ByteBuffer =
+        ByteBuffer.allocateDirect(2_048 * 2 * 2).order(ByteOrder.nativeOrder())
+
+    private val audioPcmLock = Any()
+
     /**
      * Runs the export into a partial `.tmp` file, then atomically renames it to
      * [outputFile]. On cancel/failure the partial file is deleted in `finally`
@@ -84,10 +104,10 @@ class HardwareExportSession(
         val partial = File(outputFile.parentFile, outputFile.name + ".tmp")
         try {
             val result =
-                if (multiClipPlan != null) {
-                    exportMultiClip(partial, onProgress, isCancelled)
-                } else {
-                    exportSingleClip(partial, onProgress, isCancelled)
+                when {
+                    multiClipPlan != null -> exportMultiClip(partial, onProgress, isCancelled)
+                    projectState != null -> exportMultiClip(partial, onProgress, isCancelled)
+                    else -> exportSingleClip(partial, onProgress, isCancelled)
                 }
             if (outputFile.exists()) outputFile.delete()
             check(partial.renameTo(outputFile)) { "Failed to publish export to $outputFile" }
@@ -173,6 +193,23 @@ class HardwareExportSession(
                 val relativePtsUs = ExportRangePolicy.relativePtsUs(frameIndex, fps)
                 val sourcePtsUs = startUs.coerceAtLeast(0L) + relativePtsUs
                 videoSource.update(sourcePtsUs)
+                val composition = projectState?.activeComposition()
+                val timelineUs = startUs.coerceAtLeast(0L) + relativePtsUs
+                val primaryClipNode =
+                    composition?.clips?.values?.firstOrNull { clip ->
+                        clip.trackId == "V1" &&
+                            timelineUs in
+                            clip.timelineInUs until (clip.timelineInUs + clip.durationUs.coerceAtLeast(0L))
+                    } ?: composition?.clips?.values?.firstOrNull { it.trackId == "V1" }
+                val renderParams =
+                    composition?.let {
+                        resolveExportRenderParams(
+                            composition = it,
+                            primaryClip = primaryClipNode,
+                            timelineUs = timelineUs,
+                            overlayFallbackPtsUs = sourcePtsUs + overlayPtsOffsetUs,
+                        )
+                    }
                 check(
                     dag.render(
                         plan = plan,
@@ -182,6 +219,15 @@ class HardwareExportSession(
                         ptsUs = sourcePtsUs,
                         playing = false,
                         overlayPtsUs = sourcePtsUs + overlayPtsOffsetUs,
+                        polygons = renderParams?.polygons ?: emptyMap(),
+                        export = true,
+                        clipTransform = renderParams?.clipTransform ?: TransformBlock(),
+                        activeClipId = renderParams?.activeClipId ?: "",
+                        clipLocalPtsUs = renderParams?.clipLocalPtsUs ?: sourcePtsUs,
+                        overlayClipTransform = renderParams?.overlayClipTransform ?: TransformBlock(),
+                        overlayClipId = renderParams?.overlayClipId ?: "",
+                        overlayClipLocalPtsUs =
+                            renderParams?.overlayClipLocalPtsUs ?: (sourcePtsUs + overlayPtsOffsetUs),
                     ),
                 ) {
                     "DAG render failed at frame $frameIndex"
@@ -221,12 +267,14 @@ class HardwareExportSession(
     // Multi-clip export (Phase 6B)
     // ------------------------------------------------------------------
 
-    private fun exportMultiClip(
+    internal fun exportMultiClip(
         target: File,
         onProgress: (Float) -> Unit,
         isCancelled: () -> Boolean,
     ): ExportResult {
-        val plan = requireNotNull(multiClipPlan)
+        val plan =
+            multiClipPlan ?: projectState?.let { buildPlanFromProject(it) }
+                ?: throw IllegalStateException("exportMultiClip requires multiClipPlan or projectState")
         val width = comp.width
         val height = comp.height
         val fps = comp.fps
@@ -247,6 +295,7 @@ class HardwareExportSession(
         var handoff: SequentialClipHandoff? = null
         var executor: DagRenderExecutor? = null
         var audioTask: AudioEncodeTask? = null
+        var exportStage3dRef: Stage3DEngine? = null
         try {
             try {
                 encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
@@ -279,17 +328,55 @@ class HardwareExportSession(
             // Two texture slots: primary + transition overlay.
             val primarySlot = sequential.slot(0)
             val secondarySlot = sequential.slot(1)
-            val dag = DagRenderExecutor(fboPool, primarySlot, secondarySlot)
+            sequential.setMaxForTier(profile.tier, transition = true)
+            // Lazy export-thread Stage3D when any clip graph uses kinetix.stage3d.
+            val needsStage3d =
+                graph.nodes.values.any { it.schemaId == Stage3DAndSimSchemas.STAGE3D_ID } ||
+                    projectState?.activeComposition()?.clips?.values?.any { clip ->
+                        clip.nodeGraph.nodes.values
+                            .any { it.schemaId == Stage3DAndSimSchemas.STAGE3D_ID }
+                    } == true
+            val exportStage3d =
+                if (needsStage3d) {
+                    Stage3DEngine(egl, profile).also { it.ensureCreated(width, height) }
+                } else {
+                    null
+                }
+            exportStage3dRef = exportStage3d
+            val dag =
+                DagRenderExecutor(
+                    pool = fboPool,
+                    source = primarySlot,
+                    overlaySource = secondarySlot,
+                    eglCore = egl,
+                    profile = profile,
+                    injectedStage3dEngine = exportStage3d,
+                )
             executor = dag
             check(dag.initialize()) { "DAG executor initialization failed" }
-            val renderPlan =
-                DagRenderPlanner().plan(
-                    graph = graph,
-                    comp = comp,
-                    previewScale = 1f,
-                    profile = profile,
-                    export = true,
-                )
+            // A4: the plan must be built from the same graph rendered for the
+            // frame. The effective frame graph can switch between primary and
+            // overlay clip graphs as the playhead crosses clip boundaries, so
+            // cache one plan per graph instead of planning once from the
+            // constructor graph and rendering another graph (missing-node
+            // passes silently became no-ops).
+            var cachedFrameGraph: NodeGraph? = null
+            var cachedRenderPlan: RenderPlan? = null
+
+            fun renderPlanFor(frameGraph: NodeGraph): RenderPlan {
+                cachedRenderPlan?.takeIf { cachedFrameGraph === frameGraph }?.let { return it }
+                return DagRenderPlanner()
+                    .plan(
+                        graph = frameGraph,
+                        comp = comp,
+                        previewScale = 1f,
+                        profile = profile,
+                        export = true,
+                    ).also {
+                        cachedFrameGraph = frameGraph
+                        cachedRenderPlan = it
+                    }
+            }
             val info = MediaCodec.BufferInfo()
             for (frameIndex in 0 until frameCount) {
                 if (isCancelled()) throw CancellationException("Export cancelled")
@@ -297,7 +384,9 @@ class HardwareExportSession(
                 val outputUs = ExportRangePolicy.relativePtsUs(frameIndex, fps)
                 val active = MultiClipExportTimeline.activeSegmentsAt(plan, outputUs)
                 if (active.isEmpty()) {
-                    // Gap in the timeline: advance the encoder with a cleared frame.
+                    // Gap in the timeline: cleared frame (never a frozen stale frame).
+                    android.opengl.GLES20.glClearColor(0f, 0f, 0f, 1f)
+                    android.opengl.GLES20.glClear(android.opengl.GLES20.GL_COLOR_BUFFER_BIT)
                     egl.setPresentationTime(outputUs * 1_000L)
                     check(egl.swapBuffers()) { "eglSwapBuffers failed at frame $frameIndex" }
                     drainEncoder(
@@ -312,33 +401,78 @@ class HardwareExportSession(
                     continue
                 }
                 val transition = plan.transitions.any { outputUs in it.outputStartUs until it.outputEndUs }
-                sequential.setMaxForTier(profile.tier, transition)
-                val primary = active[0]
-                val secondary = if (transition) active.getOrNull(1) else null
+                val primary = active.firstOrNull { it.trackId.equals("V1", ignoreCase = true) } ?: active[0]
+                val composition = projectState?.activeComposition()
+                val primaryClipNode = composition?.clips?.get(primary.clipId)
+                val timelineUs = plan.startUs + outputUs
+                val primarySourcePtsUs = MultiClipExportTimeline.sourcePtsUsAt(primary, outputUs)
+                val prelimParams =
+                    composition?.let {
+                        resolveExportRenderParams(
+                            composition = it,
+                            primaryClip = primaryClipNode,
+                            timelineUs = timelineUs,
+                            overlayFallbackPtsUs = primarySourcePtsUs,
+                            fallbackGraph = graph,
+                        )
+                    }
+                val secondary: VideoSegment? =
+                    if (transition) {
+                        active.firstOrNull { it.clipId != primary.clipId }
+                    } else {
+                        prelimParams
+                            ?.overlayClipId
+                            ?.takeIf { it.isNotEmpty() }
+                            ?.let { ovId -> active.firstOrNull { it.clipId == ovId && it.clipId != primary.clipId } }
+                    }
+                val allowSecondarySlot = profile.tier != HardwareTier.TIER_3
+                val activeSecondary = if (allowSecondarySlot) secondary else null
+                val needsSecondarySlot = transition || activeSecondary != null
+                sequential.setMaxForTier(profile.tier, needsSecondarySlot)
 
                 // Sequential handoff: outgoing decoders released before opening.
                 check(sequential.request(0, primary.sourcePath)) {
                     "Failed to open primary export decoder for ${primary.clipId}"
                 }
-                if (secondary != null) {
-                    check(sequential.request(1, secondary.sourcePath)) {
-                        "Failed to open transition export decoder for ${secondary.clipId}"
+                if (activeSecondary != null) {
+                    check(sequential.request(1, activeSecondary.sourcePath)) {
+                        "Failed to open secondary export decoder for ${activeSecondary.clipId}"
                     }
                 } else {
                     sequential.request(1, null)
                 }
 
-                val primarySourcePtsUs = MultiClipExportTimeline.sourcePtsUsAt(primary, outputUs)
-                val secondarySourcePtsUs = secondary?.let { MultiClipExportTimeline.sourcePtsUsAt(it, outputUs) }
+                val secondarySourcePtsUs = activeSecondary?.let { MultiClipExportTimeline.sourcePtsUsAt(it, outputUs) }
+                val renderParams =
+                    composition?.let {
+                        resolveExportRenderParams(
+                            composition = it,
+                            primaryClip = primaryClipNode,
+                            timelineUs = timelineUs,
+                            overlayFallbackPtsUs = secondarySourcePtsUs ?: primarySourcePtsUs,
+                            fallbackGraph = graph,
+                        )
+                    }
+                val frameGraph =
+                    renderParams?.frameGraph?.takeIf { it.nodes.containsKey(it.outputNodeId) } ?: graph
                 check(
                     dag.render(
-                        plan = renderPlan,
-                        graph = graph,
+                        plan = renderPlanFor(frameGraph),
+                        graph = frameGraph,
                         windowWidth = width,
                         windowHeight = height,
                         ptsUs = primarySourcePtsUs,
                         playing = false,
                         overlayPtsUs = secondarySourcePtsUs ?: primarySourcePtsUs,
+                        polygons = renderParams?.polygons ?: emptyMap(),
+                        export = true,
+                        clipTransform = renderParams?.clipTransform ?: TransformBlock(),
+                        activeClipId = renderParams?.activeClipId ?: primary.clipId,
+                        clipLocalPtsUs = renderParams?.clipLocalPtsUs ?: primarySourcePtsUs,
+                        overlayClipTransform = renderParams?.overlayClipTransform ?: TransformBlock(),
+                        overlayClipId = renderParams?.overlayClipId ?: "",
+                        overlayClipLocalPtsUs =
+                            renderParams?.overlayClipLocalPtsUs ?: (secondarySourcePtsUs ?: primarySourcePtsUs),
                     ),
                 ) {
                     "DAG render failed at frame $frameIndex"
@@ -364,6 +498,7 @@ class HardwareExportSession(
             runCatching { executor?.close() }
             runCatching { handoff?.close() }
             runCatching { pool?.close() }
+            runCatching { exportStage3dRef?.release() }
             runCatching { core?.destroy() }
             runCatching { encoder.stop() }
             runCatching { encoder.release() }
@@ -386,7 +521,84 @@ class HardwareExportSession(
             setInteger(MediaFormat.KEY_BIT_RATE, bitRate)
             setInteger(MediaFormat.KEY_FRAME_RATE, fps.toInt().coerceAtLeast(1))
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+            // Explicit BT.709 limited-range metadata (TASK-P0D histogram audit):
+            // matches the decoder-side assumption for HD sources so saturated
+            // primaries round-trip without green-channel matrix compression.
+            runCatching {
+                setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+                setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+                // SDR video transfer (BT.709 OETF); literal 1 is COLOR_TRANSFER_LINEAR,
+                // which made ffprobe report color_transfer=linear on the exported MP4.
+                setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+            }
+            // Real KEY_BITRATE_MODE (TASK-P0D §3.2): VBR/CBR/CRF->CQ gated by capability.
+            val wanted = rateControl.toBitrateMode()
+            val supported = isBitrateModeSupported(mimeType, wanted)
+            val applied =
+                when {
+                    supported -> {
+                        wanted
+                    }
+
+                    isBitrateModeSupported(mimeType, RateControlMode.BITRATE_MODE_VBR) -> {
+                        RateControlMode.BITRATE_MODE_VBR
+                    }
+
+                    else -> {
+                        wanted
+                    }
+                }
+            runCatching { setInteger(MediaFormat.KEY_BITRATE_MODE, applied) }
         }
+
+    private fun isBitrateModeSupported(
+        mime: String,
+        mode: Int,
+    ): Boolean {
+        return runCatching {
+            val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
+            for (info in list.codecInfos) {
+                if (!info.isEncoder) continue
+                if (!info.supportedTypes.any { it.equals(mime, ignoreCase = true) }) continue
+                val caps = info.getCapabilitiesForType(mime)
+                if (caps.encoderCapabilities?.isBitrateModeSupported(mode) == true) return true
+            }
+            false
+        }.getOrDefault(false)
+    }
+
+    /** Build a multi-clip plan from the authoritative [ProjectState] snapshot. */
+    private fun buildPlanFromProject(state: ProjectState): MultiClipExportPlan {
+        val comp = state.activeComposition()
+        val clips =
+            comp.clips.values
+                .sortedBy { it.timelineInUs }
+                .mapNotNull { clip ->
+                    val track = comp.trackById(clip.trackId) ?: return@mapNotNull null
+                    if (track.type != TrackType.VIDEO) return@mapNotNull null
+                    val asset = clip.assetId?.let { state.mediaPool[it] } ?: return@mapNotNull null
+                    ExportClipSource(
+                        clipId = clip.clipId,
+                        sourcePath = asset.uri,
+                        timelineInUs = clip.timelineInUs,
+                        timelineOutUs = clip.timelineOutUs,
+                        sourceInUs = clip.sourceInUs,
+                        sourceOutUs = clip.sourceOutUs,
+                        trackId = clip.trackId,
+                        reversed = clip.reversed,
+                        hasAudio = asset.kind == com.kinetix3d.model.AssetKind.VIDEO,
+                        sourceWidth = asset.width,
+                        sourceHeight = asset.height,
+                        originalSourcePath = asset.uri,
+                    )
+                }
+        return MultiClipExportTimeline.plan(
+            clips = clips,
+            transitions = comp.transitions.toList(),
+            startUs = startUs,
+            rangeUs = ExportRangePolicy.effectiveRangeUs(durationUs),
+        )
+    }
 
     // ------------------------------------------------------------------
     // Shared muxer barrier + encoder drain
@@ -583,6 +795,22 @@ class HardwareExportSession(
         isCancelled: () -> Boolean,
     ): AudioEncodeTask {
         val mixer = requireNotNull(audioMixer)
+        // Audio decoders are deliberately NOT gated by this session's video
+        // DecoderPool (DECISION-P0INT-CLOSURE Q2): the software AAC decoder
+        // must not consume a hardware video slot (Tier-2 pool=2, Tier-3=1).
+        // The pool above gates video sources only.
+        Log.d(
+            TAG,
+            "audio encode start clips=${audioClips.size} hasMixPlan=${mixPlan != null}",
+        )
+        Log.d(
+            "KinetixAudioDiag",
+            "audioEncode start hasMixPlan=${mixPlan != null} " +
+                "planTracks=${mixPlan?.tracks?.size ?: 0} " +
+                "planClips=${mixPlan?.tracks?.sumOf { it.clips.size } ?: 0} " +
+                "planPaths=${mixPlan?.tracks?.flatMap { t -> t.clips.map { it.sourcePath } }.orEmpty()} " +
+                "legacyClips=${audioClips.map { it.sourcePath }}",
+        )
         val format =
             MediaFormat.createAudioFormat(audioMimeType, audioSampleRate, audioChannels).apply {
                 setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
@@ -639,9 +867,26 @@ class HardwareExportSession(
             Thread({
                 try {
                     var fedFrames = 0
-                    mixer.mix(audioClips, startUs.coerceAtLeast(0L), rangeUs) { block ->
-                        if (task.isCancelled() || isCancelled()) throw CancellationException("Export cancelled")
-                        fedFrames += feedAudioBlock(encoder, block, fedFrames, task)
+                    val plan = mixPlan
+                    if (plan != null) {
+                        // Shared StreamingMultiTrackMixer (preview-identical math, TASK-P0D §3.2).
+                        mixer.mixToPcmConsumer(
+                            plan = plan,
+                            startUs = startUs.coerceAtLeast(0L),
+                            endUs = startUs.coerceAtLeast(0L) + rangeUs,
+                            onBlockPcm16 = { bytes, offset, length ->
+                                if (task.isCancelled() || isCancelled()) {
+                                    throw CancellationException("Export cancelled")
+                                }
+                                fedFrames += feedPcmBytes(encoder, bytes, offset, length, fedFrames, task)
+                            },
+                            isCancelled = { task.isCancelled() || isCancelled() },
+                        )
+                    } else {
+                        mixer.mix(audioClips, startUs.coerceAtLeast(0L), rangeUs) { block ->
+                            if (task.isCancelled() || isCancelled()) throw CancellationException("Export cancelled")
+                            fedFrames += feedAudioBlock(encoder, block, fedFrames, task)
+                        }
                     }
                     queueAudioEos(encoder)
                 } catch (throwable: Throwable) {
@@ -663,15 +908,75 @@ class HardwareExportSession(
         val channels = audioChannels.coerceAtLeast(1)
         val frames = block.size / channels
         if (frames == 0) return 0
-        val pcm = ByteBuffer.allocateDirect(frames * channels * 2).order(ByteOrder.nativeOrder())
-        for (sample in block) {
-            val clamped = sample.coerceIn(-1f, 1f)
-            pcm.putShort((clamped * 32767f).toInt().toShort())
-        }
-        pcm.flip()
+        val pcm =
+            synchronized(audioPcmLock) {
+                val needed = frames * channels * 2
+                val buf =
+                    if (audioPcmBuffer.capacity() >= needed) {
+                        audioPcmBuffer
+                    } else {
+                        ByteBuffer.allocateDirect(needed).order(ByteOrder.nativeOrder())
+                    }
+                buf.clear()
+                for (sample in block) {
+                    val clamped = sample.coerceIn(-1f, 1f)
+                    buf.putShort((clamped * 32767f).toInt().toShort())
+                }
+                buf.flip()
+                buf
+            }
 
         var queued = 0
         val ptsUs = AacPriming.inputPtsUs(fedFrames, audioSampleRate)
+        while (queued < pcm.limit()) {
+            if (task.isCancelled()) throw CancellationException("Export cancelled")
+            val index = encoder.dequeueInputBuffer(INPUT_TIMEOUT_US)
+            if (index >= 0) {
+                val input = encoder.getInputBuffer(index) ?: continue
+                input.clear()
+                val chunk = minOf(input.remaining(), pcm.limit() - queued)
+                val slice =
+                    pcm.duplicate().apply {
+                        position(queued)
+                        limit(queued + chunk)
+                    }
+                input.put(slice)
+                encoder.queueInputBuffer(index, 0, chunk, ptsUs, 0)
+                queued += chunk
+            }
+        }
+        task.addFrames(frames)
+        return frames
+    }
+
+    /** Feed pre-packed PCM16 LE bytes (from StreamingMultiTrackMixer) to the AAC encoder. */
+    private fun feedPcmBytes(
+        encoder: MediaCodec,
+        bytes: ByteArray,
+        offset: Int,
+        length: Int,
+        fedFrames: Int,
+        task: AudioEncodeTask,
+    ): Int {
+        val channels = audioChannels.coerceAtLeast(1)
+        val frames = length / (channels * 2)
+        if (frames == 0) return 0
+        val pcm =
+            synchronized(audioPcmLock) {
+                val needed = length
+                val buf =
+                    if (audioPcmBuffer.capacity() >= needed) {
+                        audioPcmBuffer
+                    } else {
+                        ByteBuffer.allocateDirect(needed).order(ByteOrder.nativeOrder())
+                    }
+                buf.clear()
+                buf.put(bytes, offset, length)
+                buf.flip()
+                buf
+            }
+        val ptsUs = AacPriming.inputPtsUs(fedFrames, audioSampleRate)
+        var queued = 0
         while (queued < pcm.limit()) {
             if (task.isCancelled()) throw CancellationException("Export cancelled")
             val index = encoder.dequeueInputBuffer(INPUT_TIMEOUT_US)

@@ -7,13 +7,17 @@
 
 package com.kinetix3d.ui.state
 
+import android.content.Context
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import com.kinetix3d.model.ProjectFileCodec
+import com.kinetix3d.model.ProjectState
 import com.kinetix3d.platform.project.LoadResult
 import com.kinetix3d.platform.project.ProjectStore
 import com.kinetix3d.ui.ExportFormat
 import com.kinetix3d.ui.ExportRequest
+import java.io.File
 
 @Stable
 class ExportCoordinator {
@@ -23,6 +27,11 @@ class ExportCoordinator {
     val showExportSheetState = mutableStateOf(false)
     val lowRamDirectExportActiveState = mutableStateOf(false)
     val corruptProjectNoticeState = mutableStateOf<String?>(null)
+
+    // ---- Snapshot handoff providers installed by the composition (TASK-P0D §3.1) ----
+    var snapshotContextProvider: (() -> Context?)? = null
+    var snapshotProjectProvider: (() -> ProjectState?)? = null
+    var snapshotStoreProvider: (() -> ProjectStore?)? = null
 
     // ---- Dispatch callbacks installed by the composition ----
     var onExport: (ExportRequest) -> Unit = {}
@@ -60,9 +69,25 @@ class ExportCoordinator {
             projectId = projectId,
         )
 
-    /** Dispatch one assembled request to the host service. */
+    /**
+     * Flush a binary ProtoBuf project snapshot (ProjectFileCodec.encode) to
+     * cacheDir and return a copy of [request] carrying its path, or the
+     * original request when no snapshot providers are installed.
+     */
+    fun withProjectSnapshot(request: ExportRequest): ExportRequest {
+        val context = snapshotContextProvider?.invoke() ?: return request
+        val state = snapshotProjectProvider?.invoke() ?: return request
+        return runCatching {
+            val file = File(context.cacheDir, "export_snapshot_${state.projectId}.kproj.bin")
+            file.writeBytes(ProjectFileCodec.encode(state))
+            request.copy(projectSnapshotPath = file.absolutePath)
+        }.getOrDefault(request)
+    }
+
+    /** Dispatch one assembled request (with snapshot handoff) to the host service. */
     fun dispatchExport(request: ExportRequest) {
-        onExport(request)
+        // Persist latest edits first when a store is installed (best-effort, sync encode path above).
+        onExport(withProjectSnapshot(request))
     }
 
     /** Safe 4K fallback when the device cannot encode it. */
@@ -95,7 +120,16 @@ class ExportCoordinator {
 
             is LoadResult.Loaded -> {
                 val recovered = kotlin.runCatching { store.recover(result.state) }.getOrDefault(result.state)
-                timeline.demoState = recovered
+                // Device-proven race: this load suspends on IO while the debug
+                // automation / first user edits apply to demoState; assigning
+                // the recovered state unconditionally afterwards silently
+                // wiped those early edits (burst exports then mixed only the
+                // silent V2 clip). Apply the restore only when nothing has
+                // replaced demoState since holder creation.
+                val applyRecovered = !timeline.hasMovedBeyondCreationState
+                if (applyRecovered) {
+                    timeline.demoState = recovered
+                }
                 val hydrated =
                     kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                         recovered.mediaPool.values
@@ -107,7 +141,11 @@ class ExportCoordinator {
                 if (hydrated.isNotEmpty()) {
                     media.proxyBySourceState.value = media.proxyBySourceState.value + hydrated
                 }
-                "restored ${recovered.projectId}"
+                if (applyRecovered) {
+                    "restored ${recovered.projectId}"
+                } else {
+                    "restore skipped (early edits already applied)"
+                }
             }
         }
 }

@@ -13,10 +13,14 @@ import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.opengl.GLES11Ext
 import android.opengl.GLES20
+import android.os.Handler
+import android.os.HandlerThread
 import android.util.Log
 import android.view.Surface
 import com.kinetix3d.media.DecoderPool
 import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 class SynchronousVideoSource(
     private val path: String,
@@ -49,6 +53,14 @@ class SynchronousVideoSource(
     private var lastTargetUs = -1L
     private val transform = FloatArray(16)
 
+    // Latch signalled by OnFrameAvailable when the codec posts a frame into
+    // this source's SurfaceTexture. update() must wait for it before calling
+    // updateTexImage(): releaseOutputBuffer(render=true) only queues the
+    // buffer asynchronously, so an immediate updateTexImage() can acquire
+    // nothing (texture stays black, transform stays zero) on larger frames.
+    @Volatile
+    private var frameAvailableLatch: CountDownLatch? = null
+
     override fun initialize(): Boolean =
         try {
             val file = File(path)
@@ -59,6 +71,10 @@ class SynchronousVideoSource(
             if (textureId == 0) return false
             configureTexture(textureId)
             val st = SurfaceTexture(textureId)
+            st.setOnFrameAvailableListener(
+                { frameAvailableLatch?.countDown() },
+                frameAvailableHandler,
+            )
             surfaceTexture = st
             val mediaExtractor = MediaExtractor()
             mediaExtractor.setDataSource(file.absolutePath)
@@ -150,6 +166,9 @@ class SynchronousVideoSource(
                 outputDone = false
                 currentPtsUs = -1L
             }
+            val latch = CountDownLatch(1)
+            frameAvailableLatch = latch
+            var releasedFrame = false
             val info = MediaCodec.BufferInfo()
             val deadline = System.nanoTime() + SEEK_TIMEOUT_NANOS
             var outputPts = currentPtsUs
@@ -180,6 +199,7 @@ class SynchronousVideoSource(
                         val hasData = info.size > 0
                         decoder.releaseOutputBuffer(outputIndex, hasData)
                         if (hasData) {
+                            releasedFrame = true
                             outputPts = info.presentationTimeUs
                         }
                         if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) outputDone = true
@@ -195,9 +215,18 @@ class SynchronousVideoSource(
                 }
                 if (outputDone && outputPts < targetUs) break
             }
+            if (releasedFrame) {
+                // Wait until the codec's EGL render into this SurfaceTexture
+                // has been posted, otherwise updateTexImage() acquires the
+                // previous (initially empty/black) image and a zero matrix.
+                runCatching { latch.await(FRAME_AVAILABLE_TIMEOUT_MS, TimeUnit.MILLISECONDS) }
+            }
+            frameAvailableLatch = null
             runCatching {
                 st.updateTexImage()
                 st.getTransformMatrix(transform)
+            }.onFailure { throwable ->
+                Log.w(TAG, "updateTexImage failed for $path", throwable)
             }
             currentPtsUs = outputPts
             if (outputPts >= 0L) lastTargetUs = targetUs
@@ -257,5 +286,12 @@ class SynchronousVideoSource(
         private const val REUSE_TOLERANCE_US = 34_000L
         private const val DEQUEUE_TIMEOUT_US = 10_000L
         private const val SEEK_TIMEOUT_NANOS = 2_000_000_000L
+        private const val FRAME_AVAILABLE_TIMEOUT_MS = 250L
+
+        // Dedicated callback thread for OnFrameAvailable (SurfaceTexture
+        // listeners require a Looper-backed Handler).
+        private val frameAvailableThread =
+            HandlerThread("kinetix-sync-frames").apply { start() }
+        private val frameAvailableHandler = Handler(frameAvailableThread.looper)
     }
 }

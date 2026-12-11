@@ -12,6 +12,9 @@ import androidx.compose.runtime.Stable
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import com.kinetix3d.media.AudioPlayback
+import com.kinetix3d.media.TimelineAudioMixPlan
+import com.kinetix3d.media.TimelineAudioPlayback
+import com.kinetix3d.model.ProjectState
 import com.kinetix3d.render.playback.PlaybackClock
 
 @Stable
@@ -27,6 +30,23 @@ class PlaybackCoordinator(
     val isPlayingState = mutableStateOf(false)
     val mutedState = mutableStateOf(false)
     val audioPlaybackState = mutableStateOf<AudioPlayback?>(null)
+
+    /** Multi-track preview engine (TASK-P0D §1.3); null until opened from ProjectState. */
+    val timelineAudioState = mutableStateOf<TimelineAudioPlayback?>(null)
+
+    /** Open/replace the multi-track preview from the current project state. */
+    fun openTimelineAudio(state: ProjectState): TimelineAudioPlayback {
+        val playback = TimelineAudioPlayback(TimelineAudioMixPlan.fromProjectState(state))
+        timelineAudioState.value?.close()
+        timelineAudioState.value = playback
+        return playback
+    }
+
+    /** Close the multi-track preview engine (idempotent). */
+    fun closeTimelineAudio() {
+        timelineAudioState.value?.close()
+        timelineAudioState.value = null
+    }
 
     /** Keep the clock bounds in sync with the edited timeline. */
     fun updateTimeline(
@@ -63,7 +83,11 @@ class PlaybackCoordinator(
         val nextPts =
             if (audioPositionUs != null) {
                 clock.seekTo(audioPositionUs, frameNanos)
-                audioPositionUs
+                // seekTo clamps the clock anchor, but the audio master keeps
+                // rendering silence past the timeline end; returning the raw
+                // audio position would push the playhead (and every ticket)
+                // unboundedly past durationUs with loop off.
+                audioPositionUs.coerceIn(0L, clock.durationUs)
             } else {
                 clock.framePtsUsAt(frameNanos)
             }
@@ -90,6 +114,7 @@ class PlaybackCoordinator(
     fun closeAudioSource() {
         audioPlaybackState.value?.close()
         audioPlaybackState.value = null
+        closeTimelineAudio()
     }
 
     /** Applies the 3-band EQ to the active audio source. */
@@ -136,8 +161,11 @@ class PlaybackCoordinator(
         while (isPlaying()) {
             androidx.compose.runtime.withFrameNanos { frameNanos ->
                 val audio = audioPositionUs()
-                advanceFrame(frameNanos, audio)
-                if (audio == null && !clock.isPlaying) stop()
+                val nextPts = advanceFrame(frameNanos, audio)
+                // Audio-master EOF: the clamped playhead reaches durationUs
+                // while clock.isPlaying stays true (seekTo re-anchors), so
+                // stop on the playhead bound for both clock sources.
+                if ((audio == null && !clock.isPlaying) || nextPts >= clock.durationUs) stop()
             }
         }
     }

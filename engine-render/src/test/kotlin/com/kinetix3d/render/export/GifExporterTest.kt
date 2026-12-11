@@ -111,3 +111,53 @@ class GifExporterTest {
         assertEquals(3, count)
     }
 }
+
+class GifExporterStreamingTest {
+    @org.junit.Test
+    fun `encodeStreaming emits GIF89a with bounded frames`() {
+        val stream = java.io.ByteArrayOutputStream()
+        val frames =
+            listOf(
+                IntArray(16 * 16) { 0xFFFF0000.toInt() },
+                IntArray(16 * 16) { 0xFF00FF00.toInt() },
+                IntArray(16 * 16) { 0xFF0000FF.toInt() },
+            )
+        var progress = 0
+        val written =
+            GifExporter().encodeStreaming(
+                width = 16,
+                height = 16,
+                frameCount = 3,
+                fps = 12,
+                outputStream = stream,
+                onProgress = { progress = it },
+                frameProvider = { frames.getOrNull(it) },
+            )
+        assertEquals(3, written)
+        assertEquals(3, progress)
+        val bytes = stream.toByteArray()
+        assertTrue(bytes.size > 100)
+        assertEquals("GIF89a", String(bytes, 0, 6, Charsets.US_ASCII))
+        assertEquals(0x3B.toByte(), bytes[bytes.size - 1])
+    }
+
+    @org.junit.Test
+    fun `encodeStreaming honours cancellation`() {
+        val stream = java.io.ByteArrayOutputStream()
+        var calls = 0
+        val written =
+            GifExporter().encodeStreaming(
+                width = 8,
+                height = 8,
+                frameCount = 10,
+                fps = 12,
+                outputStream = stream,
+                isCancelled = { calls > 3 },
+                frameProvider = {
+                    calls++
+                    IntArray(8 * 8) { 0xFF112233.toInt() }
+                },
+            )
+        assertTrue(written < 10, "written=$written")
+    }
+}

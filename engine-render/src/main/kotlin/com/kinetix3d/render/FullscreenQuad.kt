@@ -5,7 +5,10 @@
 
 package com.kinetix3d.render
 
+import android.opengl.EGL14
+import android.opengl.EGLContext
 import android.opengl.GLES20
+import android.opengl.GLES30
 import android.util.Log
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -17,6 +20,7 @@ class FullscreenQuad {
     private var positionLocation = -1
     private var tileOffsetLocation = -1
     private var tileScaleLocation = -1
+    private var ownerContext: EGLContext? = null
 
     private val vertexBuffer: FloatBuffer =
         ByteBuffer
@@ -31,10 +35,23 @@ class FullscreenQuad {
     val programId: Int get() = program
 
     fun create(fragmentShaderSource: String): Boolean {
+        release()
+        ownerContext = EGL14.eglGetCurrentContext()
         val vertexShader = compile(GLES20.GL_VERTEX_SHADER, VERTEX_SHADER)
         val fragmentShader = compile(GLES20.GL_FRAGMENT_SHADER, fragmentShaderSource)
-        if (vertexShader == 0 || fragmentShader == 0) return false
+        if (vertexShader == 0 || fragmentShader == 0) {
+            if (vertexShader != 0) GLES20.glDeleteShader(vertexShader)
+            if (fragmentShader != 0) GLES20.glDeleteShader(fragmentShader)
+            ownerContext = null
+            return false
+        }
         program = GLES20.glCreateProgram()
+        if (program == 0) {
+            GLES20.glDeleteShader(vertexShader)
+            GLES20.glDeleteShader(fragmentShader)
+            ownerContext = null
+            return false
+        }
         GLES20.glAttachShader(program, vertexShader)
         GLES20.glAttachShader(program, fragmentShader)
         GLES20.glLinkProgram(program)
@@ -46,6 +63,7 @@ class FullscreenQuad {
             Log.e(TAG, "program link failed: ${GLES20.glGetProgramInfoLog(program)}")
             GLES20.glDeleteProgram(program)
             program = 0
+            ownerContext = null
             return false
         }
         positionLocation = GLES20.glGetAttribLocation(program, "aPosition")
@@ -54,6 +72,11 @@ class FullscreenQuad {
         val buffers = IntArray(1)
         GLES20.glGenBuffers(1, buffers, 0)
         vbo = buffers[0]
+        if (positionLocation < 0 || vbo == 0) {
+            release()
+            return false
+        }
+        vertexBuffer.position(0)
         GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, vbo)
         GLES20.glBufferData(
             GLES20.GL_ARRAY_BUFFER,
@@ -62,7 +85,7 @@ class FullscreenQuad {
             GLES20.GL_STATIC_DRAW,
         )
         GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, 0)
-        return positionLocation >= 0 && vbo != 0
+        return true
     }
 
     fun use(
@@ -71,12 +94,16 @@ class FullscreenQuad {
         tileScaleX: Float,
         tileScaleY: Float,
     ) {
+        if (program == 0 || vbo == 0 || positionLocation < 0) return
         GLES20.glUseProgram(program)
-        GLES20.glUniform2f(tileOffsetLocation, tileOffsetX, tileOffsetY)
-        GLES20.glUniform2f(tileScaleLocation, tileScaleX, tileScaleY)
+        if (tileOffsetLocation >= 0) GLES20.glUniform2f(tileOffsetLocation, tileOffsetX, tileOffsetY)
+        if (tileScaleLocation >= 0) GLES20.glUniform2f(tileScaleLocation, tileScaleX, tileScaleY)
     }
 
+    // Callers own GL_BLEND: draw() must not disable it (OnionSkinPass wraps quad.draw() with GL_BLEND enabled).
     fun draw() {
+        if (program == 0 || vbo == 0 || positionLocation < 0) return
+        GLES30.glBindVertexArray(0)
         GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, vbo)
         GLES20.glEnableVertexAttribArray(positionLocation)
         GLES20.glVertexAttribPointer(positionLocation, 2, GLES20.GL_FLOAT, false, 0, 0)
@@ -86,14 +113,28 @@ class FullscreenQuad {
     }
 
     fun release() {
+        if (vbo == 0 && program == 0) {
+            positionLocation = -1
+            tileOffsetLocation = -1
+            tileScaleLocation = -1
+            ownerContext = null
+            return
+        }
+        val owner = ownerContext
+        val current = EGL14.eglGetCurrentContext()
+        val canDelete = owner != null && current != EGL14.EGL_NO_CONTEXT && current == owner
         if (vbo != 0) {
-            GLES20.glDeleteBuffers(1, intArrayOf(vbo), 0)
+            if (canDelete) GLES20.glDeleteBuffers(1, intArrayOf(vbo), 0)
             vbo = 0
         }
         if (program != 0) {
-            GLES20.glDeleteProgram(program)
+            if (canDelete) GLES20.glDeleteProgram(program)
             program = 0
         }
+        positionLocation = -1
+        tileOffsetLocation = -1
+        tileScaleLocation = -1
+        ownerContext = null
     }
 
     private fun compile(

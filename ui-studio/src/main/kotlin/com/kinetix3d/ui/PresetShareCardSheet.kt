@@ -13,17 +13,20 @@ package com.kinetix3d.ui
 
 import android.content.ClipData
 import android.content.ClipboardManager
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -45,23 +48,28 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.kinetix3d.model.GraphNode
 import com.kinetix3d.model.KinetixOperatorCatalog
 import com.kinetix3d.model.NodeBreakdownFormatter
 import com.kinetix3d.model.NodeGraph
+import com.kinetix3d.model.NodeGraphTopologyHelper
 import com.kinetix3d.model.NodeInput
 import com.kinetix3d.model.NodeSchemaIds
 import com.kinetix3d.model.ParamChannel
 import com.kinetix3d.model.PresetShareCardCodec
 import com.kinetix3d.model.PresetShareCardPayload
+import com.kinetix3d.model.QrMatrixEncoder
 import com.kinetix3d.model.Vec2
 import com.kinetix3d.ui.theme.InkMuted
 import com.kinetix3d.ui.theme.InkPrimary
@@ -73,8 +81,10 @@ import com.kinetix3d.ui.theme.KinetixOnCyan
 import com.kinetix3d.ui.theme.ObsidianBottomSheet
 import com.kinetix3d.ui.theme.ObsidianCard
 import com.kinetix3d.ui.theme.ObsidianHairline
+import com.kinetix3d.ui.theme.ObsidianIconButton
 import com.kinetix3d.ui.theme.ObsidianPillBadge
 import com.kinetix3d.ui.theme.ObsidianSegmentedBar
+import com.kinetix3d.ui.theme.StudioIcons
 import kotlinx.collections.immutable.persistentMapOf
 import kotlinx.collections.immutable.toPersistentMap
 
@@ -198,7 +208,8 @@ object PresetShareCardUiHelper {
                     modeId = entry.modeId,
                     params = entry.params.mapValues { ParamChannel.constant(it.value) }.toPersistentMap(),
                     enabled = true,
-                    canvasPosition = Vec2(x = (idx + 1) * 0.25f, y = 0f),
+                    canvasPosition =
+                        Vec2(x = (idx + 1) * 280f * NodeGraphTopologyHelper.DEFAULT_WORLD_DENSITY_PX, y = 0f),
                 )
             prevId = nodeId
         }
@@ -208,6 +219,11 @@ object PresetShareCardUiHelper {
                 nodeId = NodeSchemaIds.GROUP_OUTPUT,
                 schemaId = NodeSchemaIds.GROUP_OUTPUT,
                 inputs = persistentMapOf("clipSource" to NodeInput.FromNode(prevId)),
+                canvasPosition =
+                    Vec2(
+                        x = (payload.nodes.size + 1) * 280f * NodeGraphTopologyHelper.DEFAULT_WORLD_DENSITY_PX,
+                        y = 0f,
+                    ),
             )
         return NodeGraph(nodes = nodes.toPersistentMap(), outputNodeId = NodeSchemaIds.GROUP_OUTPUT)
     }
@@ -249,7 +265,7 @@ fun PresetShareCardSheet(
 
     var selectedTab by remember(visible) { mutableIntStateOf(0) }
     var title by remember(visible) { mutableStateOf("Untitled preset") }
-    var creatorHandle by remember(visible) { mutableStateOf("") }
+    var creatorHandle by remember(visible) { mutableStateOf("@kinetix_creator") }
     var remixedFrom by remember(visible) { mutableStateOf("") }
     var importInput by remember(visible) { mutableStateOf("") }
 
@@ -260,184 +276,271 @@ fun PresetShareCardSheet(
                 creatorHandle = creatorHandle,
                 graph = graph,
                 remixedFrom = remixedFrom.ifBlank { null },
+                useAppScheme = true,
             )
         }
     val decodeState = remember(importInput) { PresetShareCardUiHelper.parseImportInput(importInput) }
 
+    val screenHeightDp = LocalConfiguration.current.screenHeightDp
+    var pngError by remember(visible) { mutableStateOf<String?>(null) }
     ObsidianBottomSheet(
         show = visible,
         onDismiss = ::dismiss,
         title = "Preset share card",
+        sheetGesturesEnabled = screenHeightDp >= 500,
     ) {
-        Column(
-            modifier =
-                modifier
-                    .fillMaxWidth()
-                    .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            ObsidianSegmentedBar(
-                items = listOf("Share Card", "Import Link"),
-                selectedIndex = selectedTab,
-                onSelect = { selectedTab = it },
-                modifier = Modifier.fillMaxWidth(),
-                minTouchTarget = 44.dp,
-            )
-
-            if (selectedTab == 0) {
-                PresetSheetTextField(
-                    label = "Title",
-                    value = title,
-                    onValueChange = { title = it },
-                    placeholder = "Preset title",
-                    onFocusChanged = { fieldFocused = it },
-                )
-                PresetSheetTextField(
-                    label = "Creator handle",
-                    value = creatorHandle,
-                    onValueChange = { creatorHandle = it },
-                    placeholder = "@handle",
-                    onFocusChanged = { fieldFocused = it },
-                )
-                PresetSheetTextField(
-                    label = "Remixed from (optional)",
-                    value = remixedFrom,
-                    onValueChange = { remixedFrom = it },
-                    placeholder = "@original creator",
-                    onFocusChanged = { fieldFocused = it },
+        Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (screenHeightDp < 500) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    ObsidianIconButton(
+                        icon = StudioIcons.Close,
+                        contentDescription = "Close",
+                        onClick = ::dismiss,
+                        minTouchTarget = 44.dp,
+                    )
+                    Text(
+                        text = "Preset share card",
+                        color = InkPrimary,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+            Column(
+                modifier =
+                    Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                ObsidianSegmentedBar(
+                    items = listOf("Share Card", "Import Link"),
+                    selectedIndex = selectedTab,
+                    onSelect = { selectedTab = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    minTouchTarget = 44.dp,
                 )
 
-                when (val state = encodeState) {
-                    is PresetEncodeState.Ready -> {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            ObsidianPillBadge(
-                                text = "${state.payloadBytes} / ${PresetShareCardCodec.MAX_PAYLOAD_BYTES} B",
-                                statusColor = KinetixCyan,
-                            )
-                            Spacer(Modifier.width(8.dp))
-                            Text(
-                                text = "QR-ready payload",
-                                color = InkSecondary,
-                                fontSize = 11.sp,
-                            )
-                        }
-                        Box(
-                            modifier =
-                                Modifier
-                                    .fillMaxWidth()
-                                    .background(ObsidianCard, RoundedCornerShape(8.dp))
-                                    .border(1.dp, ObsidianHairline, RoundedCornerShape(8.dp))
-                                    .padding(10.dp),
-                        ) {
-                            SelectionContainer {
-                                Text(
-                                    text = state.shareUrl,
-                                    color = InkPrimary,
-                                    fontSize = 11.sp,
-                                    maxLines = 4,
+                if (selectedTab == 0) {
+                    PresetSheetTextField(
+                        label = "Title",
+                        value = title,
+                        onValueChange = { title = it },
+                        placeholder = "Preset title",
+                        onFocusChanged = { fieldFocused = it },
+                    )
+                    PresetSheetTextField(
+                        label = "Creator handle",
+                        value = creatorHandle,
+                        onValueChange = { creatorHandle = it },
+                        placeholder = "@handle",
+                        onFocusChanged = { fieldFocused = it },
+                    )
+                    PresetSheetTextField(
+                        label = "Remixed from (optional)",
+                        value = remixedFrom,
+                        onValueChange = { remixedFrom = it },
+                        placeholder = "@original creator",
+                        onFocusChanged = { fieldFocused = it },
+                    )
+
+                    when (val state = encodeState) {
+                        is PresetEncodeState.Ready -> {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                ObsidianPillBadge(
+                                    text = "${state.payloadBytes} / ${PresetShareCardCodec.MAX_PAYLOAD_BYTES} B",
+                                    statusColor = KinetixCyan,
                                 )
-                            }
-                        }
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            PresetSheetButton(
-                                label = "Copy Link",
-                                onClick = { copyText("Kinetix3D Preset", state.shareUrl) },
-                                modifier = Modifier.weight(1f),
-                                accent = true,
-                            )
-                            PresetSheetButton(
-                                label = "Copy Breakdown",
-                                onClick = { copyText("Kinetix3D Preset Breakdown", state.breakdownText) },
-                                modifier = Modifier.weight(1f),
-                            )
-                        }
-                        Box(
-                            modifier =
-                                Modifier
-                                    .fillMaxWidth()
-                                    .background(ObsidianCard, RoundedCornerShape(8.dp))
-                                    .border(1.dp, ObsidianHairline, RoundedCornerShape(8.dp))
-                                    .padding(10.dp),
-                        ) {
-                            SelectionContainer {
+                                Spacer(Modifier.width(8.dp))
                                 Text(
-                                    text = state.breakdownText,
+                                    text = "Scan to import this preset",
                                     color = InkSecondary,
                                     fontSize = 11.sp,
+                                    maxLines = 1,
+                                    softWrap = false,
                                 )
                             }
-                        }
-                    }
-
-                    is PresetEncodeState.Error -> {
-                        ObsidianPillBadge(
-                            text = "0 / ${PresetShareCardCodec.MAX_PAYLOAD_BYTES} B",
-                            statusColor = KinetixAmber,
-                        )
-                        PresetErrorBanner(message = state.message)
-                        Text(
-                            text = "Add a title and a creator handle such as @ankit to build a share link.",
-                            color = InkMuted,
-                            fontSize = 11.sp,
-                        )
-                    }
-                }
-            } else {
-                PresetSheetTextField(
-                    label = "Preset link",
-                    value = importInput,
-                    onValueChange = { importInput = it },
-                    placeholder = "https://kx3d.app/p/v1/... or kinetix3d://p/v1/...",
-                    onFocusChanged = { fieldFocused = it },
-                    singleLine = false,
-                )
-                when (val state = decodeState) {
-                    PresetDecodeState.Idle -> {
-                        Text(
-                            text = "Paste a Kinetix3D preset link to preview it before importing.",
-                            color = InkMuted,
-                            fontSize = 11.sp,
-                        )
-                    }
-
-                    is PresetDecodeState.Preview -> {
-                        Box(
-                            modifier =
-                                Modifier
-                                    .fillMaxWidth()
-                                    .background(ObsidianCard, RoundedCornerShape(8.dp))
-                                    .border(1.dp, ObsidianHairline, RoundedCornerShape(8.dp))
-                                    .padding(10.dp),
-                        ) {
-                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                state.summaryLines.forEach { line ->
+                            val qrMatrix =
+                                remember(state.shareUrl) {
+                                    runCatching { QrMatrixEncoder.encode(state.shareUrl) }.getOrNull()
+                                }
+                            if (qrMatrix != null) {
+                                val qrSize = if (screenHeightDp < 500) 148.dp else 200.dp
+                                Box(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Canvas(modifier = Modifier.size(qrSize)) {
+                                        drawRect(Color.White)
+                                        val quiet = 4
+                                        val total = qrMatrix.size + 2 * quiet
+                                        val cell = size.width / total
+                                        for (yy in 0 until qrMatrix.size) {
+                                            for (xx in 0 until qrMatrix.size) {
+                                                if (qrMatrix[xx, yy]) {
+                                                    drawRect(
+                                                        color = Color.Black,
+                                                        topLeft =
+                                                            androidx.compose.ui.geometry.Offset(
+                                                                (xx + quiet) * cell,
+                                                                (yy + quiet) * cell,
+                                                            ),
+                                                        size =
+                                                            androidx.compose.ui.geometry
+                                                                .Size(cell, cell),
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            Box(
+                                modifier =
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .background(ObsidianCard, RoundedCornerShape(8.dp))
+                                        .border(1.dp, ObsidianHairline, RoundedCornerShape(8.dp))
+                                        .padding(10.dp),
+                            ) {
+                                SelectionContainer {
                                     Text(
-                                        text = line,
+                                        text = state.shareUrl,
                                         color = InkPrimary,
-                                        fontSize = 12.sp,
-                                        fontWeight =
-                                            if (line.startsWith(
-                                                    "Title:",
+                                        fontSize = 11.sp,
+                                        maxLines = 4,
+                                    )
+                                }
+                            }
+                            pngError?.let { err ->
+                                Text(text = err, color = KinetixDanger, fontSize = 11.sp, maxLines = 2)
+                            }
+                            PresetSheetButton(
+                                label = "Share Card PNG",
+                                onClick = {
+                                    val matrix = qrMatrix
+                                    if (matrix != null) {
+                                        runCatching {
+                                            val file =
+                                                PresetShareCardPngRenderer.renderCardBitmap(
+                                                    context = context,
+                                                    matrix = matrix,
+                                                    title = title,
+                                                    creatorHandle = creatorHandle,
+                                                    shareUrl = state.shareUrl,
                                                 )
-                                            ) {
-                                                FontWeight.SemiBold
-                                            } else {
-                                                FontWeight.Normal
-                                            },
+                                            PresetShareCardPngRenderer.shareCardPng(context, file)
+                                        }.onFailure { failure ->
+                                            pngError = failure.message ?: "Could not render share card PNG"
+                                        }
+                                    }
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                                accent = true,
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                PresetSheetButton(
+                                    label = "Copy Link",
+                                    onClick = { copyText("Kinetix3D Preset", state.shareUrl) },
+                                    modifier = Modifier.weight(1f),
+                                    accent = true,
+                                )
+                                PresetSheetButton(
+                                    label = "Copy Breakdown",
+                                    onClick = { copyText("Kinetix3D Preset Breakdown", state.breakdownText) },
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                            Box(
+                                modifier =
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .background(ObsidianCard, RoundedCornerShape(8.dp))
+                                        .border(1.dp, ObsidianHairline, RoundedCornerShape(8.dp))
+                                        .padding(10.dp),
+                            ) {
+                                SelectionContainer {
+                                    Text(
+                                        text = state.breakdownText,
+                                        color = InkSecondary,
+                                        fontSize = 11.sp,
                                     )
                                 }
                             }
                         }
-                        PresetSheetButton(
-                            label = "Import Preset",
-                            onClick = { onImportPayload(state.payload) },
-                            modifier = Modifier.fillMaxWidth(),
-                            accent = true,
-                        )
-                    }
 
-                    is PresetDecodeState.Error -> {
-                        PresetErrorBanner(message = state.message)
+                        is PresetEncodeState.Error -> {
+                            ObsidianPillBadge(
+                                text = "0 / ${PresetShareCardCodec.MAX_PAYLOAD_BYTES} B",
+                                statusColor = KinetixAmber,
+                            )
+                            PresetErrorBanner(message = state.message)
+                            Text(
+                                text = "Add a title and a creator handle such as @ankit to build a share link.",
+                                color = InkMuted,
+                                fontSize = 11.sp,
+                            )
+                        }
+                    }
+                } else {
+                    PresetSheetTextField(
+                        label = "Preset link",
+                        value = importInput,
+                        onValueChange = { importInput = it },
+                        placeholder = "https://kx3d.app/p/v1/... or kinetix3d://p/v1/...",
+                        onFocusChanged = { fieldFocused = it },
+                        singleLine = false,
+                    )
+                    when (val state = decodeState) {
+                        PresetDecodeState.Idle -> {
+                            Text(
+                                text = "Paste a Kinetix3D preset link to preview it before importing.",
+                                color = InkMuted,
+                                fontSize = 11.sp,
+                            )
+                        }
+
+                        is PresetDecodeState.Preview -> {
+                            Box(
+                                modifier =
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .background(ObsidianCard, RoundedCornerShape(8.dp))
+                                        .border(1.dp, ObsidianHairline, RoundedCornerShape(8.dp))
+                                        .padding(10.dp),
+                            ) {
+                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    state.summaryLines.forEach { line ->
+                                        Text(
+                                            text = line,
+                                            color = InkPrimary,
+                                            fontSize = 12.sp,
+                                            fontWeight =
+                                                if (line.startsWith(
+                                                        "Title:",
+                                                    )
+                                                ) {
+                                                    FontWeight.SemiBold
+                                                } else {
+                                                    FontWeight.Normal
+                                                },
+                                        )
+                                    }
+                                }
+                            }
+                            PresetSheetButton(
+                                label = "Import Preset",
+                                onClick = { onImportPayload(state.payload) },
+                                modifier = Modifier.fillMaxWidth(),
+                                accent = true,
+                            )
+                        }
+
+                        is PresetDecodeState.Error -> {
+                            PresetErrorBanner(message = state.message)
+                        }
                     }
                 }
             }
@@ -494,6 +597,7 @@ private fun PresetSheetButton(
 ) {
     Button(
         onClick = onClick,
+        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
         modifier = modifier.defaultMinSize(minHeight = 44.dp),
         colors =
             ButtonDefaults.buttonColors(
@@ -501,7 +605,14 @@ private fun PresetSheetButton(
                 contentColor = if (accent) KinetixOnCyan else KinetixCyan,
             ),
     ) {
-        Text(text = label, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+        Text(
+            text = label,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }
 

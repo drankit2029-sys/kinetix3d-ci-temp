@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -42,9 +43,11 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -67,6 +70,7 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -82,7 +86,9 @@ import com.kinetix3d.media.AudioTrackExtractor
 import com.kinetix3d.media.ExtractAudioResult
 import com.kinetix3d.media.ProxyDecisionPolicy
 import com.kinetix3d.media.ScheduledClip
+import com.kinetix3d.model.AudioBusSpec
 import com.kinetix3d.model.AudioClipPayload
+import com.kinetix3d.model.ClipAudioSpec
 import com.kinetix3d.model.ClipNode
 import com.kinetix3d.model.CurveClipboardKind
 import com.kinetix3d.model.DeviceCapabilityProfile
@@ -94,13 +100,17 @@ import com.kinetix3d.model.Keyframe
 import com.kinetix3d.model.KeyframeCurve
 import com.kinetix3d.model.MediaAssetDescriptor
 import com.kinetix3d.model.NodeGraph
+import com.kinetix3d.model.NodeGraphTopologyHelper
 import com.kinetix3d.model.NodeInput
 import com.kinetix3d.model.NodeSchemaIds
 import com.kinetix3d.model.OverrideKey
+import com.kinetix3d.model.ParamChannel
 import com.kinetix3d.model.ProjectEditor
 import com.kinetix3d.model.ProjectState
 import com.kinetix3d.model.Stage3DAndSimSchemas
 import com.kinetix3d.model.StudioClipboardHelper
+import com.kinetix3d.model.TextClipPayload
+import com.kinetix3d.model.TrackNode
 import com.kinetix3d.model.TransformBlock
 import com.kinetix3d.model.TransientOverrideMap
 import com.kinetix3d.model.VideoClipPayload
@@ -114,6 +124,8 @@ import com.kinetix3d.render.demoCompositeGraph
 import com.kinetix3d.render.demoEffectsGraph
 import com.kinetix3d.render.demoKernelGraph
 import com.kinetix3d.render.glsl.BuiltinGlslRecipes
+import com.kinetix3d.render.glsl.GlslSandboxValidator
+import com.kinetix3d.render.glsl.GlslValidationResult
 import com.kinetix3d.ui.state.NodeGraphCoordinator
 import com.kinetix3d.ui.state.StudioStateHolder
 import com.kinetix3d.ui.theme.InkPrimary
@@ -129,6 +141,7 @@ import com.kinetix3d.ui.theme.ObsidianPanel
 import com.kinetix3d.ui.theme.ObsidianPillBadge
 import com.kinetix3d.ui.theme.ObsidianSegmentedBar
 import com.kinetix3d.ui.theme.StudioIcons
+import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.persistentMapOf
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
@@ -392,18 +405,47 @@ internal fun ExportActionLeaf(
 // side-panel tabs (FX | Media | Export | Device | Trackpad | Curve)
 internal const val TRACKPAD_TAB = 4
 internal const val CURVE_TAB = 5
+internal const val MASK_TAB = 6
+internal const val AUDIO_TAB = 7
 
 // COMPACT_PORTRAIT lower deck (Timeline | Trackpad | Curve)
 internal const val LOWER_DECK_TIMELINE = 0
 internal const val LOWER_DECK_TRACKPAD = 1
 internal const val LOWER_DECK_CURVE = 2
+internal const val LOWER_DECK_MASK = 3
+
+internal data class SidePanelTabSpec(
+    val tabIds: List<Int>,
+    val tabTitles: List<String>,
+)
+
+internal fun resolveSidePanelTabs(showDeckTabs: Boolean): SidePanelTabSpec =
+    if (showDeckTabs) {
+        SidePanelTabSpec(
+            tabIds = listOf(0, 1, 2, 3, TRACKPAD_TAB, CURVE_TAB, MASK_TAB, AUDIO_TAB),
+            tabTitles = listOf("FX", "Media", "Export", "Device", "Trackpad", "Curve", "Mask", "Audio"),
+        )
+    } else {
+        SidePanelTabSpec(
+            tabIds = listOf(0, 1, 2, 3, AUDIO_TAB),
+            tabTitles = listOf("FX", "Media", "Export", "Device", "Audio"),
+        )
+    }
+
+internal fun resolveEffectiveSidePanelTab(
+    requestedTabId: Int,
+    showDeckTabs: Boolean,
+): Pair<Int, Int> {
+    val spec = resolveSidePanelTabs(showDeckTabs)
+    val selectedIndex = spec.tabIds.indexOf(requestedTabId).coerceAtLeast(0)
+    return selectedIndex to spec.tabIds[selectedIndex]
+}
+
+internal fun usesOuterSidePanelScroll(effectiveTab: Int): Boolean = effectiveTab <= 3 || effectiveTab == AUDIO_TAB
 
 internal const val KEY_SEEK_STEP_US = 500_000L
 
 internal val MEDIA_BINS = listOf("default", "b-roll", "music", "titles")
-internal val COMPOSITE_BLEND_MODES = listOf("Normal", "Screen", "Multiply", "Add")
-internal val KERNEL_EFFECTS =
-    listOf("warp", "glitch", "vectorify", "keyer", "oscillate", "optics", "style", "corner")
 
 // ---------------------------------------------------------------------------
 // TASK-009A §2.2: per-clip FX ownership helpers (shared by every FX authoring surface)
@@ -423,6 +465,41 @@ internal fun resolveFxTargetClipId(
         ?.let(clips::get)
         ?.takeIf { it.payload !is AudioClipPayload }
         ?.clipId
+}
+
+/** Apply a track transform to the active composition (undo via timeline.applyEdit). */
+internal fun audioMixerUpdateTrack(
+    state: ProjectState,
+    trackId: String,
+    transform: (TrackNode) -> TrackNode,
+): ProjectState {
+    val comp = state.activeComposition()
+    val updatedTracks = comp.tracks.map { if (it.trackId == trackId) transform(it) else it }
+    val updatedComp = comp.copy(tracks = persistentListOf(*updatedTracks.toTypedArray()))
+    return state.copy(compositions = state.compositions.putting(comp.compositionId, updatedComp))
+}
+
+/** Apply a clip-audio transform via withAudio (TASK-P0D §1.5 schema rule). */
+internal fun audioMixerUpdateClipAudio(
+    state: ProjectState,
+    clipId: String,
+    spec: ClipAudioSpec,
+): ProjectState {
+    val comp = state.activeComposition()
+    val clip = comp.clips[clipId] ?: return state
+    val updated = clip.withAudio { spec }
+    val updatedComp = comp.copy(clips = comp.clips.putting(clipId, updated))
+    return state.copy(compositions = state.compositions.putting(comp.compositionId, updatedComp))
+}
+
+/** Apply a master-bus transform. */
+internal fun audioMixerUpdateMaster(
+    state: ProjectState,
+    bus: AudioBusSpec,
+): ProjectState {
+    val comp = state.activeComposition()
+    val updatedComp = comp.copy(masterAudio = bus)
+    return state.copy(compositions = state.compositions.putting(comp.compositionId, updatedComp))
 }
 
 /** Rebuilds the FX-Rack demo graph exactly as the old inline root `when` did. */
@@ -475,6 +552,68 @@ internal fun extractFxRackSelection(graph: NodeGraph): Pair<List<String>, Int?> 
     } else {
         // Custom Node Studio / GLSL / Stage3D graph: no FX-Rack representation.
         emptyList<String>() to null
+    }
+}
+
+private fun glslParamChannels(
+    name: String,
+    values: FloatArray,
+): Map<String, ParamChannel> {
+    fun v(i: Int): Float = values.getOrElse(i) { 0f }
+    return when (values.size) {
+        1 -> {
+            mapOf(name to ParamChannel.constant(v(0)))
+        }
+
+        2 -> {
+            mapOf(name to ParamChannel.constant(v(0), v(1)))
+        }
+
+        3 -> {
+            mapOf(name to ParamChannel.constant(v(0), v(1)), "$name.z" to ParamChannel.constant(v(2)))
+        }
+
+        else -> {
+            mapOf(
+                name to ParamChannel.constant(v(0), v(1)),
+                "$name.z" to ParamChannel.constant(v(2)),
+                "$name.w" to ParamChannel.constant(v(3)),
+            )
+        }
+    }
+}
+
+private fun glslParamOverrides(
+    nodeId: String,
+    name: String,
+    values: FloatArray,
+): Map<OverrideKey, Float> {
+    fun v(i: Int): Float = values.getOrElse(i) { 0f }
+    return when (values.size) {
+        1 -> {
+            mapOf(OverrideKey(nodeId, name) to v(0))
+        }
+
+        2 -> {
+            mapOf(OverrideKey(nodeId, name) to v(0), OverrideKey(nodeId, "$name.y") to v(1))
+        }
+
+        3 -> {
+            mapOf(
+                OverrideKey(nodeId, name) to v(0),
+                OverrideKey(nodeId, "$name.y") to v(1),
+                OverrideKey(nodeId, "$name.z") to v(2),
+            )
+        }
+
+        else -> {
+            mapOf(
+                OverrideKey(nodeId, name) to v(0),
+                OverrideKey(nodeId, "$name.y") to v(1),
+                OverrideKey(nodeId, "$name.z") to v(2),
+                OverrideKey(nodeId, "$name.w") to v(3),
+            )
+        }
     }
 }
 
@@ -589,8 +728,305 @@ internal fun StudioBottomSheetHost(
     PortraitBottomSheetHost(
         show = holder.showPortraitSheetState.value,
         onDismiss = { holder.showPortraitSheetState.value = false },
-        title = "Inspector / FX / Media / Export / Device",
+        title = "Inspector / FX / Media / Export / Device / Audio",
         content = content,
+    )
+}
+
+internal data class Stage3dCameraSnapshot(
+    val nodeId: String?,
+    val yaw: Float = 0f,
+    val pitch: Float = 0f,
+    val fov: Float = 60f,
+)
+
+internal fun resolveStage3dCamera(graph: NodeGraph): Stage3dCameraSnapshot {
+    val node =
+        graph.nodes.values.firstOrNull { it.schemaId == Stage3DAndSimSchemas.STAGE3D_ID }
+            ?: return Stage3dCameraSnapshot(null)
+
+    fun param(
+        key: String,
+        default: Float,
+    ): Float = node.params[key]?.value?.takeIf { it.isFinite() } ?: default
+    return Stage3dCameraSnapshot(
+        nodeId = node.nodeId,
+        yaw = param("orbitYaw", 0f),
+        pitch = param("orbitPitch", 0f),
+        fov = param("fov", 60f).coerceIn(15f, 120f),
+    )
+}
+
+internal fun clipLocalTimeUsFor(
+    holder: StudioStateHolder,
+    clipId: String,
+): Long {
+    val clip =
+        holder.timeline.demoState
+            .activeComposition()
+            .clips[clipId] ?: return 0L
+    return (holder.playheadUsState.longValue - clip.timelineInUs).coerceIn(0L, clip.durationUs)
+}
+
+internal fun handleOmniTrackpadCommit(
+    holder: StudioStateHolder,
+    committed: TransientOverrideMap,
+    effectiveNodeGraph: NodeGraph,
+    activeClipProvider: () -> ScheduledClip?,
+) {
+    if (committed.isEmpty) return
+    val commitClipId = holder.selectedClipIdState.value ?: activeClipProvider()?.clipId ?: ""
+    val clipNode =
+        holder.timeline.demoState
+            .activeComposition()
+            .clips[commitClipId]
+    val graph = clipNode?.nodeGraph ?: effectiveNodeGraph
+    val stageNode = graph.nodes.values.firstOrNull { it.schemaId == Stage3DAndSimSchemas.STAGE3D_ID }
+    val cameraKeys = setOf("orbitYaw", "orbitPitch", "fov")
+    val cameraEntries =
+        if (stageNode != null) {
+            committed.asMap().entries.filter {
+                it.key.propertyPath in cameraKeys && it.key.targetId == stageNode.nodeId
+            }
+        } else {
+            emptyList()
+        }
+    var remaining: Map<OverrideKey, Float> = committed.asMap()
+    if (stageNode != null && cameraEntries.isNotEmpty() && commitClipId.isNotEmpty()) {
+        var params = stageNode.params
+        for (e in cameraEntries) {
+            val v = if (e.key.propertyPath == "fov") e.value.coerceIn(15f, 120f) else e.value
+            params =
+                params.putting(
+                    e.key.propertyPath,
+                    com.kinetix3d.model.ParamChannel
+                        .constant(v),
+                )
+        }
+        val updatedGraph = graph.copy(nodes = graph.nodes.putting(stageNode.nodeId, stageNode.copy(params = params)))
+        holder.timeline.updateClipNodeGraph(commitClipId, updatedGraph, "stage3d camera saved")
+        if (commitClipId == holder.selectedClipIdState.value) {
+            syncNodeGraphFromClip(holder.nodeGraph, updatedGraph)
+        }
+        val cameraKeySet = cameraEntries.map { it.key }.toSet()
+        remaining = remaining.filterKeys { it !in cameraKeySet }
+    }
+    if (remaining.isNotEmpty() && commitClipId.isNotEmpty()) {
+        val clipLocal = clipLocalTimeUsFor(holder, commitClipId)
+        holder.timeline.updateClipTransform(commitClipId, TransientOverrideMap.of(remaining), clipLocal)
+    }
+    holder.nodeGraph.transientMutationManager.clearAll()
+    holder.renderViewState.value?.setTransientOverrides(TransientOverrideMap.EMPTY)
+}
+
+@Composable
+internal fun OmniTrackpadDeckHost(
+    modifier: Modifier,
+    holder: StudioStateHolder,
+    effectiveNodeGraph: NodeGraph,
+    activeClipProvider: () -> ScheduledClip?,
+    layoutMode: StudioLayoutMode = StudioLayoutMode.COMPACT_PORTRAIT,
+) {
+    val clipId = holder.selectedClipIdState.value ?: activeClipProvider()?.clipId ?: ""
+    val comp = holder.timeline.demoState.activeComposition()
+    val clipNode = comp.clips[clipId]
+    val activeTransform = clipNode?.transform ?: TransformBlock()
+    val graphForCamera = clipNode?.nodeGraph ?: effectiveNodeGraph
+    val camera = resolveStage3dCamera(graphForCamera)
+    val polygonNode = graphForCamera.nodes.values.firstOrNull { it.schemaId == "kinetix.polygon" }
+    val polygonShape =
+        (polygonNode?.inputs?.get("targetPolygonId") as? NodeInput.Literal)?.value?.let { comp.polygons[it] }
+            ?: comp.polygons.values.firstOrNull()
+    val hasPolygon = polygonShape != null
+    OmniTrackpadDeck(
+        modifier = modifier,
+        targetId = clipId,
+        transientMutationManager = holder.nodeGraph.transientMutationManager,
+        initialTransform = activeTransform,
+        playheadUsProvider = {
+            val c =
+                holder.timeline.demoState
+                    .activeComposition()
+                    .clips[clipId]
+            if (c !=
+                null
+            ) {
+                (holder.playheadUsState.longValue - c.timelineInUs).coerceIn(0L, c.durationUs)
+            } else {
+                holder.playheadUsState.longValue
+            }
+        },
+        stage3DNodeId = camera.nodeId,
+        cameraOrbitYaw = camera.yaw,
+        cameraOrbitPitch = camera.pitch,
+        cameraFov = camera.fov,
+        uniformScaleLock = holder.uniformScaleLockState.value,
+        onToggleUniformScaleLock = { holder.uniformScaleLockState.value = !holder.uniformScaleLockState.value },
+        onModeChanged = { holder.activeTrackpadModeState.value = it },
+        hasActivePolygon = hasPolygon,
+        onPenVertexNudge = { dx, dy, feather, commit ->
+            if (clipId.isNotEmpty() && polygonShape != null) {
+                val idx = holder.selectedPenVertexIndexState.value ?: 0
+                val verts = polygonShape.vertices.toMutableList()
+                if (idx in verts.indices) {
+                    val v = verts[idx]
+                    verts[idx] = v.copy(x = v.x + dx, y = v.y + dy)
+                    val updated = polygonShape.copy(vertices = verts, feather = feather.coerceIn(0f, 0.12f))
+                    if (commit) {
+                        holder.timeline.commitPolygonContour(clipId, updated)
+                        holder.renderViewState.value?.setPolygons(emptyMap())
+                    } else {
+                        holder.renderViewState.value?.setPolygons(mapOf(updated.polygonId to updated))
+                    }
+                }
+            }
+        },
+        onOpenMask = {
+            when (layoutMode) {
+                StudioLayoutMode.COMPACT_PORTRAIT -> {
+                    holder.lowerDeckTabState.intValue = LOWER_DECK_MASK
+                }
+
+                StudioLayoutMode.COMPACT_LANDSCAPE -> {
+                    holder.sidePanelTabState.intValue = MASK_TAB
+                    holder.showLandscapeFxDrawerState.value = true
+                }
+
+                else -> {
+                    holder.sidePanelTabState.intValue = MASK_TAB
+                }
+            }
+        },
+        onToggleTransformKeyframe = { channel, value, timeUs ->
+            if (clipId.isNotEmpty()) {
+                holder.timeline.toggleTransformKeyframe(
+                    clipId,
+                    channel,
+                    timeUs,
+                    value,
+                    clipNode?.durationUs ?: 1_000_000L,
+                )
+            }
+        },
+        onSeekPlayhead = { holder.playheadUsState.longValue = it },
+        clipDurationUs = clipNode?.durationUs ?: 1_000_000L,
+        onFlipH = { if (clipId.isNotEmpty()) holder.timeline.toggleTransformFlip(clipId, true) },
+        onFlipV = { if (clipId.isNotEmpty()) holder.timeline.toggleTransformFlip(clipId, false) },
+        onCycleEdge = { if (clipId.isNotEmpty()) holder.timeline.cycleTransformEdgeMode(clipId) },
+        onCommitOverrides = { committed ->
+            handleOmniTrackpadCommit(holder, committed, effectiveNodeGraph, activeClipProvider)
+        },
+        onTransientOverridesChanged = {
+            holder.renderViewState.value?.setTransientOverrides(holder.nodeGraph.transientMutationManager.snapshot())
+        },
+        onAxisLockChanged = { holder.previewAxisLockState.value = it },
+        onTextInputOrModalActiveChange = { holder.precisionPillActiveState.value = it },
+    )
+}
+
+@Composable
+internal fun MaskInspectorHost(
+    modifier: Modifier,
+    holder: StudioStateHolder,
+    effectiveNodeGraph: NodeGraph,
+    activeClipProvider: () -> ScheduledClip?,
+    layoutMode: StudioLayoutMode = StudioLayoutMode.COMPACT_PORTRAIT,
+) {
+    val clipId = holder.selectedClipIdState.value ?: activeClipProvider()?.clipId ?: ""
+    val comp = holder.timeline.demoState.activeComposition()
+    val clipNode = comp.clips[clipId]
+    val graph = clipNode?.nodeGraph ?: effectiveNodeGraph
+    val polygonNode = graph.nodes.values.firstOrNull { it.schemaId == "kinetix.polygon" }
+    val shape =
+        (polygonNode?.inputs?.get("targetPolygonId") as? NodeInput.Literal)?.value?.let { comp.polygons[it] }
+            ?: comp.polygons.values.firstOrNull()
+    val mode = polygonNode?.modeId ?: "mask"
+    val invert = (polygonNode?.params?.get("invert")?.value ?: 0f) >= 0.5f
+
+    fun afterMaskCommit() {
+        holder.renderViewState.value?.setPolygons(emptyMap())
+        val updatedClip =
+            holder.timeline.demoState
+                .activeComposition()
+                .clips[clipId]
+        if (updatedClip != null && clipId == holder.selectedClipIdState.value) {
+            syncNodeGraphFromClip(holder.nodeGraph, updatedClip.nodeGraph)
+        }
+    }
+    MaskInspectorDeck(
+        modifier = modifier,
+        clipId = clipId,
+        currentShape = shape,
+        currentMode = mode,
+        currentInvert = invert,
+        onPreset = { preset, modeId, feather, inv ->
+            if (clipId.isNotEmpty()) {
+                holder.timeline.applyClipMaskPreset(clipId, preset, modeId, feather, inv)
+                afterMaskCommit()
+            }
+        },
+        onFeatherChange = { feather, commit ->
+            val current = shape
+            if (current != null) {
+                if (commit) {
+                    if (clipId.isNotEmpty()) {
+                        holder.timeline.applyClipMaskPreset(clipId, current, mode, feather, invert)
+                        afterMaskCommit()
+                    }
+                } else {
+                    holder.renderViewState.value?.setPolygons(
+                        mapOf(current.polygonId to current.copy(feather = feather.coerceAtLeast(0f))),
+                    )
+                }
+            }
+        },
+        onOpacityChange = { opacity, commit ->
+            val current = shape
+            if (current != null && clipId.isNotEmpty()) {
+                if (commit) {
+                    holder.timeline.applyClipMaskPreset(
+                        clipId,
+                        current.copy(opacity = opacity.coerceIn(0f, 1f)),
+                        mode,
+                        current.feather,
+                        invert,
+                    )
+                    afterMaskCommit()
+                } else {
+                    holder.renderViewState.value?.setPolygons(
+                        mapOf(current.polygonId to current.copy(opacity = opacity.coerceIn(0f, 1f))),
+                    )
+                }
+            }
+        },
+        onInvertToggle = { inv ->
+            val current =
+                shape ?: com.kinetix3d.model.ParametricPolygons
+                    .ellipse("mask-1")
+            if (clipId.isNotEmpty()) {
+                holder.timeline.applyClipMaskPreset(clipId, current, mode, current.feather, inv)
+                afterMaskCommit()
+            }
+        },
+        onModeChange = { newMode ->
+            val current =
+                shape ?: com.kinetix3d.model.ParametricPolygons
+                    .ellipse("mask-1")
+            if (clipId.isNotEmpty()) {
+                holder.timeline.applyClipMaskPreset(clipId, current, newMode, current.feather, invert)
+                afterMaskCommit()
+            }
+        },
+        onClearMask = {
+            if (clipId.isNotEmpty()) {
+                holder.timeline.clearClipMask(clipId)
+                afterMaskCommit()
+            }
+        },
+        onOpenPen = {
+            holder.showLandscapeFxDrawerState.value = false
+            holder.viewportOverlayModeState.value = ViewportOverlayMode.POLYGON_PEN
+        },
     )
 }
 
@@ -632,25 +1068,45 @@ internal fun StudioSidePanel(
         remember(effectiveNodeGraph) { Stage3DAndParticlesGraphBinding.readStage3DState(effectiveNodeGraph) }
     val particles3dInitial =
         remember(effectiveNodeGraph) { Stage3DAndParticlesGraphBinding.readParticles3DState(effectiveNodeGraph) }
-    val tabTitles =
-        if (showDeckTabs) {
-            listOf("FX", "Media", "Export", "Device", "Trackpad", "Curve")
-        } else {
-            listOf("FX", "Media", "Export", "Device")
-        }
-    val effectiveTab = holder.sidePanelTabState.intValue.coerceIn(0, tabTitles.lastIndex)
+    // Bidirectional tabIds mapping: MASK_TAB=6 and AUDIO_TAB=7 never alias TRACKPAD_TAB=4.
+    val tabSpec = resolveSidePanelTabs(showDeckTabs)
+    val (selectedTabIndex, effectiveTab) =
+        resolveEffectiveSidePanelTab(holder.sidePanelTabState.intValue, showDeckTabs)
+    // Snapshot providers for export dispatch (installed here, flushed in ExportCoordinator).
+    val snapshotContext = LocalContext.current
+    SideEffect {
+        export.snapshotContextProvider = { snapshotContext }
+        export.snapshotProjectProvider = { holder.timeline.demoState }
+    }
     Column(
         modifier.fillMaxSize(),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        ObsidianSegmentedBar(
-            items = tabTitles,
-            selectedIndex = effectiveTab,
-            onSelect = { holder.sidePanelTabState.intValue = it },
-            minTouchTarget = minTouchTarget,
-            modifier = Modifier.fillMaxWidth(),
-        )
-        if (effectiveTab <= 3) {
+        // 8 deck tabs in a ~280.dp rail overflow a single scrollable row (last tab
+        // clipped at the edge); two equal-weight rows of 4 keep every label visible.
+        val tabRows =
+            if (tabSpec.tabTitles.size > 5) {
+                tabSpec.tabTitles.chunked(4)
+            } else {
+                listOf(tabSpec.tabTitles)
+            }
+        tabRows.forEachIndexed { rowIndex, rowTitles ->
+            val rowStart = rowIndex * 4
+            ObsidianSegmentedBar(
+                items = rowTitles,
+                selectedIndex =
+                    if (selectedTabIndex in rowStart until rowStart + rowTitles.size) {
+                        selectedTabIndex - rowStart
+                    } else {
+                        -1
+                    },
+                onSelect = { idx -> holder.sidePanelTabState.intValue = tabSpec.tabIds[rowStart + idx] },
+                minTouchTarget = minTouchTarget.coerceAtLeast(44.dp),
+                modifier = Modifier.fillMaxWidth(),
+                equalWeight = true,
+            )
+        }
+        if (usesOuterSidePanelScroll(effectiveTab)) {
             // .verticalScroll applied inside ONLY tabs 0..3 (FX, Media, Export, Device)
             Column(
                 Modifier.weight(1f).verticalScroll(rememberScrollState()),
@@ -658,57 +1114,28 @@ internal fun StudioSidePanel(
             ) {
                 when (effectiveTab) {
                     0 -> {
-                        FxRackPanel(
-                            selectedEffects = selectedEffects,
-                            minTouchTarget = minTouchTarget,
-                            onSelectEffects = { effects ->
-                                nodeGraph.onSelectEffects(effects)
-                                resolveFxTargetClipId(
-                                    holder.timeline.demoState,
-                                    holder.selectedClipIdState.value,
-                                    activeClipProvider(),
-                                )?.let { clipId ->
-                                    holder.timeline.updateClipNodeGraph(
-                                        clipId,
-                                        buildFxRackGraph(effects, nodeGraph.compositeBlendModeState.intValue),
-                                        "FX updated",
-                                    )
-                                }
-                            },
-                            onClearFx = {
-                                nodeGraph.clearEffects()
-                                resolveFxTargetClipId(
-                                    holder.timeline.demoState,
-                                    holder.selectedClipIdState.value,
-                                    activeClipProvider(),
-                                )?.let { clipId ->
-                                    holder.timeline.updateClipNodeGraph(clipId, demoClipGraph(), "FX cleared")
-                                }
-                            },
-                            compositeBlendMode = nodeGraph.compositeBlendModeState.intValue,
-                            onSelectBlendMode = { mode ->
-                                nodeGraph.compositeBlendModeState.intValue = mode
-                                val isComposite =
-                                    nodeGraph.selectedEffectsState.value == listOf("composite") ||
-                                        effectiveNodeGraph.nodes.values.any { it.schemaId == "kinetix.composite" }
-                                if (isComposite) {
-                                    // Never overwrite a composite clip with demoClipGraph().
-                                    nodeGraph.onSelectEffects(listOf("composite"))
-                                    resolveFxTargetClipId(
-                                        holder.timeline.demoState,
-                                        holder.selectedClipIdState.value,
-                                        activeClipProvider(),
-                                    )?.let { clipId ->
-                                        holder.timeline.updateClipNodeGraph(
-                                            clipId,
-                                            buildFxRackGraph(listOf("composite"), mode),
-                                            "Composite blend updated",
-                                        )
-                                    }
-                                }
-                            },
-                            kernelEffects = KERNEL_EFFECTS,
-                            compositeBlendModes = COMPOSITE_BLEND_MODES,
+                        val fxClipId =
+                            resolveFxTargetClipId(
+                                holder.timeline.demoState,
+                                holder.selectedClipIdState.value,
+                                activeClipProvider(),
+                            )
+                        val fxClip =
+                            fxClipId?.let {
+                                holder.timeline.demoState
+                                    .activeComposition()
+                                    .clips[it]
+                            }
+                        val fxTextSource = (fxClip?.payload as? TextClipPayload)?.textSource
+                        if (fxTextSource != null && fxClipId != null) {
+                            TextInspectorPanel(holder, fxClipId, fxTextSource)
+                        }
+                        ClipFxStackPanel(
+                            holder = holder,
+                            effectiveNodeGraph = effectiveNodeGraph,
+                            activeClipProvider = activeClipProvider,
+                            textInspectorMounted = fxTextSource != null,
+                            onAddEffectClick = { holder.showOperatorSearchState.value = true },
                         )
                         // Phase 6D: 3D stage + physics inspectors (host already scrolls).
                         // FIX-004: live preview upserts the node once (no undo entry)
@@ -762,14 +1189,42 @@ internal fun StudioSidePanel(
                                 holder.renderViewState.value?.setTransientOverrides(TransientOverrideMap.EMPTY)
                             },
                             onImportGlb = { media.launchGlbImport() },
+                            onRemoveGlb =
+                                if (Stage3DAndParticlesGraphBinding.readStage3DModelUri(effectiveNodeGraph) != null) {
+                                    {
+                                        val cleared =
+                                            Stage3DAndParticlesGraphBinding.upsertStage3DNode(
+                                                effectiveNodeGraph,
+                                                Stage3DAndParticlesGraphBinding.readStage3DState(effectiveNodeGraph),
+                                                isTier3,
+                                                clearModelUri = true,
+                                            )
+                                        nodeGraph.mutateGraph(effectiveNodeGraph) { cleared }
+                                        resolveFxTargetClipId(
+                                            holder.timeline.demoState,
+                                            holder.selectedClipIdState.value,
+                                            activeClipProvider(),
+                                        )?.let { clipId ->
+                                            holder.timeline.updateClipNodeGraph(clipId, cleared, "stage3d glb removed")
+                                        }
+                                    }
+                                } else {
+                                    null
+                                },
+                            glbError =
+                                media.importedGlbUriState.value
+                                    ?.takeIf { it.startsWith("invalid:") }
+                                    ?.removePrefix("invalid:"),
                         )
-                        media.importedGlbUriState.value?.let { glb ->
-                            Text(
-                                "GLB: ${glb.substringAfterLast('/')}",
-                                color = StudioAccent,
-                                fontSize = 11.sp,
-                            )
-                        }
+                        media.importedGlbUriState.value
+                            ?.takeIf { !it.startsWith("invalid:") }
+                            ?.let { glb ->
+                                Text(
+                                    "GLB: ${glb.substringAfterLast('/')}",
+                                    color = StudioAccent,
+                                    fontSize = 11.sp,
+                                )
+                            }
                         Particles3DPhysicsPanel(
                             initial = particles3dInitial,
                             layoutMode = layoutMode,
@@ -820,6 +1275,56 @@ internal fun StudioSidePanel(
                         )
                     }
 
+                    AUDIO_TAB -> {
+                        val compNow = holder.timeline.demoState.activeComposition()
+                        AudioMixerDeck(
+                            tracks = compNow.tracks.toList(),
+                            masterAudio = compNow.masterAudio,
+                            selectedClip = holder.selectedClipIdState.value?.let { compNow.clips[it] },
+                            onTrackMutedChange = { trackId, muted ->
+                                holder.timeline.applyEdit(
+                                    audioMixerUpdateTrack(
+                                        holder.timeline.demoState,
+                                        trackId,
+                                    ) { it.copy(isMuted = muted) },
+                                )
+                            },
+                            onTrackSoloChange = { trackId, solo ->
+                                holder.timeline.applyEdit(
+                                    audioMixerUpdateTrack(
+                                        holder.timeline.demoState,
+                                        trackId,
+                                    ) { it.copy(isSolo = solo) },
+                                )
+                            },
+                            onTrackBusChange = { trackId, bus ->
+                                holder.timeline.applyEdit(
+                                    audioMixerUpdateTrack(
+                                        holder.timeline.demoState,
+                                        trackId,
+                                    ) { it.copy(audioBus = bus) },
+                                )
+                            },
+                            onClipAudioChange = { clipId, spec ->
+                                holder.timeline.applyEdit(
+                                    audioMixerUpdateClipAudio(holder.timeline.demoState, clipId, spec),
+                                )
+                            },
+                            onMasterChange = { bus ->
+                                holder.timeline.applyEdit(
+                                    audioMixerUpdateMaster(holder.timeline.demoState, bus),
+                                )
+                                holder.eqLowDbState.value = bus.eqLowDb
+                                holder.eqMidDbState.value = bus.eqMidDb
+                                holder.eqHighDbState.value = bus.eqHighDb
+                            },
+                            vuSnapshot =
+                                holder.playback.timelineAudioState.value
+                                    ?.vuSnapshot,
+                            minTouchTarget = minTouchTarget,
+                        )
+                    }
+
                     1 -> {
                         MediaPoolPanel(
                             assets =
@@ -828,6 +1333,11 @@ internal fun StudioSidePanel(
                         )
                         TextButton(onClick = { media.launchImport() }) { Text("Import") }
                         TextButton(onClick = { holder.showMediaState.value = true }) { Text("Open Media Pool") }
+                        TextButton(
+                            onClick = {
+                                TextClipFactory.appendTextClip(holder, holder.playheadUsState.longValue)
+                            },
+                        ) { Text("+ Add Text Clip") }
                     }
 
                     2 -> {
@@ -991,26 +1501,12 @@ internal fun StudioSidePanel(
                             .activeComposition()
                             .clips[clipId]
                             ?.transform ?: TransformBlock()
-                    OmniTrackpadDeck(
+                    OmniTrackpadDeckHost(
                         modifier = Modifier.weight(1f),
-                        targetId = clipId,
-                        transientMutationManager = nodeGraph.transientMutationManager,
-                        initialTransform = activeTransform,
-                        onCommitOverrides = { committed ->
-                            val commitClipId =
-                                holder.selectedClipIdState.value ?: activeClipProvider()?.clipId ?: ""
-                            if (commitClipId.isNotEmpty() && !committed.isEmpty) {
-                                holder.timeline.updateClipTransform(commitClipId, committed)
-                            }
-                            holder.renderViewState.value?.setTransientOverrides(TransientOverrideMap.EMPTY)
-                        },
-                        onTransientOverridesChanged = {
-                            renderView?.setTransientOverrides(
-                                nodeGraph.transientMutationManager.snapshot(),
-                            )
-                        },
-                        onAxisLockChanged = { holder.previewAxisLockState.value = it },
-                        onTextInputOrModalActiveChange = { holder.precisionPillActiveState.value = it },
+                        holder = holder,
+                        effectiveNodeGraph = effectiveNodeGraph,
+                        activeClipProvider = activeClipProvider,
+                        layoutMode = layoutMode,
                     )
                 }
 
@@ -1020,6 +1516,16 @@ internal fun StudioSidePanel(
                         holder = holder,
                         effectiveNodeGraph = effectiveNodeGraph,
                         activeClipProvider = activeClipProvider,
+                    )
+                }
+
+                MASK_TAB -> {
+                    MaskInspectorHost(
+                        modifier = Modifier.weight(1f),
+                        holder = holder,
+                        effectiveNodeGraph = effectiveNodeGraph,
+                        activeClipProvider = activeClipProvider,
+                        layoutMode = layoutMode,
                     )
                 }
 
@@ -1045,7 +1551,11 @@ internal fun StudioCurveEditorHost(
     val mode = holder.graphEditorModeState.value
     val selectedParam = holder.selectedCurveParamState.value
     val paramOptions =
-        remember(effectiveNodeGraph) { CurveGraphBinding.listEditableParams(effectiveNodeGraph) }
+        remember(effectiveNodeGraph, holder.selectedClipIdState.value ?: activeClipProvider()?.clipId) {
+            val cid = holder.selectedClipIdState.value ?: activeClipProvider()?.clipId ?: ""
+            (if (cid.isNotEmpty()) CurveGraphBinding.listTransformTargets(cid) else emptyList()) +
+                CurveGraphBinding.listEditableParams(effectiveNodeGraph)
+        }
     val clipId = holder.selectedClipIdState.value ?: activeClipProvider()?.clipId ?: ""
     val clip =
         holder.timeline.demoState
@@ -1054,12 +1564,29 @@ internal fun StudioCurveEditorHost(
     val clipDurationUs = clip?.durationUs ?: 1_000_000L
     // TASK-009A §2.2: a stale parameter (e.g. after Copy/Paste FX replaced the graph)
     // must render the honest empty state instead of a flat dummy curve.
-    val validSelectedParam = selectedParam?.takeIf { effectiveNodeGraph.nodes.containsKey(it.nodeId) }
-    LaunchedEffect(effectiveNodeGraph, selectedParam) {
-        if (selectedParam != null && !effectiveNodeGraph.nodes.containsKey(selectedParam.nodeId)) {
+    val validSelectedParam =
+        selectedParam?.takeIf { param ->
+            when (param.kind) {
+                CurveTargetKind.TRANSFORM_CHANNEL -> {
+                    clip != null && param.nodeId == clip.clipId &&
+                        holder.timeline.demoState
+                            .activeComposition()
+                            .clips
+                            .containsKey(param.nodeId)
+                }
+
+                CurveTargetKind.NODE_PARAM -> {
+                    effectiveNodeGraph.nodes.containsKey(param.nodeId)
+                }
+            }
+        }
+    LaunchedEffect(effectiveNodeGraph, clip?.clipId, selectedParam) {
+        if (selectedParam != null && validSelectedParam == null) {
             holder.selectedCurveParamState.value = null
         }
     }
+    var selectedSegmentIndex by remember(validSelectedParam, clip?.clipId, mode) { mutableIntStateOf(0) }
+    var selectedKeyIndex by remember(validSelectedParam, clip?.clipId, mode) { mutableIntStateOf(0) }
     val currentKind =
         if (mode == GraphEditorMode.VALUE) CurveClipboardKind.VALUE else CurveClipboardKind.VELOCITY
 
@@ -1076,15 +1603,27 @@ internal fun StudioCurveEditorHost(
     }
 
     val resolvedValueCurve =
-        if (validSelectedParam != null) {
-            CurveGraphBinding.resolveValueCurve(effectiveNodeGraph, validSelectedParam, clipDurationUs)
-        } else {
-            KeyframeCurve(
-                listOf(
-                    Keyframe(0L, 0f, com.kinetix3d.model.Easing.Linear),
-                    Keyframe(clipDurationUs.coerceAtLeast(1_000_000L), 0f, com.kinetix3d.model.Easing.Linear),
-                ),
-            )
+        when (validSelectedParam?.kind) {
+            CurveTargetKind.TRANSFORM_CHANNEL -> {
+                CurveGraphBinding.resolveTransformCurve(
+                    transform = clip?.transform ?: TransformBlock(),
+                    channelKey = validSelectedParam.paramKey,
+                    clipDurationUs = clipDurationUs,
+                )
+            }
+
+            CurveTargetKind.NODE_PARAM -> {
+                CurveGraphBinding.resolveValueCurve(effectiveNodeGraph, validSelectedParam, clipDurationUs)
+            }
+
+            null -> {
+                KeyframeCurve(
+                    listOf(
+                        Keyframe(0L, 0f, com.kinetix3d.model.Easing.Linear),
+                        Keyframe(clipDurationUs.coerceAtLeast(1_000_000L), 0f, com.kinetix3d.model.Easing.Linear),
+                    ),
+                )
+            }
         }
     val resolvedSpeedCurve =
         clip?.let { CurveGraphBinding.resolveSpeedCurve(it) }
@@ -1100,8 +1639,10 @@ internal fun StudioCurveEditorHost(
         } else {
             draftValueCurve ?: resolvedValueCurve
         }
+    val clampedSegmentIndex = selectedSegmentIndex.coerceIn(0, (displayCurve.keyframes.lastIndex - 1).coerceAtLeast(0))
     val previewCurve =
-        draftEasing?.let { CurveGraphBinding.applyEasingToCurve(displayCurve, it) } ?: displayCurve
+        draftEasing?.let { CurveGraphBinding.applyEasingToSegment(displayCurve, clampedSegmentIndex, it) }
+            ?: displayCurve
     val canCopyCurve = clip != null && (mode == GraphEditorMode.VELOCITY || validSelectedParam != null)
     val canPasteCurve = holder.copiedCurveState.value?.kind == currentKind && canCopyCurve
 
@@ -1132,9 +1673,12 @@ internal fun StudioCurveEditorHost(
                 draftValueCurve = updated
                 val param = validSelectedParam
                 if (param != null) {
-                    val evaluated = KeyframeEvaluator.evaluateFloat(updated, holder.playheadUsState.longValue)
+                    val clipLocalPtsUs =
+                        clip?.let { (holder.playheadUsState.longValue - it.timelineInUs).coerceIn(0L, it.durationUs) }
+                            ?: 0L
+                    val evaluated = KeyframeEvaluator.evaluateFloat(updated, clipLocalPtsUs)
                     holder.nodeGraph.transientMutationManager.set(
-                        OverrideKey(param.nodeId, param.paramKey),
+                        CurveGraphBinding.overrideKeyFor(param),
                         evaluated,
                     )
                     holder.renderViewState.value?.setTransientOverrides(
@@ -1143,7 +1687,7 @@ internal fun StudioCurveEditorHost(
                 }
             }
         },
-        onCurveCommit = { finalCurve ->
+        onCurveCommit = { finalCurve, source ->
             if (mode == GraphEditorMode.VELOCITY) {
                 val targetClip = clip
                 if (targetClip != null) {
@@ -1153,14 +1697,28 @@ internal fun StudioCurveEditorHost(
             } else {
                 val param = validSelectedParam
                 if (param != null) {
-                    val updatedGraph = CurveGraphBinding.commitValueCurve(effectiveNodeGraph, param, finalCurve)
-                    holder.nodeGraph.applyPreset(updatedGraph)
-                    resolveFxTargetClipId(
-                        holder.timeline.demoState,
-                        holder.selectedClipIdState.value,
-                        activeClipProvider(),
-                    )?.let { fxTargetId ->
-                        holder.timeline.updateClipNodeGraph(fxTargetId, updatedGraph, "Value curve saved")
+                    when (param.kind) {
+                        CurveTargetKind.TRANSFORM_CHANNEL -> {
+                            holder.timeline.updateClipTransformCurve(param.nodeId, param.paramKey, finalCurve)
+                        }
+
+                        CurveTargetKind.NODE_PARAM -> {
+                            val updatedGraph = CurveGraphBinding.commitValueCurve(effectiveNodeGraph, param, finalCurve)
+                            holder.nodeGraph.applyPreset(updatedGraph)
+                            resolveFxTargetClipId(
+                                holder.timeline.demoState,
+                                holder.selectedClipIdState.value,
+                                activeClipProvider(),
+                            )?.let { fxTargetId ->
+                                holder.timeline.updateClipNodeGraph(fxTargetId, updatedGraph, "Value curve saved")
+                            }
+                        }
+                    }
+                    runCatching {
+                        Log.i(
+                            "KinetixWorkflow",
+                            "event=curve_commit clipId=${param.nodeId} channel=${param.paramKey} source=$source",
+                        )
                     }
                 }
                 draftValueCurve = null
@@ -1169,7 +1727,14 @@ internal fun StudioCurveEditorHost(
             }
             draftEasing = null
         },
-        easing = CurveGraphBinding.activeEasingOf(displayCurve),
+        easing =
+            if (displayCurve.keyframes.size >=
+                2
+            ) {
+                displayCurve.segmentEasing(clampedSegmentIndex)
+            } else {
+                com.kinetix3d.model.Easing.Linear
+            },
         onEasingChanged = { easing ->
             // Live preview only (e.g. spring XY drags): shape the displayed
             // curve via draftEasing; never touch the graph or undo stack here.
@@ -1204,6 +1769,114 @@ internal fun StudioCurveEditorHost(
                 holder.renderViewState.value?.setTransientOverrides(TransientOverrideMap.EMPTY)
             }
             draftEasing = null
+        },
+        playheadUsProvider = {
+            val c = clip
+            if (c != null) (holder.playheadUsState.longValue - c.timelineInUs).coerceIn(0L, c.durationUs) else 0L
+        },
+        clipDurationUs = clipDurationUs,
+        valueBounds = validSelectedParam?.bounds ?: CurveValueBounds(-1f, 1f),
+        selectedKeyIndex = selectedKeyIndex,
+        selectedSegmentIndex = clampedSegmentIndex,
+        onSelectKey = { selectedKeyIndex = it },
+        onSelectSegment = { selectedSegmentIndex = it },
+        onSegmentEasingCommit = { segIdx, easing ->
+            val baseCurve =
+                draftValueCurve ?: (if (mode == GraphEditorMode.VELOCITY) resolvedSpeedCurve else resolvedValueCurve)
+            val finalCurve = CurveGraphBinding.applyEasingToSegment(baseCurve, segIdx, easing)
+            if (mode == GraphEditorMode.VELOCITY) {
+                clip?.let { holder.timeline.updateClipSpeedCurve(it.clipId, finalCurve) }
+                draftSpeedCurve = null
+            } else {
+                val param = validSelectedParam
+                if (param != null) {
+                    when (param.kind) {
+                        CurveTargetKind.TRANSFORM_CHANNEL -> {
+                            holder.timeline.updateClipTransformCurve(param.nodeId, param.paramKey, finalCurve)
+                        }
+
+                        CurveTargetKind.NODE_PARAM -> {
+                            val updatedGraph = CurveGraphBinding.commitValueCurve(effectiveNodeGraph, param, finalCurve)
+                            holder.nodeGraph.applyPreset(updatedGraph)
+                            resolveFxTargetClipId(
+                                holder.timeline.demoState,
+                                holder.selectedClipIdState.value,
+                                activeClipProvider(),
+                            )?.let { fxId ->
+                                holder.timeline.updateClipNodeGraph(fxId, updatedGraph, "Value curve saved")
+                            }
+                        }
+                    }
+                    runCatching {
+                        Log.i(
+                            "KinetixWorkflow",
+                            "event=curve_commit clipId=${param.nodeId} channel=${param.paramKey} source=preset",
+                        )
+                    }
+                }
+                draftValueCurve = null
+                holder.nodeGraph.transientMutationManager.clearAll()
+                holder.renderViewState.value?.setTransientOverrides(TransientOverrideMap.EMPTY)
+            }
+            draftEasing = null
+        },
+        onApplyEasingToAll = { easing ->
+            val baseCurve =
+                draftValueCurve ?: (if (mode == GraphEditorMode.VELOCITY) resolvedSpeedCurve else resolvedValueCurve)
+            val finalCurve = CurveGraphBinding.applyEasingToCurve(baseCurve, easing)
+            if (mode == GraphEditorMode.VELOCITY) {
+                clip?.let { holder.timeline.updateClipSpeedCurve(it.clipId, finalCurve) }
+                draftSpeedCurve = null
+            } else {
+                val param = validSelectedParam
+                if (param != null) {
+                    when (param.kind) {
+                        CurveTargetKind.TRANSFORM_CHANNEL -> {
+                            holder.timeline.updateClipTransformCurve(param.nodeId, param.paramKey, finalCurve)
+                        }
+
+                        CurveTargetKind.NODE_PARAM -> {
+                            val updatedGraph = CurveGraphBinding.commitValueCurve(effectiveNodeGraph, param, finalCurve)
+                            holder.nodeGraph.applyPreset(updatedGraph)
+                            resolveFxTargetClipId(
+                                holder.timeline.demoState,
+                                holder.selectedClipIdState.value,
+                                activeClipProvider(),
+                            )?.let { fxId ->
+                                holder.timeline.updateClipNodeGraph(fxId, updatedGraph, "Value curve saved")
+                            }
+                        }
+                    }
+                    runCatching {
+                        Log.i(
+                            "KinetixWorkflow",
+                            "event=curve_commit clipId=${param.nodeId} channel=${param.paramKey} source=preset",
+                        )
+                    }
+                }
+                draftValueCurve = null
+                holder.nodeGraph.transientMutationManager.clearAll()
+                holder.renderViewState.value?.setTransientOverrides(TransientOverrideMap.EMPTY)
+            }
+            draftEasing = null
+        },
+        onScrubPlayhead = { newClipLocal ->
+            val c = clip
+            if (c !=
+                null
+            ) {
+                holder.playheadUsState.longValue =
+                    (c.timelineInUs + newClipLocal).coerceIn(c.timelineInUs, c.timelineInUs + c.durationUs)
+            }
+        },
+        onSeekPlayhead = { newClipLocal ->
+            val c = clip
+            if (c !=
+                null
+            ) {
+                holder.playheadUsState.longValue =
+                    (c.timelineInUs + newClipLocal).coerceIn(c.timelineInUs, c.timelineInUs + c.durationUs)
+            }
         },
         paramOptions = paramOptions,
         selectedParam = validSelectedParam,
@@ -1253,9 +1926,32 @@ internal fun StudioCurveEditorHost(
                     } else {
                         val param = validSelectedParam
                         if (param != null) {
-                            val updatedGraph = CurveGraphBinding.commitValueCurve(effectiveNodeGraph, param, pasted)
-                            holder.nodeGraph.applyPreset(updatedGraph)
-                            holder.timeline.updateClipNodeGraph(targetClipId, updatedGraph, "Value curve pasted")
+                            when (param.kind) {
+                                CurveTargetKind.TRANSFORM_CHANNEL -> {
+                                    holder.timeline.updateClipTransformCurve(param.nodeId, param.paramKey, pasted)
+                                    runCatching {
+                                        Log.i(
+                                            "KinetixWorkflow",
+                                            "event=curve_commit clipId=${param.nodeId} channel=${param.paramKey} source=paste",
+                                        )
+                                    }
+                                }
+
+                                CurveTargetKind.NODE_PARAM -> {
+                                    val updatedGraph =
+                                        CurveGraphBinding.commitValueCurve(
+                                            effectiveNodeGraph,
+                                            param,
+                                            pasted,
+                                        )
+                                    holder.nodeGraph.applyPreset(updatedGraph)
+                                    holder.timeline.updateClipNodeGraph(
+                                        targetClipId,
+                                        updatedGraph,
+                                        "Value curve pasted",
+                                    )
+                                }
+                            }
                         }
                     }
                     val easings = pasted.keyframes.joinToString(",") { it.easing::class.simpleName.orEmpty() }
@@ -1264,7 +1960,8 @@ internal fun StudioCurveEditorHost(
                             "KinetixWorkflow",
                             "event=paste_curve kind=$currentKind targetClipId=$targetClipId " +
                                 "targetDurationUs=$targetDurationUs keyCount=${pasted.keyframes.size} " +
-                                "minTimeUs=${pasted.keyframes.first().timeUs} maxTimeUs=${pasted.keyframes.last().timeUs} " +
+                                "minTimeUs=${pasted.keyframes.first().timeUs} " +
+                                "maxTimeUs=${pasted.keyframes.last().timeUs} " +
                                 "easings=$easings",
                         )
                     }
@@ -1354,8 +2051,7 @@ internal fun StudioTimelineDeck(
                     layout(p.width, p.height) {
                         p.placeRelative(0, if (trackpadActive) 0 else 100_000)
                     }
-                }.background(ObsidianCanvas)
-                .warmPaneTouchBlock(trackpadActive),
+                }.background(ObsidianCanvas),
         ) {
             Column(Modifier.fillMaxSize()) {
                 LowerDeckContextualHeader(
@@ -1371,26 +2067,12 @@ internal fun StudioTimelineDeck(
                         }
                     },
                 )
-                OmniTrackpadDeck(
+                OmniTrackpadDeckHost(
                     modifier = Modifier.fillMaxWidth().weight(1f).padding(8.dp),
-                    targetId = trackpadClipId,
-                    transientMutationManager = holder.nodeGraph.transientMutationManager,
-                    initialTransform = trackpadTransform,
-                    onCommitOverrides = { committed ->
-                        val commitClipId =
-                            holder.selectedClipIdState.value ?: activeClipProvider()?.clipId ?: ""
-                        if (commitClipId.isNotEmpty() && !committed.isEmpty) {
-                            holder.timeline.updateClipTransform(commitClipId, committed)
-                        }
-                        holder.renderViewState.value?.setTransientOverrides(TransientOverrideMap.EMPTY)
-                    },
-                    onTransientOverridesChanged = {
-                        holder.renderViewState.value?.setTransientOverrides(
-                            holder.nodeGraph.transientMutationManager.snapshot(),
-                        )
-                    },
-                    onAxisLockChanged = { holder.previewAxisLockState.value = it },
-                    onTextInputOrModalActiveChange = { holder.precisionPillActiveState.value = it },
+                    holder = holder,
+                    effectiveNodeGraph = effectiveNodeGraph,
+                    activeClipProvider = activeClipProvider,
+                    layoutMode = StudioLayoutMode.COMPACT_PORTRAIT,
                 )
             }
         }
@@ -1405,8 +2087,7 @@ internal fun StudioTimelineDeck(
                     layout(p.width, p.height) {
                         p.placeRelative(0, if (curveActive) 0 else 100_000)
                     }
-                }.background(ObsidianCanvas)
-                .warmPaneTouchBlock(curveActive),
+                }.background(ObsidianCanvas),
         ) {
             Column(Modifier.fillMaxSize()) {
                 LowerDeckContextualHeader(
@@ -1418,6 +2099,33 @@ internal fun StudioTimelineDeck(
                     holder = holder,
                     effectiveNodeGraph = effectiveNodeGraph,
                     activeClipProvider = activeClipProvider,
+                )
+            }
+        }
+        // Contextual Mask (MaskInspectorDeck), warm-mounted offscreen.
+        val maskActive = activeTab == LOWER_DECK_MASK
+        Box(
+            Modifier
+                .fillMaxSize()
+                .zIndex(if (maskActive) 10f else -1f)
+                .layout { measurable, constraints ->
+                    val pp = measurable.measure(constraints)
+                    layout(pp.width, pp.height) {
+                        pp.placeRelative(0, if (maskActive) 0 else 100_000)
+                    }
+                }.background(ObsidianCanvas),
+        ) {
+            Column(Modifier.fillMaxSize()) {
+                LowerDeckContextualHeader(
+                    title = "Mask · $contextualClipName",
+                    onDone = { holder.lowerDeckTabState.intValue = LOWER_DECK_TIMELINE },
+                )
+                MaskInspectorHost(
+                    modifier = Modifier.fillMaxWidth().weight(1f).padding(8.dp),
+                    holder = holder,
+                    effectiveNodeGraph = effectiveNodeGraph,
+                    activeClipProvider = activeClipProvider,
+                    layoutMode = StudioLayoutMode.COMPACT_PORTRAIT,
                 )
             }
         }
@@ -1505,6 +2213,7 @@ internal fun StudioTimelinePanel(
     onToggleFocusMode: () -> Unit,
     playheadUsProvider: () -> Long,
     audioPositionUsProvider: () -> Long?,
+    layoutMode: StudioLayoutMode = StudioLayoutMode.COMPACT_PORTRAIT,
 ) {
     val timeline = holder.timeline
     val context = LocalContext.current
@@ -1549,7 +2258,63 @@ internal fun StudioTimelinePanel(
             timeline.commitGesture(timeline.trimBefore, timeline.demoState, null)
             timeline.trimBefore = null
         },
-        onRippleTrimClip = { id, _ -> timeline.rippleTrim(id, KEY_SEEK_STEP_US) },
+        onRippleTrimClip = { id, newOutUs -> timeline.rippleTrimTo(id, newOutUs) },
+        onTrimCommit = { id, newInUs, newOutUs ->
+            timeline.commitTrim(id, newInUs, newOutUs, ripple = holder.rippleModeState.value)
+        },
+        onMoveCommit = { id, newStartUs -> timeline.commitMove(id, newStartUs) },
+        previewTrimBounds = { clipId, newInUs, newOutUs ->
+            val before = timeline.demoState
+            val updated = ProjectEditor.trimClip(before, clipId, newInUs, newOutUs)
+            val target = updated.activeComposition().clips[clipId]
+            if (target != null) {
+                val peers =
+                    updated
+                        .activeComposition()
+                        .clips.values
+                        .filter { it.clipId != clipId }
+                        .mapNotNull { c ->
+                            val orig = before.activeComposition().clips[c.clipId]
+                            if (orig != null &&
+                                (orig.timelineInUs != c.timelineInUs || orig.timelineOutUs != c.timelineOutUs)
+                            ) {
+                                c.clipId to (c.timelineInUs to c.timelineOutUs)
+                            } else {
+                                null
+                            }
+                        }.toMap()
+                TimelineDragBounds(target.timelineInUs, target.timelineOutUs, peers)
+            } else {
+                null
+            }
+        },
+        previewMoveBounds = { clipId, newStartUs ->
+            val before = timeline.demoState
+            val updated = ProjectEditor.moveClip(before, clipId, newStartUs)
+            val target = updated.activeComposition().clips[clipId]
+            if (target != null) {
+                val peers =
+                    updated
+                        .activeComposition()
+                        .clips.values
+                        .filter { it.clipId != clipId }
+                        .mapNotNull { c ->
+                            val orig = before.activeComposition().clips[c.clipId]
+                            if (orig != null &&
+                                (orig.timelineInUs != c.timelineInUs || orig.timelineOutUs != c.timelineOutUs)
+                            ) {
+                                c.clipId to (c.timelineInUs to c.timelineOutUs)
+                            } else {
+                                null
+                            }
+                        }.toMap()
+                TimelineDragBounds(target.timelineInUs, target.timelineOutUs, peers)
+            } else {
+                null
+            }
+        },
+        overlapCountProvider = { timeline.overlapCount() },
+        undoStackDepthProvider = { timeline.undoStackDepth },
         onSlipClip = { id, delta -> timeline.slipClip(id, delta) },
         onSlideClip = { id, delta -> timeline.slideClip(id, delta) },
         onSplitClip = { id -> timeline.splitClip(id, holder.playheadUsState.longValue) },
@@ -1559,6 +2324,10 @@ internal fun StudioTimelinePanel(
                 ripple = holder.rippleModeState.value,
                 syncAllTracks = holder.syncLockState.value,
             )
+            val maxUs = timeline.demoState.activeComposition().durationUs()
+            if (holder.playheadUsState.longValue > maxUs) {
+                holder.playback.onPlayheadChange(maxUs)
+            }
         },
         onDetachAudio = { id -> timeline.detachAudio(id) },
         // TASK-009A §1.4: BOTH the pill and Key.D share the same real extraction
@@ -1632,9 +2401,55 @@ internal fun StudioTimelinePanel(
         onToggleFocusMode = onToggleFocusMode,
         beatMarkersUs = holder.beatMarkersUsState.value,
         beatSnapEnabled = holder.beatSnapEnabledState.value,
-        // TASK-008A §3/§4: contextual deck openers + true multi-track creation.
-        onOpenTransform = { holder.lowerDeckTabState.intValue = LOWER_DECK_TRACKPAD },
-        onOpenCurve = { holder.lowerDeckTabState.intValue = LOWER_DECK_CURVE },
+        layoutMode = layoutMode,
+        onOpenTransform = {
+            when (layoutMode) {
+                StudioLayoutMode.COMPACT_PORTRAIT -> {
+                    holder.lowerDeckTabState.intValue = LOWER_DECK_TRACKPAD
+                }
+
+                StudioLayoutMode.COMPACT_LANDSCAPE -> {
+                    holder.sidePanelTabState.intValue = TRACKPAD_TAB
+                    holder.showLandscapeFxDrawerState.value = true
+                }
+
+                else -> {
+                    holder.sidePanelTabState.intValue = TRACKPAD_TAB
+                }
+            }
+        },
+        onOpenCurve = {
+            when (layoutMode) {
+                StudioLayoutMode.COMPACT_PORTRAIT -> {
+                    holder.lowerDeckTabState.intValue = LOWER_DECK_CURVE
+                }
+
+                StudioLayoutMode.COMPACT_LANDSCAPE -> {
+                    holder.sidePanelTabState.intValue = CURVE_TAB
+                    holder.showLandscapeFxDrawerState.value = true
+                }
+
+                else -> {
+                    holder.sidePanelTabState.intValue = CURVE_TAB
+                }
+            }
+        },
+        onOpenMask = {
+            when (layoutMode) {
+                StudioLayoutMode.COMPACT_PORTRAIT -> {
+                    holder.lowerDeckTabState.intValue = LOWER_DECK_MASK
+                }
+
+                StudioLayoutMode.COMPACT_LANDSCAPE -> {
+                    holder.sidePanelTabState.intValue = MASK_TAB
+                    holder.showLandscapeFxDrawerState.value = true
+                }
+
+                else -> {
+                    holder.sidePanelTabState.intValue = MASK_TAB
+                }
+            }
+        },
         onAddTrack = { timeline.addTrack(it) },
         rippleMode = holder.rippleModeState.value,
         onToggleRippleMode = { holder.rippleModeState.value = !holder.rippleModeState.value },
@@ -1686,9 +2501,38 @@ internal fun StudioBottomDock(
             }
         }
 
+        var showAddChooser by remember { mutableStateOf(false) }
         DockAction("Add", StudioIcons.Filmstrip) {
-            holder.sidePanelTabState.intValue = 1
-            holder.showPortraitSheetState.value = true
+            showAddChooser = true
+        }
+        if (showAddChooser) {
+            com.kinetix3d.ui.theme.ObsidianDialog(
+                onDismissRequest = { showAddChooser = false },
+                title = { Text("Add", color = InkPrimary) },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        TextButton(
+                            onClick = {
+                                showAddChooser = false
+                                holder.sidePanelTabState.intValue = 1
+                                holder.showPortraitSheetState.value = true
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) { Text("Add Media", color = InkPrimary) }
+                        TextButton(
+                            onClick = {
+                                showAddChooser = false
+                                TextClipFactory.appendTextClip(holder, holder.playheadUsState.longValue)
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) { Text("+ Add Text", color = KinetixCyan) }
+                    }
+                },
+                confirmButton = {},
+                dismissButton = {
+                    TextButton(onClick = { showAddChooser = false }) { Text("Cancel", color = InkSecondary) }
+                },
+            )
         }
         DockAction("Split", StudioIcons.Scissors) {
             holder.selectedClipIdState.value?.let { timeline.splitClip(it, holder.playheadUsState.longValue) }
@@ -1737,6 +2581,12 @@ internal fun StudioMediaPoolSlot(
                     minTouchTarget = minTouchTarget,
                 )
             }
+            TextButton(
+                onClick = {
+                    TextClipFactory.appendTextClip(holder, holder.playheadUsState.longValue)
+                },
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text("+ Add Text Clip", color = KinetixCyan) }
             val poolItems =
                 holder.timeline.demoState.mediaPool.values
                     .take(8)
@@ -2157,29 +3007,53 @@ internal fun StudioDialogHost(
         )
     }
     if (holder.showEqState.value) {
-        ObsidianDialog(
-            onDismissRequest = { holder.showEqState.value = false },
-            title = { Text("Audio EQ") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    EqRow("Low 200 Hz", holder.eqLowDbState.value) { holder.eqLowDbState.value = it }
-                    EqRow("Mid 1 kHz", holder.eqMidDbState.value) { holder.eqMidDbState.value = it }
-                    EqRow("High 4 kHz", holder.eqHighDbState.value) { holder.eqHighDbState.value = it }
-                    TextButton(
-                        onClick = {
-                            holder.eqLowDbState.value = 0f
-                            holder.eqMidDbState.value = 0f
-                            holder.eqHighDbState.value = 0f
-                        },
-                    ) {
-                        Text("Reset")
-                    }
-                }
+        val compNow = holder.timeline.demoState.activeComposition()
+        AudioMixerSheet(
+            visible = true,
+            onDismiss = { holder.showEqState.value = false },
+            tracks = compNow.tracks.toList(),
+            masterAudio = compNow.masterAudio,
+            selectedClip = holder.selectedClipIdState.value?.let { compNow.clips[it] },
+            onTrackMutedChange = { trackId, muted ->
+                holder.timeline.applyEdit(
+                    audioMixerUpdateTrack(holder.timeline.demoState, trackId) { it.copy(isMuted = muted) },
+                )
             },
-            confirmButton = {
-                TextButton(onClick = { holder.showEqState.value = false }) {
-                    Text("Close")
-                }
+            onTrackSoloChange = { trackId, solo ->
+                holder.timeline.applyEdit(
+                    audioMixerUpdateTrack(holder.timeline.demoState, trackId) { it.copy(isSolo = solo) },
+                )
+            },
+            onTrackBusChange = { trackId, bus ->
+                holder.timeline.applyEdit(
+                    audioMixerUpdateTrack(holder.timeline.demoState, trackId) { it.copy(audioBus = bus) },
+                )
+            },
+            onClipAudioChange = { clipId, spec ->
+                holder.timeline.applyEdit(
+                    audioMixerUpdateClipAudio(holder.timeline.demoState, clipId, spec),
+                )
+            },
+            onMasterChange = { bus ->
+                holder.timeline.applyEdit(audioMixerUpdateMaster(holder.timeline.demoState, bus))
+                holder.eqLowDbState.value = bus.eqLowDb
+                holder.eqMidDbState.value = bus.eqMidDb
+                holder.eqHighDbState.value = bus.eqHighDb
+            },
+            vuSnapshot =
+                holder.playback.timelineAudioState.value
+                    ?.vuSnapshot,
+            minTouchTarget = 44.dp,
+            onReset = {
+                holder.eqLowDbState.value = 0f
+                holder.eqMidDbState.value = 0f
+                holder.eqHighDbState.value = 0f
+                holder.timeline.applyEdit(
+                    audioMixerUpdateMaster(
+                        holder.timeline.demoState,
+                        compNow.masterAudio.copy(eqLowDb = 0f, eqMidDb = 0f, eqHighDb = 0f),
+                    ),
+                )
             },
         )
     }
@@ -2488,7 +3362,7 @@ internal fun StudioDialogHost(
                     .fillMaxSize()
                     .background(ObsidianPanel),
         ) {
-            Column(modifier = Modifier.fillMaxSize().padding(12.dp)) {
+            Column(modifier = Modifier.fillMaxSize().navigationBarsPadding().padding(12.dp)) {
                 PresetPackageManager(
                     modifier = Modifier.fillMaxWidth().weight(1f),
                     builtInPresets = com.kinetix3d.model.BuiltInTransitions.all,
@@ -2601,6 +3475,7 @@ internal fun StudioOverlaySheets(
     val nodeGraph = holder.nodeGraph
     val export = holder.export
     val media = holder.mediaImport
+    val densityPxValue = LocalDensity.current.density
 
     // Phase 5D Layer-1 sheet: operator deep search (onTextInputOrModalActiveChange ->
     // hasModalDialog + isTextInputFocused so hardware Space/J/K/L never fire while searching).
@@ -2608,7 +3483,14 @@ internal fun StudioOverlaySheets(
         searchIndex = nodeGraph.operatorSearchIndex,
         visible = holder.showOperatorSearchState.value,
         onInsertOperator = { schemaId, modeId ->
-            nodeGraph.insertOperatorNode(effectiveNodeGraph, schemaId, modeId)
+            val newNodeId =
+                nodeGraph.insertOperatorNode(
+                    effectiveNodeGraph,
+                    schemaId,
+                    modeId,
+                    densityPx = densityPxValue,
+                )
+            nodeGraph.selectedNodeStudioIdState.value = newNodeId
             resolveFxTargetClipId(
                 holder.timeline.demoState,
                 holder.selectedClipIdState.value,
@@ -2627,12 +3509,22 @@ internal fun StudioOverlaySheets(
     )
 
     // Phase 6D: Export Studio sheet (collects exportStateFlow only in its leaves).
+    // TASK-P0D §3.5: same snapshot-flush dispatchExport pipeline as Tab 2 quick export;
+    // sheet stays open across Running -> Success (completion card), dismiss guarded inside.
+    val exportSheetContext = LocalContext.current
+    val exportAvailableBytes =
+        remember(exportSheetContext) {
+            runCatching { android.os.StatFs(exportSheetContext.cacheDir.path).availableBytes }
+                .getOrDefault(Long.MAX_VALUE)
+        }
+    val compForExport = timeline.demoState.activeComposition()
     ExportStudioSheet(
         exportStateFlow = exportStateFlow,
         onExport = { request ->
-            export.showExportSheetState.value = false
+            export.snapshotContextProvider = { exportSheetContext }
+            export.snapshotProjectProvider = { timeline.demoState }
             if (request.lowRamMode) export.lowRamDirectExportActiveState.value = true
-            export.onExport(request)
+            export.dispatchExport(request)
         },
         onCancel = { export.onCancelExport() },
         onOpen = { uri -> export.onOpenExport(uri) },
@@ -2649,6 +3541,14 @@ internal fun StudioOverlaySheets(
         fps = timeline.demoState.settings.fps,
         bitRate = export.exportBitRateState.intValue,
         isTier3 = deviceProfile?.tier == HardwareTier.TIER_3,
+        inPointUs = compForExport.workAreaInUs ?: holder.inPointUsState.longValue,
+        outPointUs = compForExport.workAreaOutUs ?: holder.outPointUsState.longValue,
+        aspectPreset =
+            CanvasAspectPreset.fromDimensions(
+                export.exportWidthState.intValue,
+                export.exportHeightState.intValue,
+            ),
+        availableBytes = exportAvailableBytes,
     )
 
     // Phase 6D: live GLSL editor sheet.
@@ -2674,12 +3574,119 @@ internal fun StudioOverlaySheets(
         compileError = nodeGraph.glslCompileErrorState.value,
         layoutMode = layoutMode,
         recipes = BuiltinGlslRecipes.ALL.map { GlslRecipeUi(it.id, it.name, it.source) },
+        validateGlsl = { src ->
+            when (val result = GlslSandboxValidator.validate(src)) {
+                is GlslValidationResult.Valid -> {
+                    GlslValidationUi(
+                        error = null,
+                        params =
+                            result.params.map {
+                                GlslParamUi(it.name, it.glslType, it.defaultValue, it.min, it.max)
+                            },
+                    )
+                }
+
+                is GlslValidationResult.Invalid -> {
+                    GlslValidationUi(
+                        error =
+                            result.errors.firstOrNull()?.let {
+                                GlslCompileErrorUi(it.line, it.message)
+                            },
+                        params =
+                            GlslSandboxValidator.extractParamAnnotations(src).map {
+                                GlslParamUi(it.name, it.glslType, it.defaultValue, it.min, it.max)
+                            },
+                    )
+                }
+            }
+        },
+        onParamPreview = { name, values ->
+            val glslNodeId =
+                effectiveNodeGraph.nodes.values
+                    .firstOrNull { it.schemaId == Stage3DAndSimSchemas.GLSL_SANDBOX_ID }
+                    ?.nodeId
+            if (glslNodeId != null) {
+                nodeGraph.transientMutationManager.setBatch(
+                    glslParamOverrides(glslNodeId, name, values),
+                )
+                holder.renderViewState.value?.setTransientOverrides(
+                    nodeGraph.transientMutationManager.snapshot(),
+                )
+            }
+        },
+        onParamCommit = { name, values ->
+            val glslNodeId =
+                effectiveNodeGraph.nodes.values
+                    .firstOrNull { it.schemaId == Stage3DAndSimSchemas.GLSL_SANDBOX_ID }
+                    ?.nodeId
+            if (glslNodeId != null) {
+                nodeGraph.updateNodeParams(
+                    effectiveNodeGraph,
+                    glslNodeId,
+                    glslParamChannels(name, values),
+                )
+                resolveFxTargetClipId(
+                    holder.timeline.demoState,
+                    holder.selectedClipIdState.value,
+                    activeClipProvider(),
+                )?.let { id ->
+                    nodeGraph.nodeStudioGraphState.value?.let { g ->
+                        timeline.updateClipNodeGraph(id, g, "GLSL param updated")
+                    }
+                }
+                nodeGraph.transientMutationManager.clearAll()
+                holder.renderViewState.value?.setTransientOverrides(TransientOverrideMap.EMPTY)
+            }
+        },
     )
 }
 
 // ---------------------------------------------------------------------------
 // Debug automation (FLAG_DEBUGGABLE-gated test harness)
 // ---------------------------------------------------------------------------
+
+internal fun shouldAdoptImportedAspect(importMode: String?): Boolean = importMode != "overlay_v2"
+
+internal fun isAudioMixerDebugAction(debugFx: String?): Boolean = debugFx == "audio_mixer"
+
+internal fun resolveOverlayDebugEffects(existingEffects: List<String>): List<String> =
+    existingEffects.filter { it.isNotBlank() && it != "composite" }.ifEmpty { listOf("composite") }
+
+internal fun debugFxSchemaId(effectToken: String): String? =
+    when (effectToken.trim().lowercase()) {
+        "color" -> "kinetix.color-suite"
+        "warp" -> "kinetix.warp"
+        "glitch" -> "kinetix.glitch"
+        "vectorify" -> "kinetix.vectorify"
+        "keyer" -> "kinetix.keyer"
+        "oscillate" -> "kinetix.oscillate"
+        "optics" -> "kinetix.optics"
+        "style" -> "kinetix.layer-style"
+        "corner" -> "kinetix.corner-pin"
+        "composite" -> "kinetix.composite"
+        else -> null
+    }
+
+internal fun spliceDebugEffectsIntoClipGraph(
+    existingGraph: NodeGraph,
+    effects: List<String>,
+): NodeGraph {
+    var updated = existingGraph
+    effects.forEachIndexed { index, effect ->
+        val schemaId = debugFxSchemaId(effect) ?: return@forEachIndexed
+        val alreadyPresent = updated.nodes.values.any { it.schemaId == schemaId }
+        if (!alreadyPresent) {
+            updated =
+                NodeGraphTopologyHelper.insertOperatorAutoSplice(
+                    graph = updated,
+                    schemaId = schemaId,
+                    modeId = null,
+                    newNodeId = "debug_fx_${effect.trim().lowercase()}_${updated.nodes.size}_$index",
+                )
+        }
+    }
+    return updated
+}
 
 @Composable
 internal fun StudioDebugAutomationEffect(
@@ -2693,13 +3700,60 @@ internal fun StudioDebugAutomationEffect(
     val media = holder.mediaImport
     val nodeGraph = holder.nodeGraph
     val export = holder.export
+    val dbgAutomationContext = LocalContext.current
     LaunchedEffect(debugAutomation) {
         val cfg = debugAutomation ?: return@LaunchedEffect
         val importedAsset =
             cfg.importPath?.let { path ->
                 media.importMediaFile(File(path), persistToPrefs = false)?.also { asset ->
-                    // Automated runs never pollute kinetix.xml or projects/demo.
-                    media.selectAssetForPreview(asset, persistToPrefs = false, persistToStore = false)
+                    if (!shouldAdoptImportedAspect(cfg.importMode)) {
+                        // P0-B: V2 overlay PiP composite - never replaces V1 or mutates canvas aspect ratio
+                        val priorEffects = nodeGraph.selectedEffectsState.value
+                        val beforeIds =
+                            timeline.demoState
+                                .activeComposition()
+                                .clips.keys
+                        timeline.addOverlay(
+                            playheadUs = holder.playheadUsState.longValue,
+                            activeMediaPath = asset.uri,
+                        )
+                        val afterComp = timeline.demoState.activeComposition()
+                        val newV2Id =
+                            (afterComp.clips.keys - beforeIds).firstOrNull()
+                                ?: afterComp.clips.values
+                                    .lastOrNull {
+                                        it.trackId != "V1" && (it.payload is VideoClipPayload || it.assetId != null)
+                                    }?.clipId
+                        if (newV2Id != null) {
+                            val compositeGraph =
+                                demoCompositeGraph(nodeGraph.compositeBlendModeState.intValue.toFloat())
+                            timeline.updateClipNodeGraph(
+                                newV2Id,
+                                compositeGraph,
+                                status = "V2 overlay composite attached",
+                            )
+                            syncNodeGraphFromClip(nodeGraph, compositeGraph)
+                            // Preserve any non-composite FX (e.g., "color") already active before overlay_v2 attach
+                            nodeGraph.selectedEffectsState.value = resolveOverlayDebugEffects(priorEffects)
+                            timeline.selectedClipIdState.value = newV2Id
+                        }
+                    } else {
+                        // P0-D: Primary V1 preview import + CanvasAspectPreset & 1080p export dimension adoption
+                        media.selectAssetForPreview(asset, persistToPrefs = false, persistToStore = false)
+                        val adoptedPreset =
+                            when {
+                                asset.height > asset.width && asset.width > 0 -> CanvasAspectPreset.RATIO_9_16
+                                asset.width > 0 && asset.width == asset.height -> CanvasAspectPreset.RATIO_1_1
+                                else -> CanvasAspectPreset.RATIO_16_9
+                            }
+                        val presets = exportResolutionPresetsFor(adoptedPreset)
+                        val default1080p = presets.getOrNull(1) ?: presets.first()
+                        // Adaptation: the contract's timeline.updateCanvasAspectPreset(adoptedPreset)
+                        // has no counterpart in this codebase; the export dimensions carry the
+                        // adopted preset exactly as P0-D shipped it.
+                        export.exportWidthState.intValue = default1080p.width
+                        export.exportHeightState.intValue = default1080p.height
+                    }
                 }
             }
         if (cfg.fullscreen) {
@@ -2713,13 +3767,18 @@ internal fun StudioDebugAutomationEffect(
             holder.lowerDeckTabState.intValue = LOWER_DECK_TRACKPAD
         }
         if (cfg.openGraphEditor) {
+            if (holder.viewportOverlayModeState.value == ViewportOverlayMode.POLYGON_PEN) {
+                holder.viewportOverlayModeState.value = ViewportOverlayMode.NONE
+            }
             holder.sidePanelTabState.intValue = CURVE_TAB
             holder.lowerDeckTabState.intValue = LOWER_DECK_CURVE
         }
         if (cfg.enableOnionSkin) {
             holder.onionSkinEnabledState.value = true
+            runCatching { Log.i("KinetixWorkflow", "event=viewport_toggle tool=onion_skin enabled=true") }
         }
         if (cfg.enablePolygonPen) {
+            holder.showLandscapeFxDrawerState.value = false
             holder.viewportOverlayModeState.value = ViewportOverlayMode.POLYGON_PEN
         }
         // Phase 5D Node Studio workspace (clock stays hoisted across the swap)
@@ -2758,6 +3817,7 @@ internal fun StudioDebugAutomationEffect(
                 holder.compareNodeIdState.value
                     ?: effectiveNodeGraph.nodes.keys.firstOrNull { it != effectiveNodeGraph.outputNodeId }
             holder.viewportOverlayModeState.value = ViewportOverlayMode.VIEWER_SPLIT
+            runCatching { Log.i("KinetixWorkflow", "event=viewport_toggle tool=ab_split enabled=true") }
             holder.renderViewState.value?.setViewerSplit(
                 compareNodeId =
                     holder.compareNodeIdState.value ?: effectiveNodeGraph.nodes.keys.firstOrNull {
@@ -2803,6 +3863,38 @@ internal fun StudioDebugAutomationEffect(
                             outNode.copy(inputs = outNode.inputs.put("clipSource", NodeInput.FromNode(stageId))),
                         )
                 }
+                // TASK-P0D §2.4: chain WBOIT Particles3D after Stage3D so the capture
+                // exercises Filament alpha-over + WBOIT particles over live video.
+                val particlesId = "particles3d-preview"
+                if (nodes.values.none { it.schemaId == Stage3DAndSimSchemas.PARTICLES3D_ID }) {
+                    var pNodes =
+                        nodes.put(
+                            particlesId,
+                            GraphNode(
+                                nodeId = particlesId,
+                                schemaId = Stage3DAndSimSchemas.PARTICLES3D_ID,
+                                inputs = persistentMapOf("clipSource" to NodeInput.FromNode(stageId)),
+                                params =
+                                    persistentMapOf(
+                                        "transparencyMode" to ParamChannel.constant(2f),
+                                        "wboitEnabled" to ParamChannel.constant(1f),
+                                        "count" to ParamChannel.constant(1_000f),
+                                        "exportCount" to ParamChannel.constant(2_000f),
+                                    ),
+                            ),
+                        )
+                    if (outputId != null) {
+                        val outNode2 = pNodes.getValue(outputId)
+                        pNodes =
+                            pNodes.put(
+                                outputId,
+                                outNode2.copy(
+                                    inputs = outNode2.inputs.put("clipSource", NodeInput.FromNode(particlesId)),
+                                ),
+                            )
+                    }
+                    nodes = pNodes
+                }
                 nodeGraph.nodeStudioGraphState.value = g.copy(nodes = nodes)
             }
             holder.viewportOverlayModeState.value = ViewportOverlayMode.STAGE_3D_CAMERA
@@ -2814,24 +3906,69 @@ internal fun StudioDebugAutomationEffect(
         }
         // TASK-006F: deterministic paused-frame debug extras (Gate B). Forced last
         // so it always wins over autoplay: exact pts + exact FX selection.
-        if (cfg.debugFx != null || cfg.seekUs >= 0L) {
+        if (isAudioMixerDebugAction(cfg.debugFx)) {
+            export.showExportSheetState.value = false
+            holder.showEqState.value = true
+            runCatching { Log.i("KinetixWorkflow", "event=audio_mixer_open") }
+        } else if (cfg.debugFx != null || cfg.seekUs >= 0L) {
             holder.playback.isPlayingState.value = false
             holder.playback.onPlayheadChange(cfg.seekUs.takeIf { it >= 0L } ?: 2_000_000L)
             cfg.debugFx?.let { fx ->
-                nodeGraph.nodeStudioGraphState.value = null
-                nodeGraph.selectedEffectsState.value =
+                val requestedEffects =
                     if (fx == "clean") {
                         emptyList()
                     } else {
                         fx.split(",").map { it.trim() }.filter { it.isNotEmpty() }
                     }
+                val selectedClipId = timeline.selectedClipIdState.value
+                val existingClipGraph =
+                    selectedClipId?.let {
+                        timeline.demoState
+                            .activeComposition()
+                            .clips[it]
+                            ?.nodeGraph
+                    }
+                if (
+                    selectedClipId != null &&
+                    existingClipGraph != null &&
+                    existingClipGraph.nodes.containsKey(existingClipGraph.outputNodeId) &&
+                    StudioClipboardHelper.countEffects(existingClipGraph) > 0 &&
+                    requestedEffects.isNotEmpty()
+                ) {
+                    val updatedGraph = spliceDebugEffectsIntoClipGraph(existingClipGraph, requestedEffects)
+                    timeline.updateClipNodeGraph(
+                        clipId = selectedClipId,
+                        updatedGraph = updatedGraph,
+                        status = "Debug FX ${cfg.debugFx}",
+                    )
+                    syncNodeGraphFromClip(nodeGraph, updatedGraph)
+                } else {
+                    nodeGraph.nodeStudioGraphState.value = null
+                    nodeGraph.selectedEffectsState.value = requestedEffects
+                }
             }
         }
         if (cfg.exportInUs >= 0L && cfg.exportOutUs > cfg.exportInUs) {
             holder.inPointUsState.longValue = cfg.exportInUs
             holder.outPointUsState.longValue = cfg.exportOutUs
             val sourceUri = importedAsset?.uri ?: media.activeMediaPathState.value
+            val activeOverlayClip = overlayClipProvider()
+            val resolvedOverlayPath =
+                if (activeOverlayClip != null || nodeGraph.selectedEffectsState.value == listOf("composite")) {
+                    overlaySourcePathProvider()
+                } else {
+                    null
+                }
+            val resolvedOverlayPtsOffsetUs =
+                if (resolvedOverlayPath != null) {
+                    activeOverlayClip?.let { it.sourceInUs - it.startUs } ?: 0L
+                } else {
+                    0L
+                }
             if (sourceUri != null) {
+                val dbgContext = dbgAutomationContext
+                export.snapshotContextProvider = { dbgContext }
+                export.snapshotProjectProvider = { holder.timeline.demoState }
                 export.dispatchExport(
                     export.buildExportRequest(
                         sourcePath = sourceUri,
@@ -2841,18 +3978,8 @@ internal fun StudioDebugAutomationEffect(
                         height = export.exportHeightState.intValue,
                         fps = timeline.demoState.settings.fps,
                         effects = nodeGraph.selectedEffectsState.value,
-                        overlayPath =
-                            if (nodeGraph.selectedEffectsState.value == listOf("composite")) {
-                                overlaySourcePathProvider()
-                            } else {
-                                null
-                            },
-                        overlayPtsOffsetUs =
-                            if (nodeGraph.selectedEffectsState.value == listOf("composite")) {
-                                overlayClipProvider()?.let { it.sourceInUs - it.startUs } ?: 0L
-                            } else {
-                                0L
-                            },
+                        overlayPath = resolvedOverlayPath,
+                        overlayPtsOffsetUs = resolvedOverlayPtsOffsetUs,
                         bitRate = export.exportBitRateState.intValue,
                         format =
                             cfg.exportFormat

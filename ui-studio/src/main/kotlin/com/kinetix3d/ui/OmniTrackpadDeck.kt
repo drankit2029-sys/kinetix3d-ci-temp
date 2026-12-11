@@ -2,6 +2,8 @@ package com.kinetix3d.ui
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -13,25 +15,40 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.kinetix3d.model.KeyframeCurve
 import com.kinetix3d.model.OverrideKey
 import com.kinetix3d.model.TransformBlock
 import com.kinetix3d.model.TransientMutationManager
 import com.kinetix3d.model.TransientOverrideMap
 import com.kinetix3d.platform.api.HapticsAndInputApiManager
 import com.kinetix3d.render.ClipTransformMath
+import com.kinetix3d.render.TransformCurveKeys
 import com.kinetix3d.ui.theme.InkPrimary
 import com.kinetix3d.ui.theme.InkSecondary
 import com.kinetix3d.ui.theme.KinetixAmber
@@ -49,17 +66,18 @@ enum class OmniTrackpadMode { MOVE, PIVOT, ROTATE, SCALE, CAMERA, PEN }
 data class OmniThirdAxis(
     val label: String,
     val propertyPath: String,
+    val shortLabel: String = "",
 )
 
 /** Per-mode 3rd-axis mapping shown on the right of the mode strip. */
 val OmniTrackpadThirdAxis: Map<OmniTrackpadMode, OmniThirdAxis> =
     mapOf(
-        OmniTrackpadMode.MOVE to OmniThirdAxis("Z-Position", "transform.pos.z"),
-        OmniTrackpadMode.PIVOT to OmniThirdAxis("Z-Anchor", "transform.anchor.z"),
-        OmniTrackpadMode.ROTATE to OmniThirdAxis("Z-Roll°", "transform.rotation.z"),
-        OmniTrackpadMode.SCALE to OmniThirdAxis("Z-Scale", "transform.scale.z"),
-        OmniTrackpadMode.CAMERA to OmniThirdAxis("Camera FOV/Dolly", "camera.fov"),
-        OmniTrackpadMode.PEN to OmniThirdAxis("Vertex Feather", "vertex.feather"),
+        OmniTrackpadMode.MOVE to OmniThirdAxis("Z-Position", "transform.pos.z", "Pos Z"),
+        OmniTrackpadMode.PIVOT to OmniThirdAxis("Z-Anchor", "transform.anchor.z", "Anc Z"),
+        OmniTrackpadMode.ROTATE to OmniThirdAxis("Z-Roll°", "transform.rotation.z", "Rot"),
+        OmniTrackpadMode.SCALE to OmniThirdAxis("Z-Scale", "transform.scale.z", "Zoom"),
+        OmniTrackpadMode.CAMERA to OmniThirdAxis("Camera FOV/Dolly", "fov", "FOV"),
+        OmniTrackpadMode.PEN to OmniThirdAxis("Vertex Feather", "vertex.feather", "Fth"),
     )
 
 /** 3rd-axis mapping label for [mode]. */
@@ -113,6 +131,26 @@ fun OmniTrackpadDeck(
     transientMutationManager: TransientMutationManager = remember { TransientMutationManager() },
     initialTransform: TransformBlock = TransformBlock(),
     onCommitOverrides: (TransientOverrideMap) -> Unit = {},
+    playheadUsProvider: () -> Long = { 0L },
+    stage3DNodeId: String? = null,
+    cameraOrbitYaw: Float = 0f,
+    cameraOrbitPitch: Float = 0f,
+    cameraFov: Float = 60f,
+    uniformScaleLock: Boolean = true,
+    onToggleUniformScaleLock: () -> Unit = {},
+    onModeChanged: (OmniTrackpadMode) -> Unit = {},
+    hasActivePolygon: Boolean = false,
+    onPenVertexNudge: (dxNorm: Float, dyNorm: Float, feather: Float, commit: Boolean) -> Unit = { _, _, _, _ -> },
+    onOpenMask: () -> Unit = {},
+    onToggleTransformKeyframe: (String, Float, Long) -> Unit = { _, _, _ -> },
+    onSeekPlayhead: (Long) -> Unit = {},
+    clipDurationUs: Long = 0L,
+    onFlipH: (() -> Unit)? = null,
+    onFlipV: (() -> Unit)? = null,
+    onCycleEdge: (() -> Unit)? = null,
+    /** Hoisted for warm-pane regression tests (first post-switch scroll must not drop). */
+    scrollState: androidx.compose.foundation.ScrollState = rememberScrollState(),
+    scrollTestTag: String = "omni_trackpad_scroll",
 ) {
     var mode by remember { mutableStateOf(OmniTrackpadMode.MOVE) }
     var twoFinger by remember { mutableStateOf(false) }
@@ -144,12 +182,12 @@ fun OmniTrackpadDeck(
         }
 
         OmniTrackpadMode.ROTATE -> {
-            seedX = 0f
+            seedX = ClipTransformMath.extractRotationZDeg(initialTransform.rotation)
             seedY = 0f
             seedThirdAxis = ClipTransformMath.extractRotationZDeg(initialTransform.rotation)
             deltaScale = 0.5f
-            xPropertyPath = "transform.rotation.x"
-            yPropertyPath = "transform.rotation.y"
+            xPropertyPath = ClipTransformMath.PROP_ROTATION_Z
+            yPropertyPath = ""
         }
 
         OmniTrackpadMode.SCALE -> {
@@ -162,12 +200,12 @@ fun OmniTrackpadDeck(
         }
 
         OmniTrackpadMode.CAMERA -> {
-            seedX = 0f
-            seedY = 0f
-            seedThirdAxis = 0f
-            deltaScale = 1f / 400f
-            xPropertyPath = "camera.pan.x"
-            yPropertyPath = "camera.pan.y"
+            seedX = cameraOrbitYaw
+            seedY = cameraOrbitPitch
+            seedThirdAxis = cameraFov
+            deltaScale = 0.35f
+            xPropertyPath = "orbitYaw"
+            yPropertyPath = "orbitPitch"
         }
 
         OmniTrackpadMode.PEN -> {
@@ -186,15 +224,37 @@ fun OmniTrackpadDeck(
 
     val haptics = hapticsAndInput ?: rememberHapticsAndInputApiManager()
     val thirdAxis = OmniTrackpadThirdAxis.getValue(mode)
+    val effectiveTargetId =
+        if (mode ==
+            OmniTrackpadMode.CAMERA
+        ) {
+            (stage3DNodeId ?: "")
+        } else if (mode == OmniTrackpadMode.PEN) {
+            ""
+        } else {
+            targetId
+        }
+    var penFeather by remember { mutableFloatStateOf(0f) }
+    var liveY by remember { mutableFloatStateOf(seedY) }
+    val currentModeChanged by rememberUpdatedState(onModeChanged)
+    LaunchedEffect(mode) { currentModeChanged(mode) }
 
     fun emitThirdAxisUpdate(
         value: Float,
         commit: Boolean,
     ) {
-        thirdAxisValue = value
-        if (targetId.isNotEmpty()) {
-            val key = OverrideKey(targetId, thirdAxis.propertyPath)
-            transientMutationManager.set(key, value)
+        var v = value
+        if (mode == OmniTrackpadMode.CAMERA) v = v.coerceIn(15f, 120f)
+        if (mode == OmniTrackpadMode.PEN) {
+            penFeather = v.coerceIn(0f, 0.12f)
+            onPenVertexNudge(0f, 0f, penFeather, commit)
+            thirdAxisValue = penFeather
+            return
+        }
+        thirdAxisValue = v
+        if (effectiveTargetId.isNotEmpty()) {
+            val key = OverrideKey(effectiveTargetId, thirdAxis.propertyPath)
+            transientMutationManager.set(key, v)
             if (commit) {
                 val committedMap = transientMutationManager.commit()
                 onCommitOverrides(TransientOverrideMap.of(committedMap))
@@ -206,73 +266,147 @@ fun OmniTrackpadDeck(
         }
     }
 
+    val isCompactHeight = with(LocalDensity.current) { LocalConfiguration.current.screenHeightDp.dp < 640.dp }
+    var opacityValue by remember(targetId, initialTransform) { mutableFloatStateOf(initialTransform.opacity) }
+    val currentPlayheadProvider by rememberUpdatedState(playheadUsProvider)
+    val currentInitialTransform by rememberUpdatedState(initialTransform)
+    val currentTargetId by rememberUpdatedState(targetId)
+    val currentCameraYaw by rememberUpdatedState(cameraOrbitYaw)
+    val currentCameraPitch by rememberUpdatedState(cameraOrbitPitch)
+    val currentCameraFov by rememberUpdatedState(cameraFov)
+
+    fun seedProviderForPad(): Pair<Float, Float> {
+        if (mode == OmniTrackpadMode.CAMERA) return currentCameraYaw to currentCameraPitch
+        if (mode == OmniTrackpadMode.PEN) return seedX to seedY
+        val resolved =
+            ClipTransformMath.resolveTransform(
+                currentInitialTransform,
+                TransientOverrideMap.EMPTY,
+                currentTargetId,
+                currentPlayheadProvider(),
+            )
+        return when (mode) {
+            OmniTrackpadMode.MOVE -> resolved.posX to resolved.posY
+            OmniTrackpadMode.PIVOT -> resolved.anchorX to resolved.anchorY
+            OmniTrackpadMode.ROTATE -> resolved.rotationZDeg to 0f
+            OmniTrackpadMode.SCALE -> resolved.scaleX to resolved.scaleY
+            else -> seedX to seedY
+        }
+    }
+
     Column(
         modifier =
             modifier
                 .fillMaxWidth()
                 .background(Color(0xFF1A202C), RoundedCornerShape(12.dp))
                 .border(1.dp, Color(0xFF2E3A4E), RoundedCornerShape(12.dp))
-                .padding(12.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+                .verticalScroll(scrollState)
+                .padding(horizontal = 8.dp, vertical = 6.dp)
+                .testTag(scrollTestTag),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        // Header row: title + 0.1x VERNIER badge
+        // Row1: OMNI title + keyframe strip + lock + vernier badge (horizontally scrollable)
+        TrackpadKeyframeStripLeaf(
+            initialTransform = initialTransform,
+            playheadUsProvider = playheadUsProvider,
+            onSeek = onSeekPlayhead,
+            onToggleKeyframe = onToggleTransformKeyframe,
+        )
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             Text(
-                text = "OMNI TRACKPAD",
+                text = "OMNI",
                 color = InkPrimary,
                 fontWeight = FontWeight.SemiBold,
                 style = KinetixTimecodeStyle.copy(fontFeatureSettings = "tnum"),
+                maxLines = 1,
+                softWrap = false,
             )
+            if (mode == OmniTrackpadMode.SCALE) {
+                Box(
+                    Modifier
+                        .defaultMinSize(minWidth = 44.dp, minHeight = 44.dp)
+                        .clickable(role = Role.Button) {
+                            onToggleUniformScaleLock()
+                        }.padding(horizontal = 8.dp, vertical = 6.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = if (uniformScaleLock) "Lock" else "Free",
+                        color = InkPrimary,
+                        maxLines = 1,
+                        softWrap = false,
+                        fontSize = 11.sp,
+                    )
+                }
+            }
             if (twoFinger) {
                 ObsidianPillBadge(text = "0.1x VERNIER", statusColor = KinetixAmber)
             }
         }
 
-        // Mode strip + right 3rd-axis mapping
-        Row(
+        // Row2: full-width 6-mode bar
+        ObsidianSegmentedBar(
+            items =
+                OmniTrackpadMode.entries.map { m ->
+                    when (m) {
+                        OmniTrackpadMode.MOVE -> "MOVE"
+                        OmniTrackpadMode.PIVOT -> "PIVOT"
+                        OmniTrackpadMode.ROTATE -> "ROT"
+                        OmniTrackpadMode.SCALE -> "SCALE"
+                        OmniTrackpadMode.CAMERA -> "CAM"
+                        OmniTrackpadMode.PEN -> "PEN"
+                    }
+                },
+            selectedIndex = mode.ordinal,
+            onSelect = { idx -> mode = OmniTrackpadMode.entries[idx] },
             modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            ObsidianSegmentedBar(
-                items =
-                    OmniTrackpadMode.entries.map { m ->
-                        when (m) {
-                            OmniTrackpadMode.MOVE -> "MOVE"
-                            OmniTrackpadMode.PIVOT -> "PIVOT"
-                            OmniTrackpadMode.ROTATE -> "ROT"
-                            OmniTrackpadMode.SCALE -> "SCALE"
-                            OmniTrackpadMode.CAMERA -> "CAM"
-                            OmniTrackpadMode.PEN -> "PEN"
-                        }
-                    },
-                selectedIndex = mode.ordinal,
-                onSelect = { idx -> mode = OmniTrackpadMode.entries[idx] },
-                modifier = Modifier.weight(1f),
-                minTouchTarget = OmniTrackpadTouchTargets.PRIMARY,
+            minTouchTarget = OmniTrackpadTouchTargets.PRIMARY,
+        )
+
+        if (mode == OmniTrackpadMode.CAMERA && stage3DNodeId == null) {
+            Text(
+                text = "Add a 3D Stage node to control camera",
+                color = InkSecondary,
+                maxLines = 1,
+                softWrap = false,
+                fontSize = 11.sp,
             )
-            ThirdAxisChip(label = thirdAxis.label)
+        }
+        if (mode == OmniTrackpadMode.PEN && !hasActivePolygon) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    text = "Open Mask to nudge pen vertices",
+                    color = InkSecondary,
+                    maxLines = 1,
+                    softWrap = false,
+                    fontSize = 11.sp,
+                    modifier = Modifier.weight(1f),
+                )
+                Box(
+                    Modifier
+                        .defaultMinSize(minWidth = 44.dp, minHeight = 44.dp)
+                        .clickable(role = Role.Button) {
+                            onOpenMask()
+                        }.padding(horizontal = 8.dp, vertical = 6.dp),
+                    contentAlignment = Alignment.Center,
+                ) { Text(text = "Open Mask", color = KinetixCyan, maxLines = 1, softWrap = false, fontSize = 11.sp) }
+            }
         }
 
-        // Planar pad
+        // Row3: planar pad (>=88dp)
         Box(
-            modifier =
-                Modifier
-                    .fillMaxWidth()
-                    .weight(1f)
-                    .heightIn(min = 88.dp)
-                    .defaultMinSize(minHeight = 44.dp),
+            modifier = Modifier.fillMaxWidth().height(if (isCompactHeight) 92.dp else 112.dp),
             contentAlignment = Alignment.Center,
         ) {
             OmniPlanarPad(
                 x = seedX,
                 y = seedY,
                 modifier = Modifier.fillMaxSize(),
-                targetId = targetId,
+                targetId = effectiveTargetId,
                 xPropertyPath = xPropertyPath,
                 yPropertyPath = yPropertyPath,
                 canvasZoom = canvasZoom,
@@ -285,42 +419,349 @@ fun OmniTrackpadDeck(
                 },
                 onTwoFingerGearChanged = { twoFinger = it },
                 onCommit = { committedMap ->
-                    if (committedMap.isNotEmpty()) {
+                    if (mode == OmniTrackpadMode.PEN) {
+                        // pen commit handled via onPenVertexNudge in onDelta path
+                    } else if (committedMap.isNotEmpty()) {
                         onCommitOverrides(TransientOverrideMap.of(committedMap))
                         onTransientOverridesChanged(TransientOverrideMap.EMPTY)
                     }
                 },
                 deltaScale = deltaScale,
+                uniformScaleLock = uniformScaleLock && mode == OmniTrackpadMode.SCALE,
+                onLiveReadout = { _, yv -> liveY = yv },
+                seedProvider = { seedProviderForPad() },
+                onDelta = { dx, dy, _ ->
+                    if (mode == OmniTrackpadMode.PEN && hasActivePolygon) {
+                        onPenVertexNudge(dx, dy, penFeather, false)
+                    }
+                },
             )
         }
 
-        // Right-3rd-axis drum + numeric pill
+        // Row4: drum + compact pill
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             VernierDrumRoller(
                 value = thirdAxisValue,
                 onValueChange = { emitThirdAxisUpdate(it, commit = false) },
                 onCommit = { emitThirdAxisUpdate(it, commit = true) },
                 label = thirdAxis.label,
-                // TASK-008C §0B.1: fixed 52.dp (>= 48.dp touch target) so the drum
-                // can never expand vertically and crush OmniPlanarPad into a slit.
-                modifier = Modifier.weight(1f).height(52.dp),
+                step = if (mode == OmniTrackpadMode.CAMERA) 0.25f else 1f,
+                modifier = Modifier.weight(1f).height(48.dp),
                 hapticsAndInput = haptics,
+                valueProvider = {
+                    when (mode) {
+                        OmniTrackpadMode.CAMERA -> {
+                            currentCameraFov
+                        }
+
+                        OmniTrackpadMode.ROTATE -> {
+                            ClipTransformMath
+                                .resolveTransform(
+                                    currentInitialTransform,
+                                    TransientOverrideMap.EMPTY,
+                                    currentTargetId,
+                                    currentPlayheadProvider(),
+                                ).rotationZDeg
+                        }
+
+                        OmniTrackpadMode.PEN -> {
+                            penFeather
+                        }
+
+                        else -> {
+                            thirdAxisValue
+                        }
+                    }
+                },
             )
             PrecisionValuePill(
-                label = thirdAxis.label,
+                label = thirdAxis.shortLabel.ifBlank { thirdAxis.label },
                 valueText = "%.2f".format(thirdAxisValue),
                 onCommit = { text ->
-                    text.toFloatOrNull()?.let { emitThirdAxisUpdate(it, commit = true) }
+                    var parsed = text.toFloatOrNull()
+                    if (mode == OmniTrackpadMode.CAMERA && parsed != null) parsed = parsed.coerceIn(15f, 120f)
+                    parsed?.let { emitThirdAxisUpdate(it, commit = true) }
                 },
                 onTextInputOrModalActiveChange = onTextInputOrModalActiveChange,
+                compactStacked = true,
+                modifier = Modifier.widthIn(min = 68.dp, max = 76.dp),
             )
         }
 
+        // Row5: opacity
+        Row(
+            modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Text(text = "Opacity", color = InkPrimary, maxLines = 1, softWrap = false, fontSize = 12.sp)
+            Box(Modifier.weight(1f)) {
+                var sliderPos by remember(targetId) { mutableFloatStateOf(opacityValue) }
+                Slider(
+                    value = sliderPos,
+                    onValueChange = { v ->
+                        sliderPos = v
+                        opacityValue = v
+                        if (targetId.isNotEmpty() && mode != OmniTrackpadMode.CAMERA && mode != OmniTrackpadMode.PEN) {
+                            transientMutationManager.set(OverrideKey(targetId, ClipTransformMath.PROP_OPACITY), v)
+                            onTransientOverridesChanged(transientMutationManager.snapshot())
+                        }
+                    },
+                    onValueChangeFinished = {
+                        if (targetId.isNotEmpty() && mode != OmniTrackpadMode.CAMERA && mode != OmniTrackpadMode.PEN) {
+                            val committed = transientMutationManager.commit()
+                            if (committed.isNotEmpty()) {
+                                onCommitOverrides(TransientOverrideMap.of(committed))
+                                onTransientOverridesChanged(TransientOverrideMap.EMPTY)
+                            }
+                        }
+                    },
+                )
+            }
+            PrecisionValuePill(label = "Op", valueText = "${(opacityValue * 100).toInt()}%", onCommit = { text ->
+                val v =
+                    text
+                        .removeSuffix("%")
+                        .toFloatOrNull()
+                        ?.div(100f)
+                        ?.coerceIn(0f, 1f)
+                if (v != null && targetId.isNotEmpty() && mode != OmniTrackpadMode.CAMERA &&
+                    mode != OmniTrackpadMode.PEN
+                ) {
+                    opacityValue = v
+                    transientMutationManager.set(OverrideKey(targetId, ClipTransformMath.PROP_OPACITY), v)
+                    val committed = transientMutationManager.commit()
+                    onCommitOverrides(TransientOverrideMap.of(committed))
+                }
+            })
+            // inline opacity keyframe toggle
+            KeyframeToggleButton(
+                initialTransform = initialTransform,
+                channelKey = TransformCurveKeys.OPACITY,
+                playheadUsProvider = playheadUsProvider,
+                onToggle = onToggleTransformKeyframe,
+            )
+        }
+
+        // Row6: quick actions
+        Row(
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            QuickActionPill("Reset") {
+                // handled by caller via onCommit identity
+                if (targetId.isNotEmpty()) {
+                    val identity =
+                        TransientOverrideMap.of(
+                            mapOf(
+                                OverrideKey(targetId, ClipTransformMath.PROP_POS_X) to 0f,
+                                OverrideKey(targetId, ClipTransformMath.PROP_POS_Y) to 0f,
+                                OverrideKey(targetId, ClipTransformMath.PROP_SCALE_X) to 1f,
+                                OverrideKey(targetId, ClipTransformMath.PROP_SCALE_Y) to 1f,
+                                OverrideKey(targetId, ClipTransformMath.PROP_ROTATION_Z) to 0f,
+                                OverrideKey(targetId, ClipTransformMath.PROP_ANCHOR_X) to 0f,
+                                OverrideKey(targetId, ClipTransformMath.PROP_ANCHOR_Y) to 0f,
+                                OverrideKey(targetId, ClipTransformMath.PROP_OPACITY) to 1f,
+                            ),
+                        )
+                    onCommitOverrides(identity)
+                }
+            }
+            QuickActionPill("Fit") {
+                if (targetId.isNotEmpty()) {
+                    onCommitOverrides(
+                        TransientOverrideMap.of(
+                            mapOf(
+                                OverrideKey(targetId, ClipTransformMath.PROP_SCALE_X) to 1f,
+                                OverrideKey(targetId, ClipTransformMath.PROP_SCALE_Y) to 1f,
+                                OverrideKey(targetId, ClipTransformMath.PROP_POS_X) to 0f,
+                                OverrideKey(targetId, ClipTransformMath.PROP_POS_Y) to 0f,
+                            ),
+                        ),
+                    )
+                }
+            }
+            QuickActionPill("Fill") {
+                if (targetId.isNotEmpty()) {
+                    onCommitOverrides(
+                        TransientOverrideMap.of(
+                            mapOf(
+                                OverrideKey(targetId, ClipTransformMath.PROP_SCALE_X) to 1f,
+                                OverrideKey(targetId, ClipTransformMath.PROP_SCALE_Y) to 1f,
+                            ),
+                        ),
+                    )
+                }
+            }
+            QuickActionPill("Flip H") { onFlipH?.invoke() }
+            QuickActionPill("Flip V") { onFlipV?.invoke() }
+            QuickActionPill("Edge: ${initialTransform.edgeMode.name}") { onCycleEdge?.invoke() }
+        }
+
+        // Row7: axis readouts
+        Row(
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            ThirdAxisChip(label = thirdAxis.label)
+            PrecisionValuePill(
+                label = "X",
+                valueText = "%.2f".format(seedX),
+                onTextInputOrModalActiveChange = onTextInputOrModalActiveChange,
+            )
+            PrecisionValuePill(
+                label = "Y",
+                valueText = "%.2f".format(liveY),
+                onTextInputOrModalActiveChange = onTextInputOrModalActiveChange,
+            )
+            PrecisionValuePill(
+                label = "Z",
+                valueText = "%.2f".format(thirdAxisValue),
+                onTextInputOrModalActiveChange = onTextInputOrModalActiveChange,
+            )
+        }
         Spacer(Modifier.height(2.dp))
+    }
+}
+
+@Composable
+private fun QuickActionPill(
+    text: String,
+    onClick: () -> Unit,
+) {
+    Box(
+        Modifier
+            .defaultMinSize(minWidth = 44.dp, minHeight = 44.dp)
+            .clickable(role = Role.Button) {
+                onClick()
+            }.padding(horizontal = 8.dp, vertical = 6.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(text = text, color = InkPrimary, maxLines = 1, softWrap = false, fontSize = 11.sp)
+    }
+}
+
+@Composable
+private fun KeyframeToggleButton(
+    initialTransform: TransformBlock,
+    channelKey: String,
+    playheadUsProvider: () -> Long,
+    onToggle: (String, Float, Long) -> Unit,
+) {
+    // Leaf isolation is handled by caller strip; this button reads provider only on click via onToggle params computed in caller? Here we need value at click: use provider inside click (non-composition).
+    Box(
+        Modifier
+            .defaultMinSize(minWidth = 44.dp, minHeight = 44.dp)
+            .clickable(role = Role.Button) {
+                val resolved =
+                    ClipTransformMath.resolveTransform(
+                        initialTransform,
+                        TransientOverrideMap.EMPTY,
+                        "",
+                        playheadUsProvider(),
+                    )
+                val v =
+                    when (channelKey) {
+                        TransformCurveKeys.POS_X -> resolved.posX
+                        TransformCurveKeys.POS_Y -> resolved.posY
+                        TransformCurveKeys.SCALE_X -> resolved.scaleX
+                        TransformCurveKeys.SCALE_Y -> resolved.scaleY
+                        TransformCurveKeys.ROTATION_DEG -> resolved.rotationZDeg
+                        TransformCurveKeys.ANCHOR_X -> resolved.anchorX
+                        TransformCurveKeys.ANCHOR_Y -> resolved.anchorY
+                        else -> resolved.opacity
+                    }
+                onToggle(channelKey, v, playheadUsProvider())
+            }.padding(horizontal = 8.dp, vertical = 6.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(text = "◆", color = KinetixCyan, maxLines = 1, softWrap = false, fontSize = 12.sp)
+    }
+}
+
+@Composable
+private fun TrackpadKeyframeStripLeaf(
+    initialTransform: TransformBlock,
+    playheadUsProvider: () -> Long,
+    onSeek: (Long) -> Unit,
+    onToggleKeyframe: (String, Float, Long) -> Unit,
+) {
+    val curve = initialTransform.curves[TransformCurveKeys.POS_X]
+    val provider by rememberUpdatedState(playheadUsProvider)
+    val derived by remember(initialTransform) {
+        derivedStateOf {
+            val t = provider()
+            val c = initialTransform.curves[TransformCurveKeys.POS_X]
+            val near = if (c != null && !c.isEmpty) GraphEditorMath.hasKeyframeNear(c, t) else -1
+            val prev = if (c != null && !c.isEmpty) GraphEditorMath.prevKeyframeTimeUs(c, t) else null
+            val next = if (c != null && !c.isEmpty) GraphEditorMath.nextKeyframeTimeUs(c, t) else null
+            Triple(near, prev, next)
+        }
+    }
+    val (nearIdx, prevUs, nextUs) = derived
+    Row(
+        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Box(
+            Modifier
+                .defaultMinSize(minWidth = 44.dp, minHeight = 44.dp)
+                .clickable(
+                    role = Role.Button,
+                    enabled =
+                        prevUs != null,
+                ) { prevUs?.let(onSeek) }
+                .padding(horizontal = 8.dp, vertical = 6.dp),
+            contentAlignment = Alignment.Center,
+        ) { Text(text = "<", color = InkPrimary, maxLines = 1, softWrap = false) }
+        Box(
+            Modifier
+                .defaultMinSize(minWidth = 44.dp, minHeight = 44.dp)
+                .clickable(role = Role.Button) {
+                    val t = provider()
+                    val resolved =
+                        ClipTransformMath.resolveTransform(
+                            initialTransform,
+                            TransientOverrideMap.EMPTY,
+                            "",
+                            t,
+                        )
+                    onToggleKeyframe(TransformCurveKeys.POS_X, resolved.posX, t)
+                }.padding(horizontal = 8.dp, vertical = 6.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text =
+                    if (nearIdx >=
+                        0
+                    ) {
+                        "◆"
+                    } else {
+                        "◇"
+                    },
+                color = if (nearIdx >= 0) KinetixCyan else InkSecondary,
+                maxLines = 1,
+                softWrap = false,
+            )
+        }
+        Box(
+            Modifier
+                .defaultMinSize(minWidth = 44.dp, minHeight = 44.dp)
+                .clickable(
+                    role = Role.Button,
+                    enabled =
+                        nextUs != null,
+                ) { nextUs?.let(onSeek) }
+                .padding(horizontal = 8.dp, vertical = 6.dp),
+            contentAlignment = Alignment.Center,
+        ) { Text(text = ">", color = InkPrimary, maxLines = 1, softWrap = false) }
     }
 }
 
@@ -330,8 +771,8 @@ private fun ThirdAxisChip(label: String) {
         modifier =
             Modifier
                 .defaultMinSize(
-                    minWidth = OmniTrackpadTouchTargets.ABSOLUTE_FLOOR,
-                    minHeight = OmniTrackpadTouchTargets.ABSOLUTE_FLOOR,
+                    minWidth = 44.dp,
+                    minHeight = 44.dp,
                 ).background(ObsidianCard, RoundedCornerShape(6.dp))
                 .border(1.dp, ObsidianHairline, RoundedCornerShape(6.dp))
                 .padding(horizontal = 8.dp, vertical = 4.dp),

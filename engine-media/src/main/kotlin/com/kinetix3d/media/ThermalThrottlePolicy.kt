@@ -26,6 +26,8 @@ data class ExportThermalProfile(
     val bitrateScale: Float,
     val shouldPauseExport: Boolean,
     val userNotice: String?,
+    val interFrameDelayMs: Long = 0L,
+    val thermalWarning: Boolean = false,
 )
 
 object ThermalThrottlePolicy {
@@ -41,7 +43,7 @@ object ThermalThrottlePolicy {
             else -> ThermalLevel.SHUTDOWN
         }
 
-    /** Deterministic monotonic step-down profile for [level]. */
+    /** Pace-only profile for [level]: resolution/fps/bitrate never step down (TASK-P0D §3.5). */
     fun profileFor(level: ThermalLevel): ExportThermalProfile =
         when (level) {
             ThermalLevel.NONE -> {
@@ -52,6 +54,8 @@ object ThermalThrottlePolicy {
                     bitrateScale = 1.0f,
                     shouldPauseExport = false,
                     userNotice = null,
+                    interFrameDelayMs = 0L,
+                    thermalWarning = false,
                 )
             }
 
@@ -60,64 +64,76 @@ object ThermalThrottlePolicy {
                     level = level,
                     targetFpsCap = 60,
                     resolutionScale = 1.0f,
-                    bitrateScale = 0.9f,
+                    bitrateScale = 1.0f,
                     shouldPauseExport = false,
                     userNotice = null,
+                    interFrameDelayMs = 0L,
+                    thermalWarning = false,
                 )
             }
 
             ThermalLevel.MODERATE -> {
                 ExportThermalProfile(
                     level = level,
-                    targetFpsCap = 30,
-                    resolutionScale = 0.85f,
-                    bitrateScale = 0.75f,
+                    targetFpsCap = 60,
+                    resolutionScale = 1.0f,
+                    bitrateScale = 1.0f,
                     shouldPauseExport = false,
-                    userNotice = "Device warming up — export throttled to 30 fps",
+                    userNotice = "Device warm — pacing export to preserve quality",
+                    interFrameDelayMs = 15L,
+                    thermalWarning = true,
                 )
             }
 
             ThermalLevel.SEVERE -> {
                 ExportThermalProfile(
                     level = level,
-                    targetFpsCap = 24,
-                    resolutionScale = 0.75f,
-                    bitrateScale = 0.6f,
+                    targetFpsCap = 60,
+                    resolutionScale = 1.0f,
+                    bitrateScale = 1.0f,
                     shouldPauseExport = false,
-                    userNotice = "High device temperature — export running at reduced speed",
+                    userNotice = "High temperature — slowing export to protect device",
+                    interFrameDelayMs = 45L,
+                    thermalWarning = true,
                 )
             }
 
             ThermalLevel.CRITICAL -> {
                 ExportThermalProfile(
                     level = level,
-                    targetFpsCap = 0,
-                    resolutionScale = 0.5f,
-                    bitrateScale = 0.5f,
+                    targetFpsCap = 60,
+                    resolutionScale = 1.0f,
+                    bitrateScale = 1.0f,
                     shouldPauseExport = true,
-                    userNotice = "Export paused — device temperature critical",
+                    userNotice = "Paused to cool down — resuming automatically",
+                    interFrameDelayMs = 0L,
+                    thermalWarning = true,
                 )
             }
 
             ThermalLevel.EMERGENCY -> {
                 ExportThermalProfile(
                     level = level,
-                    targetFpsCap = 0,
-                    resolutionScale = 0.5f,
-                    bitrateScale = 0.5f,
+                    targetFpsCap = 60,
+                    resolutionScale = 1.0f,
+                    bitrateScale = 1.0f,
                     shouldPauseExport = true,
-                    userNotice = "Export paused — thermal emergency; cooling required",
+                    userNotice = "Paused to cool down — resuming automatically",
+                    interFrameDelayMs = 0L,
+                    thermalWarning = true,
                 )
             }
 
             ThermalLevel.SHUTDOWN -> {
                 ExportThermalProfile(
                     level = level,
-                    targetFpsCap = 0,
-                    resolutionScale = 0.5f,
-                    bitrateScale = 0.5f,
+                    targetFpsCap = 60,
+                    resolutionScale = 1.0f,
+                    bitrateScale = 1.0f,
                     shouldPauseExport = true,
-                    userNotice = "Export paused — thermal shutdown protection",
+                    userNotice = "Paused to cool down — resuming automatically",
+                    interFrameDelayMs = 0L,
+                    thermalWarning = true,
                 )
             }
         }

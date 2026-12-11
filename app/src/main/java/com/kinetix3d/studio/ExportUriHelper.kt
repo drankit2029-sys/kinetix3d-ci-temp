@@ -52,13 +52,26 @@ object ExportUriHelper {
         }.getOrDefault(uri)
     }
 
+    /**
+     * Resolve the real MIME type: ContentResolver.getType first (extensionless
+     * MediaStore URIs), falling back to path inference (TASK-P0D §3.5).
+     */
+    fun resolveMimeType(
+        context: Context,
+        rawUri: String,
+    ): String {
+        val resolved =
+            runCatching { context.contentResolver.getType(Uri.parse(rawUri)) }.getOrNull()
+        return resolved?.takeIf { it.isNotBlank() } ?: inferMimeType(rawUri)
+    }
+
     /** ACTION_VIEW intent with an explicit MIME type and read grant. */
     fun buildViewIntent(
         context: Context,
         rawUri: String,
     ): Intent =
         Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(resolveShareableUri(context, rawUri), inferMimeType(rawUri))
+            setDataAndType(resolveShareableUri(context, rawUri), resolveMimeType(context, rawUri))
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
 
@@ -69,7 +82,7 @@ object ExportUriHelper {
     ): Intent {
         val uri = resolveShareableUri(context, rawUri)
         return Intent(Intent.ACTION_SEND).apply {
-            type = inferMimeType(rawUri)
+            type = resolveMimeType(context, rawUri)
             putExtra(Intent.EXTRA_STREAM, uri)
             clipData = ClipData.newRawUri(null, uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)

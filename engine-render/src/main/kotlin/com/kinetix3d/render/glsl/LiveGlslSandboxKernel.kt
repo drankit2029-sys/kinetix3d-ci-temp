@@ -34,6 +34,10 @@ class LiveGlslSandboxKernel {
     var usingFallback: Boolean = false
         private set
 
+    /** Custom uniforms declared by the last successfully compiled shader. */
+    var compiledParams: List<GlslParam> = emptyList()
+        private set
+
     /**
      * Validate + compile [userSource]. On success installs it as the new
      * last-known-good. On failure keeps the previous program (or compiles a
@@ -50,11 +54,12 @@ class LiveGlslSandboxKernel {
             ensureFallbackOrLastGood()
             return false
         }
-        val wrapped = (validation as GlslValidationResult.Valid).wrappedSource
+        val valid = validation as GlslValidationResult.Valid
+        val wrapped = valid.wrappedSource
 
         // Pre-flight diagnostics: capture the driver's line-numbered log without
         // touching the forbidden FullscreenQuadEs3.kt.
-        val diagnostics = diagnoseCompile(wrapped)
+        val diagnostics = diagnoseCompile(wrapped, valid.wrappedGlsl)
         if (diagnostics.isNotEmpty()) {
             lastErrors = diagnostics
             ensureFallbackOrLastGood()
@@ -72,6 +77,7 @@ class LiveGlslSandboxKernel {
         val old = activeQuad
         activeQuad = quad
         lastKnownGoodSource = wrapped
+        compiledParams = valid.params
         lastErrors = emptyList()
         usingFallback = false
         old?.release()
@@ -90,6 +96,7 @@ class LiveGlslSandboxKernel {
         timeSec: Float = 0f,
         width: Int = 1,
         height: Int = 1,
+        paramValues: Map<String, FloatArray> = emptyMap(),
     ) {
         val quad = activeQuad ?: fallbackQuad ?: return
         val program = quad.programId
@@ -103,6 +110,57 @@ class LiveGlslSandboxKernel {
             if (uTime >= 0) GLES20.glUniform1f(uTime, timeSec)
             val uResolution = GLES20.glGetUniformLocation(program, "uResolution")
             if (uResolution >= 0) GLES20.glUniform2f(uResolution, width.toFloat(), height.toFloat())
+            // Live custom uniforms from // @param annotations (DagParamResolver-fed).
+            for (param in compiledParams) {
+                val values = paramValues[param.name] ?: continue
+                val loc = GLES20.glGetUniformLocation(program, param.name)
+                if (loc < 0) continue
+                when (param.glslType) {
+                    "float" -> {
+                        if (param.type == GlslParamType.INT) {
+                            GLES20.glUniform1i(loc, values.firstOrNull()?.toInt() ?: 0)
+                        } else {
+                            GLES20.glUniform1f(loc, values.firstOrNull() ?: 0f)
+                        }
+                    }
+
+                    "bool" -> {
+                        GLES20.glUniform1i(loc, if ((values.firstOrNull() ?: 0f) != 0f) 1 else 0)
+                    }
+
+                    "vec2" -> {
+                        GLES20.glUniform2f(loc, values.getOrElse(0) { 0f }, values.getOrElse(1) { 0f })
+                    }
+
+                    "vec3" -> {
+                        GLES20.glUniform3f(
+                            loc,
+                            values.getOrElse(0) { 0f },
+                            values.getOrElse(1) { 0f },
+                            values.getOrElse(2) { 0f },
+                        )
+                    }
+
+                    "vec4" -> {
+                        GLES20.glUniform4f(
+                            loc,
+                            values.getOrElse(0) { 0f },
+                            values.getOrElse(1) { 0f },
+                            values.getOrElse(2) { 0f },
+                            values.getOrElse(3) { 0f },
+                        )
+                    }
+
+                    else -> {
+                        when (values.size) {
+                            1 -> GLES20.glUniform1f(loc, values[0])
+                            2 -> GLES20.glUniform2f(loc, values[0], values[1])
+                            3 -> GLES20.glUniform3f(loc, values[0], values[1], values[2])
+                            else -> GLES20.glUniform4f(loc, values[0], values[1], values[2], values.getOrElse(3) { 0f })
+                        }
+                    }
+                }
+            }
         }
         quad.draw()
     }
@@ -114,6 +172,7 @@ class LiveGlslSandboxKernel {
         activeQuad = null
         fallbackQuad = null
         lastKnownGoodSource = null
+        compiledParams = emptyList()
         lastErrors = emptyList()
         usingFallback = false
     }
@@ -135,7 +194,10 @@ class LiveGlslSandboxKernel {
      * Compile [wrapped] in a disposable program purely to read the info log.
      * Returns parsed line-numbered errors (empty when it compiles).
      */
-    private fun diagnoseCompile(wrapped: String): List<GlslError> {
+    private fun diagnoseCompile(
+        wrapped: String,
+        wrappedGlsl: WrappedGlsl? = null,
+    ): List<GlslError> {
         val shader = GLES20.glCreateShader(GLES20.GL_FRAGMENT_SHADER)
         if (shader == 0) return emptyList()
         try {
@@ -146,7 +208,11 @@ class LiveGlslSandboxKernel {
             if (status[0] != 0) return emptyList()
             val log = GLES20.glGetShaderInfoLog(shader).orEmpty()
             Log.w(TAG, "sandbox shader compile failed: $log")
-            return parseInfoLog(log)
+            return parseInfoLog(log).map { err ->
+                val mappedLine = wrappedGlsl?.mapWrappedLineToUserLine(err.line) ?: err.line
+                Log.i(TAG, "sandbox_error_remapped userLine=$mappedLine rawLine=${err.line}")
+                if (mappedLine != err.line) err.copy(line = mappedLine) else err
+            }
         } finally {
             GLES20.glDeleteShader(shader)
         }
@@ -169,20 +235,36 @@ void main() {
 }
 """
 
-        /** Parse driver logs like `0:12(5): error: ...` into structured errors. */
+        private val mesaRegex =
+            Regex("""(\d+):(\d+)\((\d+)\):\s*(error|warning)\s*:\s*(.*)""", RegexOption.IGNORE_CASE)
+        private val genericRegex =
+            Regex("""(?:(ERROR|WARNING):\s*)?(\d+):(\d+):\s*(.*)""", RegexOption.IGNORE_CASE)
+
+        /**
+         * Parse Mesa (`0:12(5): error: ...`), ARM Mali / Khronos
+         * (`ERROR: 0:12: ...`) and Adreno / ANGLE (`0:12: P0001: ...`) driver
+         * logs into structured errors carrying the 1-based wrapped line number.
+         */
         fun parseInfoLog(log: String): List<GlslError> {
             val errors = ArrayList<GlslError>()
-            val regex = Regex("""(\d+):(\d+)\((\d+)\):\s*(error|warning)\s*:\s*(.*)""")
             for (line in log.lines()) {
-                val match = regex.find(line)
-                if (match != null) {
-                    val shaderIndex = match.groupValues[1].toIntOrNull() ?: 0
-                    val lineNo = match.groupValues[2].toIntOrNull() ?: 0
-                    val severity = match.groupValues[4]
-                    val message = match.groupValues[5]
+                val mesa = mesaRegex.find(line)
+                if (mesa != null) {
+                    val shaderIndex = mesa.groupValues[1].toIntOrNull() ?: 0
+                    val lineNo = mesa.groupValues[2].toIntOrNull() ?: 0
+                    val severity = mesa.groupValues[4].lowercase()
+                    val message = mesa.groupValues[5]
                     if (severity == "error" || severity == "warning") {
                         errors.add(GlslError(lineNo, message.trim(), "shader#$shaderIndex"))
                     }
+                    continue
+                }
+                val generic = genericRegex.find(line)
+                if (generic != null) {
+                    val shaderIndex = generic.groupValues[2].toIntOrNull() ?: 0
+                    val lineNo = generic.groupValues[3].toIntOrNull() ?: 0
+                    val message = generic.groupValues[4]
+                    errors.add(GlslError(lineNo, message.trim(), "shader#$shaderIndex"))
                 } else if (line.contains("error", ignoreCase = true) && line.isNotBlank()) {
                     errors.add(GlslError(0, line.trim()))
                 }

@@ -5,8 +5,15 @@
 //! real-time-safe gain/limiter used by the Kotlin AudioTrack path.
 
 use jni::objects::{JFloatArray, JObject};
-use jni::sys::{jfloat, jint};
+use jni::sys::{jboolean, jfloat, jint};
 use jni::EnvUnowned;
+use std::cell::RefCell;
+
+// Reusable per-thread JNI scratch (TASK-P0D §1.2): zero per-call heap
+// allocation for block buffers once the capacity is reached.
+thread_local! {
+    static JNI_SCRATCH: RefCell<Vec<f32>> = RefCell::new(Vec::with_capacity(8192));
+}
 
 /// ABI version of the native Rust core. Bump whenever the JNI contract
 /// changes so callers can assert compatibility at startup.
@@ -47,11 +54,17 @@ pub extern "system" fn Java_com_kinetix3d_media_KinetixAudioNative_applyGainAndL
 ) {
     let _ = env.with_env(|env| -> jni::errors::Result<()> {
         let len = samples.len(env)?;
-        let mut buf = vec![0.0f32; len];
-        samples.get_region(env, 0, &mut buf)?;
-        apply_gain_and_limit(&mut buf, gain, limit);
-        samples.set_region(env, 0, &buf)?;
-        Ok(())
+        JNI_SCRATCH.with(|cell| -> jni::errors::Result<()> {
+            let mut guard = cell.borrow_mut();
+            if guard.len() < len {
+                guard.resize(len, 0.0);
+            }
+            guard[..len].fill(0.0);
+            samples.get_region(env, 0, &mut guard[..len])?;
+            apply_gain_and_limit(&mut guard[..len], gain, limit);
+            samples.set_region(env, 0, &guard[..len])?;
+            Ok(())
+        })
     });
 }
 
@@ -123,17 +136,23 @@ pub extern "system" fn Java_com_kinetix3d_media_KinetixAudioNative_applyCompress
 ) {
     let _ = env.with_env(|env| -> jni::errors::Result<()> {
         let len = samples.len(env)?;
-        let mut buf = vec![0.0f32; len];
-        samples.get_region(env, 0, &mut buf)?;
-        let mut envelope_state = [0.0f32; 1];
-        state.get_region(env, 0, &mut envelope_state)?;
-        let mut envelope = envelope_state[0];
-        let coefficients =
-            EnvelopeCoefficients::new(attackSeconds, releaseSeconds, sampleRate);
-        compress(&mut buf, threshold, ratio, &coefficients, &mut envelope);
-        state.set_region(env, 0, &[envelope])?;
-        samples.set_region(env, 0, &buf)?;
-        Ok(())
+        JNI_SCRATCH.with(|cell| -> jni::errors::Result<()> {
+            let mut guard = cell.borrow_mut();
+            if guard.len() < len {
+                guard.resize(len, 0.0);
+            }
+            guard[..len].fill(0.0);
+            samples.get_region(env, 0, &mut guard[..len])?;
+            let mut envelope_state = [0.0f32; 1];
+            state.get_region(env, 0, &mut envelope_state)?;
+            let mut envelope = envelope_state[0];
+            let coefficients =
+                EnvelopeCoefficients::new(attackSeconds, releaseSeconds, sampleRate);
+            compress(&mut guard[..len], threshold, ratio, &coefficients, &mut envelope);
+            state.set_region(env, 0, &[envelope])?;
+            samples.set_region(env, 0, &guard[..len])?;
+            Ok(())
+        })
     });
 }
 
@@ -287,22 +306,258 @@ pub extern "system" fn Java_com_kinetix3d_media_KinetixAudioNative_applyEq<'fram
 ) {
     let _ = env.with_env(|env| -> jni::errors::Result<()> {
         let len = samples.len(env)?;
-        let mut buf = vec![0.0f32; len];
-        samples.get_region(env, 0, &mut buf)?;
-        let mut eq_state = vec![0.0f32; 12];
-        state.get_region(env, 0, &mut eq_state)?;
-        apply_eq(
-            &mut buf,
-            lowDb,
-            midDb,
-            highDb,
-            sampleRate,
-            channels.max(1) as usize,
-            &mut eq_state,
-        );
-        state.set_region(env, 0, &eq_state)?;
-        samples.set_region(env, 0, &buf)?;
-        Ok(())
+        JNI_SCRATCH.with(|cell| -> jni::errors::Result<()> {
+            let mut guard = cell.borrow_mut();
+            if guard.len() < len {
+                guard.resize(len, 0.0);
+            }
+            guard[..len].fill(0.0);
+            samples.get_region(env, 0, &mut guard[..len])?;
+            // Stack-allocated fixed array: zero heap allocation (TASK-P0D §1.2).
+            let mut eq_state = [0.0f32; 12];
+            state.get_region(env, 0, &mut eq_state)?;
+            apply_eq(
+                &mut guard[..len],
+                lowDb,
+                midDb,
+                highDb,
+                sampleRate,
+                channels.max(1) as usize,
+                &mut eq_state,
+            );
+            state.set_region(env, 0, &eq_state)?;
+            samples.set_region(env, 0, &guard[..len])?;
+            Ok(())
+        })
+    });
+}
+
+/// 2nd-order Butterworth high-pass biquad (Q = 1/sqrt(2)).
+fn butterworth_high_pass(sample_rate: f32, freq: f32) -> Biquad {
+    let w0 = 2.0 * std::f32::consts::PI * freq / sample_rate.max(1.0);
+    let cos_w0 = w0.cos();
+    let alpha = w0.sin() / (2.0 * (1.0f32 / std::f32::consts::SQRT_2));
+    let b0 = (1.0 + cos_w0) / 2.0;
+    let b1 = -(1.0 + cos_w0);
+    let b2 = (1.0 + cos_w0) / 2.0;
+    let a0 = 1.0 + alpha;
+    let a1 = -2.0 * cos_w0;
+    let a2 = 1.0 - alpha;
+    Biquad {
+        b0: b0 / a0,
+        b1: b1 / a0,
+        b2: b2 / a0,
+        a1: a1 / a0,
+        a2: a2 / a0,
+    }
+}
+
+/// Fused master-bus DSP (TASK-P0D §1.2): HPF + 3-band EQ -> stereo-linked
+/// soft-knee compressor -> master/makeup gain -> tanh soft-clip limiter.
+/// `eq_state` is 16 floats [0..11]=2ch x 3 bands x (z1,z2), [12..15]=2ch HPF.
+/// `comp_state` is [envelope (linear peak), smoothed gain-reduction dB].
+/// Must match MasterAudioDspFallback.processMasterBlock within 1e-5.
+#[allow(clippy::too_many_arguments)]
+fn process_master_block(
+    buf: &mut [f32],
+    frame_count: usize,
+    sample_rate: f32,
+    master_gain: f32,
+    low_db: f32,
+    mid_db: f32,
+    high_db: f32,
+    high_pass_enabled: bool,
+    comp_threshold_db: f32,
+    comp_ratio: f32,
+    comp_attack_ms: f32,
+    comp_release_ms: f32,
+    comp_makeup_db: f32,
+    limiter_ceiling: f32,
+    eq_state: &mut [f32; 16],
+    comp_state: &mut [f32; 2],
+) {
+    let frames = frame_count.min(buf.len() / 2);
+    if frames == 0 {
+        return;
+    }
+    let rate = if sample_rate.is_finite() && sample_rate > 0.0 {
+        sample_rate
+    } else {
+        48_000.0
+    };
+    let low = Biquad::low_shelf(rate, 200.0, low_db);
+    let mid = Biquad::peak(rate, 1_000.0, 0.7, mid_db);
+    let high = Biquad::high_shelf(rate, 4_000.0, high_db);
+    let hpf = if high_pass_enabled {
+        butterworth_high_pass(rate, 80.0)
+    } else {
+        Biquad::identity()
+    };
+    let comp_bypass = comp_ratio <= 1.001 || comp_threshold_db >= 0.0;
+    let attack_s = (comp_attack_ms / 1000.0).max(0.0001);
+    let release_s = (comp_release_ms / 1000.0).max(0.0001);
+    let attack_coeff = (-1.0 / (attack_s * rate)).exp();
+    let release_coeff = (-1.0 / (release_s * rate)).exp();
+    let knee_db = 6.0f32;
+    let makeup = if comp_makeup_db.is_finite() {
+        10f32.powf(comp_makeup_db.clamp(0.0, 12.0) / 20.0)
+    } else {
+        1.0
+    };
+    let ceiling = if limiter_ceiling.is_finite() {
+        limiter_ceiling.clamp(0.1, 1.0)
+    } else {
+        0.98
+    };
+    let linear_ceiling = 0.85 * ceiling;
+    let gain = if master_gain.is_finite() { master_gain } else { 1.0 };
+    let total_gain = if comp_bypass { gain } else { gain * makeup };
+
+    for frame in 0..frames {
+        let mut ch_out = [0.0f32; 2];
+        for ch in 0..2 {
+            let idx = frame * 2 + ch;
+            let mut x = buf[idx];
+            if !x.is_finite() {
+                x = 0.0;
+            }
+            // HPF (state 12..15)
+            let hb = ch * 2;
+            let (mut hz1, mut hz2) = (eq_state[12 + hb], eq_state[13 + hb]);
+            x = hpf.process(x, &mut hz1, &mut hz2);
+            eq_state[12 + hb] = hz1;
+            eq_state[13 + hb] = hz2;
+            // 3-band EQ (state 0..11)
+            let base = ch * 6;
+            let (mut z1, mut z2) = (eq_state[base], eq_state[base + 1]);
+            x = low.process(x, &mut z1, &mut z2);
+            eq_state[base] = z1;
+            eq_state[base + 1] = z2;
+            let (mut z1, mut z2) = (eq_state[base + 2], eq_state[base + 3]);
+            x = mid.process(x, &mut z1, &mut z2);
+            eq_state[base + 2] = z1;
+            eq_state[base + 3] = z2;
+            let (mut z1, mut z2) = (eq_state[base + 4], eq_state[base + 5]);
+            x = high.process(x, &mut z1, &mut z2);
+            eq_state[base + 4] = z1;
+            eq_state[base + 5] = z2;
+            ch_out[ch] = x;
+        }
+        // Stereo-linked compressor on peak envelope.
+        let mut comp_gain = 1.0f32;
+        if comp_bypass {
+            comp_state[1] = 0.0;
+        } else {
+            let peak = ch_out[0].abs().max(ch_out[1].abs());
+            let coeff = if peak > comp_state[0] {
+                attack_coeff
+            } else {
+                release_coeff
+            };
+            comp_state[0] = coeff * comp_state[0] + (1.0 - coeff) * peak;
+            let env_db = 20.0 * comp_state[0].max(1e-6).log10();
+            let over_db = env_db - comp_threshold_db;
+            let gr_db = if over_db <= -knee_db / 2.0 {
+                0.0
+            } else if over_db < knee_db / 2.0 {
+                let ratio = comp_ratio.max(1.0);
+                let x = over_db + knee_db / 2.0;
+                (1.0 / ratio - 1.0) * x * x / (2.0 * knee_db)
+            } else {
+                // -(1 - 1/ratio) * over  (<= 0)
+                over_db / comp_ratio.max(1.0) - over_db
+            };
+            // gr_db <= 0; smooth it via the same envelope coefficient blend.
+            let target = gr_db.min(0.0);
+            comp_state[1] = coeff * comp_state[1] + (1.0 - coeff) * target;
+            comp_gain = 10f32.powf(comp_state[1].min(0.0) / 20.0);
+        }
+        for ch in 0..2 {
+            let idx = frame * 2 + ch;
+            let mut y = ch_out[ch] * comp_gain * total_gain;
+            if !y.is_finite() {
+                y = 0.0;
+            }
+            let abs_y = y.abs();
+            let limited = if abs_y <= linear_ceiling {
+                y
+            } else {
+                // Continuous tanh knee above the linear ceiling, asymptoting
+                // to +/-ceiling (identical math in MasterAudioDspFallback).
+                let span = (ceiling - linear_ceiling).max(1e-6);
+                let knee = ((abs_y - linear_ceiling) / span).tanh();
+                (linear_ceiling + span * knee) * y.signum()
+            };
+            buf[idx] = if limited.is_finite() {
+                limited.clamp(-ceiling, ceiling)
+            } else {
+                0.0
+            };
+        }
+    }
+}
+
+/// Fused master-bus JNI entry (TASK-P0D §1.2 exact signature).
+#[allow(non_snake_case, clippy::too_many_arguments)]
+#[no_mangle]
+pub extern "system" fn Java_com_kinetix3d_media_KinetixAudioNative_processMasterBlock<'frame>(
+    mut env: EnvUnowned<'frame>,
+    _class: JObject,
+    samples: JFloatArray<'frame>,
+    frameCount: jint,
+    sampleRate: jfloat,
+    masterGain: jfloat,
+    lowDb: jfloat,
+    midDb: jfloat,
+    highDb: jfloat,
+    highPassEnabled: jboolean,
+    compThresholdDb: jfloat,
+    compRatio: jfloat,
+    compAttackMs: jfloat,
+    compReleaseMs: jfloat,
+    compMakeupDb: jfloat,
+    limiterCeiling: jfloat,
+    eqState: JFloatArray<'frame>,
+    compState: JFloatArray<'frame>,
+) {
+    let _ = env.with_env(|env| -> jni::errors::Result<()> {
+        let frames = frameCount.max(0) as usize;
+        let need = frames * 2;
+        let len = samples.len(env)?.min(need.max(1));
+        JNI_SCRATCH.with(|cell| -> jni::errors::Result<()> {
+            let mut guard = cell.borrow_mut();
+            if guard.len() < len {
+                guard.resize(len, 0.0);
+            }
+            guard[..len].fill(0.0);
+            samples.get_region(env, 0, &mut guard[..len])?;
+            let mut eq_state = [0.0f32; 16];
+            eqState.get_region(env, 0, &mut eq_state)?;
+            let mut comp_state = [0.0f32; 2];
+            compState.get_region(env, 0, &mut comp_state)?;
+            process_master_block(
+                &mut guard[..len],
+                frames,
+                sampleRate,
+                masterGain,
+                lowDb,
+                midDb,
+                highDb,
+                highPassEnabled,
+                compThresholdDb,
+                compRatio,
+                compAttackMs,
+                compReleaseMs,
+                compMakeupDb,
+                limiterCeiling,
+                &mut eq_state,
+                &mut comp_state,
+            );
+            eqState.set_region(env, 0, &eq_state)?;
+            compState.set_region(env, 0, &comp_state)?;
+            samples.set_region(env, 0, &guard[..len])?;
+            Ok(())
+        })
     });
 }
 
@@ -508,5 +763,77 @@ mod tests {
             max_diff < 1e-6,
             "split buffers should match the one-shot output (max diff {max_diff})"
         );
+    }
+
+    #[test]
+    fn master_block_flat_is_identity_below_ceiling() {
+        let mut buf = vec![0.25f32, -0.25, 0.1, -0.1];
+        let mut eq = [0.0f32; 16];
+        let mut comp = [0.0f32; 2];
+        process_master_block(
+            &mut buf, 2, 48_000.0, 1.0, 0.0, 0.0, 0.0, false, 0.0, 1.0, 10.0, 120.0, 0.0, 0.98,
+            &mut eq, &mut comp,
+        );
+        assert_eq!(buf, vec![0.25, -0.25, 0.1, -0.1]);
+    }
+
+    #[test]
+    fn master_block_soft_clips_and_silences_nan() {
+        let mut buf = vec![2.0f32, f32::NAN, -2.0, f32::INFINITY];
+        let mut eq = [0.0f32; 16];
+        let mut comp = [0.0f32; 2];
+        process_master_block(
+            &mut buf, 2, 48_000.0, 1.0, 0.0, 0.0, 0.0, false, 0.0, 1.0, 10.0, 120.0, 0.0, 0.98,
+            &mut eq, &mut comp,
+        );
+        assert!(buf.iter().all(|s| s.is_finite()));
+        assert!(buf[0].abs() <= 0.98 && buf[2].abs() <= 0.98);
+        assert_eq!(buf[1], 0.0);
+        assert_eq!(buf[3], 0.0);
+    }
+
+    #[test]
+    fn master_block_compressor_reduces_loud_signal() {
+        let frames = 4_800usize;
+        let mut buf = vec![0.9f32; frames * 2];
+        let mut eq = [0.0f32; 16];
+        let mut comp = [0.0f32; 2];
+        process_master_block(
+            &mut buf, frames, 48_000.0, 1.0, 0.0, 0.0, 0.0, false, -18.0, 4.0, 10.0, 120.0, 0.0, 0.98,
+            &mut eq, &mut comp,
+        );
+        assert!(comp[0] > 0.1, "envelope follows loud signal: {}", comp[0]);
+        assert!(comp[1] < 0.0, "gain reduction dB negative: {}", comp[1]);
+        assert!(buf[buf.len() - 1].abs() < 0.9);
+    }
+
+    #[test]
+    fn master_block_state_carries_across_blocks() {
+        let input: Vec<f32> = (0..480).flat_map(|i| {
+            let v = (2.0 * std::f32::consts::PI * 100.0 * i as f32 / 48_000.0).sin() * 0.5;
+            [v, v]
+        }).collect();
+        let mut one_shot = input.clone();
+        let (mut eq1, mut comp1) = ([0.0f32; 16], [0.0f32; 2]);
+        process_master_block(
+            &mut one_shot, 480, 48_000.0, 1.0, 6.0, -3.0, 4.0, true, -18.0, 4.0, 10.0, 120.0, 0.0,
+            0.98, &mut eq1, &mut comp1,
+        );
+        let mut split = input.clone();
+        let (mut eq2, mut comp2) = ([0.0f32; 16], [0.0f32; 2]);
+        process_master_block(
+            &mut split[..480], 240, 48_000.0, 1.0, 6.0, -3.0, 4.0, true, -18.0, 4.0, 10.0, 120.0,
+            0.0, 0.98, &mut eq2, &mut comp2,
+        );
+        process_master_block(
+            &mut split[480..], 240, 48_000.0, 1.0, 6.0, -3.0, 4.0, true, -18.0, 4.0, 10.0, 120.0,
+            0.0, 0.98, &mut eq2, &mut comp2,
+        );
+        let max_diff = one_shot
+            .iter()
+            .zip(split.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_diff < 1e-5, "split master blocks diverge: {max_diff}");
     }
 }

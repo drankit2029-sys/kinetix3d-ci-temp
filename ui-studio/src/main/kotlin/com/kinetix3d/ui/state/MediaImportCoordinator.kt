@@ -36,6 +36,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.roundToInt
 
 /** Result of off-main probing: no Compose state is touched until this returns to Main. */
@@ -66,6 +67,7 @@ class MediaImportCoordinator(
     val importStatusState = mutableStateOf<String?>(null)
     val mediaErrorState = mutableStateOf<String?>(null)
     val importedGlbUriState = mutableStateOf<String?>(null)
+    private val importSeq = AtomicLong(0L)
 
     // ---- Injected by the composition (Android glue only; never touched by JVM tests) ----
     lateinit var context: Context
@@ -216,6 +218,12 @@ class MediaImportCoordinator(
             "png" -> "image/png"
             "jpg", "jpeg" -> "image/jpeg"
             "mov" -> "video/quicktime"
+            "wav" -> "audio/wav"
+            "mp3" -> "audio/mpeg"
+            "m4a" -> "audio/mp4"
+            "aac" -> "audio/aac"
+            "ogg" -> "audio/ogg"
+            "flac" -> "audio/flac"
             else -> "video/mp4"
         }
 
@@ -230,7 +238,48 @@ class MediaImportCoordinator(
         mime: String,
     ): ProbedAssetResult =
         withContext(Dispatchers.IO) {
-            val kind = if (mime.startsWith("image/")) AssetKind.IMAGE else AssetKind.VIDEO
+            val lowerMime = mime.lowercase()
+            val kind =
+                when {
+                    lowerMime.startsWith("image/") -> AssetKind.IMAGE
+                    lowerMime.startsWith("audio/") -> AssetKind.AUDIO
+                    else -> AssetKind.VIDEO
+                }
+            if (kind == AssetKind.AUDIO) {
+                val retriever =
+                    runCatching {
+                        MediaMetadataRetriever().apply { setDataSource(file.absolutePath) }
+                    }.getOrNull()
+                try {
+                    val durationUs =
+                        (
+                            retriever
+                                ?.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                                ?.toLongOrNull() ?: 0L
+                        ).coerceAtLeast(0L) * 1000L
+                    return@withContext ProbedAssetResult(
+                        asset =
+                            MediaAssetDescriptor(
+                                assetId = "asset-${System.currentTimeMillis()}-${importSeq.incrementAndGet()}",
+                                uri = file.absolutePath,
+                                mimeType = mime.ifBlank { "audio/*" },
+                                sizeBytes = file.length(),
+                                kind = AssetKind.AUDIO,
+                                fastFingerprint = MediaImportProbe.computeFastFingerprint(file),
+                                durationUs = durationUs,
+                                width = 0,
+                                height = 0,
+                                rotationDegrees = 0,
+                                name = displayName,
+                            ),
+                        sourceFps = 30,
+                        isVfr = false,
+                        videoMime = null,
+                    )
+                } finally {
+                    retriever?.runCatching { release() }
+                }
+            }
             if (kind == AssetKind.IMAGE) {
                 val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
                 BitmapFactory.decodeFile(file.absolutePath, bounds)
@@ -238,7 +287,7 @@ class MediaImportCoordinator(
                 ProbedAssetResult(
                     asset =
                         MediaAssetDescriptor(
-                            assetId = "asset-${System.currentTimeMillis()}",
+                            assetId = "asset-${System.currentTimeMillis()}-${importSeq.incrementAndGet()}",
                             uri = file.absolutePath,
                             mimeType = mime.ifBlank { "image/*" },
                             sizeBytes = file.length(),
@@ -262,23 +311,29 @@ class MediaImportCoordinator(
                     }.getOrNull()
                 try {
                     val durationMs =
-                        probe?.durationUs?.let { it / 1000L }
-                            ?: retriever
-                                ?.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
-                                ?.toLongOrNull()
-                            ?: 0L
+                        (
+                            probe?.durationUs?.let { it / 1000L }
+                                ?: retriever
+                                    ?.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                                    ?.toLongOrNull()
+                                ?: 0L
+                        ).coerceAtLeast(0L)
                     val width =
-                        probe?.width?.takeIf { it > 0 }
-                            ?: retriever
-                                ?.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)
-                                ?.toIntOrNull()
-                            ?: 0
+                        (
+                            probe?.width?.takeIf { it > 0 }
+                                ?: retriever
+                                    ?.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)
+                                    ?.toIntOrNull()
+                                ?: 0
+                        ).coerceAtLeast(0)
                     val height =
-                        probe?.height?.takeIf { it > 0 }
-                            ?: retriever
-                                ?.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
-                                ?.toIntOrNull()
-                            ?: 0
+                        (
+                            probe?.height?.takeIf { it > 0 }
+                                ?: retriever
+                                    ?.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
+                                    ?.toIntOrNull()
+                                ?: 0
+                        ).coerceAtLeast(0)
                     // TASK-008E: METADATA_KEY_VIDEO_ROTATION (24) fallback keeps
                     // 90/270 Samsung/Pixel portrait videos correctly oriented.
                     val rotationDegrees =
@@ -304,14 +359,23 @@ class MediaImportCoordinator(
                     ProbedAssetResult(
                         asset =
                             MediaAssetDescriptor(
-                                assetId = "asset-${System.currentTimeMillis()}",
+                                assetId = "asset-${System.currentTimeMillis()}-${importSeq.incrementAndGet()}",
                                 uri = file.absolutePath,
                                 mimeType = mime.ifBlank { "video/mp4" },
                                 sizeBytes = file.length(),
                                 kind = AssetKind.VIDEO,
                                 fastFingerprint =
                                     probe?.fastFingerprint ?: MediaImportProbe.computeFastFingerprint(file),
-                                durationUs = if (probe != null) probe.durationUs else durationMs * 1000L,
+                                durationUs =
+                                    (
+                                        if (probe !=
+                                            null
+                                        ) {
+                                            probe.durationUs
+                                        } else {
+                                            durationMs * 1000L
+                                        }
+                                    ).coerceAtLeast(0L),
                                 width = width,
                                 height = height,
                                 rotationDegrees = rotationDegrees,
@@ -493,7 +557,7 @@ class MediaImportCoordinator(
     /** SAF import entry point used by the OpenDocument launcher (and debug automation). */
     fun handleImportUri(
         uri: android.net.Uri,
-        appendToV1: Boolean = false,
+        appendToV1: Boolean = true,
     ) {
         proxyWorkerState.value?.cancel()
         proxyWorkerState.value = null
@@ -518,7 +582,10 @@ class MediaImportCoordinator(
                             throw IOException("Not enough free storage to import video")
                         }
                         val destination =
-                            File(dir, "kinetix-import-${System.currentTimeMillis()}.$extension")
+                            File(
+                                dir,
+                                "kinetix-import-${System.currentTimeMillis()}-${importSeq.incrementAndGet()}.$extension",
+                            )
                         context.contentResolver.openInputStream(uri)?.use { input ->
                             destination.outputStream().use { output -> input.copyTo(output) }
                         } ?: error("Unable to open the selected file")
@@ -526,17 +593,24 @@ class MediaImportCoordinator(
                     }
                 val asset = importTarget(target, displayName ?: target.name, mime)
                 if (appendToV1) {
-                    // TASK-009A §3.4: append a NEW V1 clip (never rebind/replace).
-                    val (updated, clipStartUs) = com.kinetix3d.ui.appendV1ClipForAsset(projectStateProvider(), asset)
+                    // TASK-009A §3.4 / P0-A §4: append a NEW clip non-overlapping (never rebind/replace).
+                    val (updated, clipStartUs) =
+                        com.kinetix3d.ui.appendClipNonOverlappingForAsset(projectStateProvider(), asset)
                     applyEdit(updated)
-                    activeMediaPathState.value = asset.uri
-                    saveSourcePath(asset.uri)
+                    if (asset.kind != AssetKind.AUDIO) {
+                        activeMediaPathState.value = asset.uri
+                        saveSourcePath(asset.uri)
+                    }
                     onPlayheadChange(clipStartUs)
                     persistSnapshot(updated, "asset appended")
                     importStatusState.value = "imported"
+                    if (asset.kind == AssetKind.VIDEO) {
+                        startProxyPipeline(asset, persistOnComplete = true)
+                    }
                     Log.d(
                         "KinetixProxy",
-                        "import kind=${asset.kind} mode=append clipCount=${updated.activeComposition().clips.size}",
+                        "import kind=${asset.kind} mode=append rotation=${asset.rotationDegrees} " +
+                            "durationUs=${asset.durationUs} clipCount=${updated.activeComposition().clips.size}",
                     )
                 } else {
                     selectAssetForPreview(asset, persistToPrefs = true, persistToStore = true)
@@ -557,6 +631,97 @@ class MediaImportCoordinator(
                 importStatusState.value = "Import failed: ${t.message ?: "unsupported media"}"
                 mediaErrorState.value = t.message ?: "Unsupported media"
             }
+        }
+    }
+
+    fun handleImportUris(
+        uris: List<android.net.Uri>,
+        appendToTimeline: Boolean = true,
+    ) {
+        if (uris.isEmpty()) return
+        scope.launch {
+            val imported = mutableListOf<MediaAssetDescriptor>()
+            val probes = mutableListOf<ProbedAssetResult>()
+            var failedCount = 0
+            for (uri in uris) {
+                var destination: File? = null
+                try {
+                    val asset =
+                        withContext(Dispatchers.IO) {
+                            val mime = context.contentResolver.getType(uri).orEmpty()
+                            val displayName =
+                                context.contentResolver
+                                    .query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+                                    ?.use { cursor -> if (cursor.moveToFirst()) cursor.getString(0) else null }
+                                    ?.takeIf { it.isNotBlank() }
+                            val extension = resolveImportExtension(displayName, mime)
+                            val dir = resolveWritableDir(context)
+                            val requiredBytes = queryOpenableSize(uri)
+                            if (requiredBytes > 0L &&
+                                requiredBytes + IMPORT_FREE_SPACE_HEADROOM_BYTES > dir.usableSpace
+                            ) {
+                                throw IOException("Not enough free storage to import video")
+                            }
+                            val dest =
+                                File(
+                                    dir,
+                                    "kinetix-import-${System.currentTimeMillis()}-" +
+                                        "${importSeq.incrementAndGet()}.$extension",
+                                )
+                            destination = dest
+                            context.contentResolver.openInputStream(uri)?.use { input ->
+                                dest.outputStream().use { output -> input.copyTo(output) }
+                            } ?: error("Unable to open the selected file")
+                            val probe = describeFile(dest, displayName ?: dest.name, mime)
+                            probes.add(probe)
+                            probe.asset
+                        }
+                    imported.add(asset)
+                } catch (ce: CancellationException) {
+                    destination?.delete()
+                    throw ce
+                } catch (t: Throwable) {
+                    destination?.delete()
+                    failedCount++
+                    Log.w("KinetixImport", "batch import item failed uri=$uri", t)
+                }
+            }
+            if (imported.isEmpty()) {
+                importStatusState.value = "Import failed"
+                return@launch
+            }
+            if (!appendToTimeline) {
+                selectAssetForPreview(imported.first(), persistToPrefs = true, persistToStore = true)
+                importStatusState.value = "imported"
+                return@launch
+            }
+            probes.lastOrNull()?.let { applyProbeState(it) }
+            var updated = projectStateProvider()
+            for (asset in imported) {
+                updated =
+                    com.kinetix3d.ui
+                        .appendClipNonOverlappingForAsset(updated, asset)
+                        .first
+            }
+            applyEdit(updated)
+            persistSnapshot(updated, "assets appended")
+            val previewAsset = imported.lastOrNull { it.kind != AssetKind.AUDIO }
+            if (previewAsset != null) {
+                activeMediaPathState.value = previewAsset.uri
+                saveSourcePath(previewAsset.uri)
+            }
+            val activeVideo = imported.lastOrNull { it.kind == AssetKind.VIDEO }
+            if (activeVideo != null) {
+                startProxyPipeline(activeVideo, persistOnComplete = true)
+            }
+            importStatusState.value = "imported"
+            val lastAsset = imported.last()
+            Log.d(
+                "KinetixProxy",
+                "import kind=${lastAsset.kind} mode=append batchImported=${imported.size} " +
+                    "batchFailed=$failedCount batchSize=${uris.size} " +
+                    "clipCount=${updated.activeComposition().clips.size}",
+            )
         }
     }
 
@@ -601,6 +766,12 @@ class MediaImportCoordinator(
                 "webp",
                 "heic",
                 "heif",
+                "wav",
+                "mp3",
+                "m4a",
+                "aac",
+                "ogg",
+                "flac",
             )
         val fromName =
             displayName
@@ -617,7 +788,13 @@ class MediaImportCoordinator(
             "image/jpeg" -> "jpg"
             "image/webp" -> "webp"
             "image/heic", "image/heif" -> "heic"
-            else -> "mp4"
+            "audio/x-wav", "audio/wav", "audio/wave" -> "wav"
+            "audio/mpeg", "audio/mp3" -> "mp3"
+            "audio/mp4", "audio/m4a", "audio/x-m4a" -> "m4a"
+            "audio/aac", "audio/x-aac" -> "aac"
+            "audio/ogg", "audio/vorbis" -> "ogg"
+            "audio/flac", "audio/x-flac" -> "flac"
+            else -> if (mimeType?.lowercase()?.startsWith("audio/") == true) "mp3" else "mp4"
         }
     }
 }

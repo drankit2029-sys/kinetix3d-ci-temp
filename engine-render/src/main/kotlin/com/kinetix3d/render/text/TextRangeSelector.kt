@@ -27,11 +27,7 @@ data class CharTransform(
 )
 
 /** What a "unit" is when computing per-unit weights. */
-enum class TextRangeMode {
-    CHARACTER,
-    WORD,
-    LINE,
-}
+typealias TextRangeMode = com.kinetix3d.model.TextRangeMode
 
 object TextRangeSelector {
     const val STAGGER_FORWARD: Int = 0

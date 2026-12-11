@@ -53,7 +53,14 @@ class KinetixRenderView
         private var polygons: Map<String, com.kinetix3d.model.PolygonShape> = emptyMap()
         private var viewerCompareNodeId: String? = null
         private var viewerSplitFraction: Float = 1f
+        private var selectedClipId: String? = null
         private val released = AtomicBoolean(false)
+
+        fun setSelectedClipId(clipId: String?) {
+            if (selectedClipId == clipId) return
+            selectedClipId = clipId
+            if (ticketPosted) postDemoTicket()
+        }
 
         /** Preview telemetry callback, delivered on the UI thread. */
         var onStats: ((RenderStats) -> Unit)? = null
@@ -237,6 +244,11 @@ class KinetixRenderView
                 } else {
                     playheadUs
                 }
+            val clipLocalPtsUs =
+                activeClip?.let { (playheadUs - it.timelineInUs).coerceIn(0L, it.durationUs) } ?: playheadUs
+            val activeOverlayClip = selectOverlayVideoClip(comp, playheadUs, selectedClipId)
+            val overlayClipLocalPtsUs =
+                activeOverlayClip?.let { (playheadUs - it.timelineInUs).coerceIn(0L, it.durationUs) } ?: overlayPtsUs
             renderThread.setTicket(
                 RenderTicket(
                     state = state,
@@ -249,11 +261,15 @@ class KinetixRenderView
                     overlayPtsUs = overlayPtsUs,
                     onionSkinConfig = onionSkinConfig,
                     loupeSpec = loupeSpec,
-                    polygons = polygons,
+                    polygons = comp.polygons + this.polygons,
                     compareNodeId = viewerCompareNodeId,
                     splitFraction = viewerSplitFraction,
                     clipTransform = activeClip?.transform ?: TransformBlock(),
                     activeClipId = activeClip?.clipId ?: "",
+                    clipLocalPtsUs = clipLocalPtsUs,
+                    overlayClipTransform = activeOverlayClip?.transform ?: TransformBlock(),
+                    overlayClipId = activeOverlayClip?.clipId ?: "",
+                    overlayClipLocalPtsUs = overlayClipLocalPtsUs,
                 ),
             )
         }

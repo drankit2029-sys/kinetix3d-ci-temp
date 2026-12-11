@@ -66,6 +66,35 @@ class StudioClipboardHelperTest {
     }
 
     @Test
+    fun identityTransformRespectsOpacityFlipEdgeModeAndCurves() {
+        val animated =
+            TransformBlock(
+                curves =
+                    mapOf(
+                        "opacity" to
+                            KeyframeCurve(
+                                keyframes = listOf(Keyframe(0L, 1f), Keyframe(1_000_000L, 0.5f)),
+                            ),
+                    ),
+            )
+        val variants =
+            listOf(
+                TransformBlock(opacity = 0.5f),
+                TransformBlock(flipH = true),
+                TransformBlock(flipV = true),
+                TransformBlock(edgeMode = TransformEdgeMode.MIRROR),
+                TransformBlock(edgeMode = TransformEdgeMode.REPEAT),
+                animated,
+            )
+        for (variant in variants) {
+            assertFalse(StudioClipboardHelper.isIdentityTransform(variant), "variant=$variant")
+            val copied = StudioClipboardHelper.copyFxFromClip(state(transform = variant), "clip-1")
+            assertNotNull(copied, "copyFxFromClip must capture variant=$variant")
+            assertEquals(variant, copied.transform)
+        }
+    }
+
+    @Test
     fun fxOnlyRoundTrip() {
         val src = state(nodeGraph = fxGraph("kinetix.blur", "kinetix.glow"))
         val copied = StudioClipboardHelper.copyFxFromClip(src, "clip-1")

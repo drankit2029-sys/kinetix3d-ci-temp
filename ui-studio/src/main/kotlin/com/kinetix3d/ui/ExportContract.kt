@@ -44,6 +44,9 @@ data class ExportRequest(
     val includeAudio: Boolean = true,
     val lowRamMode: Boolean = false,
     val projectId: String? = null,
+    val projectSnapshotPath: String? = null,
+    val inOutRangeEnabled: Boolean = false,
+    val webpLossless: Boolean = false,
 )
 
 sealed interface ExportState {
@@ -55,6 +58,7 @@ sealed interface ExportState {
         val totalFrames: Int = 0,
         val etaSeconds: Int? = null,
         val thermalWarning: Boolean = false,
+        val thermalNotice: String? = null,
     ) : ExportState
 
     data class Success(

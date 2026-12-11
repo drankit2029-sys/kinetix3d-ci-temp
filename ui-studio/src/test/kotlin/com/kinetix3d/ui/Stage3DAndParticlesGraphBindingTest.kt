@@ -55,6 +55,7 @@ class Stage3DAndParticlesGraphBindingTest {
             rimLight = 0.75f,
             autoIbl = true,
             wboitEnabled = true,
+            iblIntensity = 1.25f,
         )
 
     @Test
@@ -130,8 +131,24 @@ class Stage3DAndParticlesGraphBindingTest {
                 stageState().copy(autoIbl = false),
                 isTier3 = true,
             )
-        assertEquals(0f, manual.getValue(OverrideKey("stage3d-main", "iblIntensity")))
+        // TASK-P0D §2.3: manual IBL is decoupled from autoIbl (stays 1.25f).
+        assertEquals(1.25f, manual.getValue(OverrideKey("stage3d-main", "iblIntensity")))
         assertEquals(0f, manual.getValue(OverrideKey("stage3d-main", "transparencyMode")))
+        // All 10 live-drag keys are emitted with worker checks.
+        val expectedKeys =
+            setOf(
+                "fov",
+                "iblIntensity",
+                "transparencyMode",
+                "nearPlane",
+                "farPlane",
+                "aperture",
+                "keyLight",
+                "fillLight",
+                "rimLight",
+                "autoIbl",
+            )
+        assertEquals(expectedKeys, overrides.keys.map { it.propertyPath }.toSet())
 
         val nan =
             Stage3DAndParticlesGraphBinding.buildStage3DOverrides(
@@ -141,18 +158,18 @@ class Stage3DAndParticlesGraphBindingTest {
             )
         assertTrue(nan.values.all { it.isFinite() }, "overrides must be finite: $nan")
         assertEquals(45f, nan.getValue(OverrideKey("stage3d-main", "fov")))
-        assertEquals(1f, nan.getValue(OverrideKey("stage3d-main", "iblIntensity")))
+        assertEquals(1.25f, nan.getValue(OverrideKey("stage3d-main", "iblIntensity")))
     }
 
     @Test
-    fun stage3DAutoIblOffPersistsZeroIblAndPreservesKeyLight() {
-        // FIX-005 §0.2.1: autoIbl = false persists iblIntensity = 0f to the
-        // executor while "keyLight" preserves the slider position (2.5f).
+    fun stage3DAutoIblOffPersistsManualIblAndPreservesKeyLight() {
+        // TASK-P0D §2.3: autoIbl = false keeps the manual studio IBL multiplier
+        // (1.25f) while "keyLight" preserves the slider position (2.5f).
         val manual = stageState().copy(autoIbl = false, keyLight = 2.5f)
         val updated =
             Stage3DAndParticlesGraphBinding.upsertStage3DNode(NodeGraph.passthrough(), manual, isTier3 = false)
         val node = updated.nodes.getValue(DEFAULT_STAGE3D_NODE_ID)
-        assertEquals(0f, node.params.getValue("iblIntensity").value)
+        assertEquals(1.25f, node.params.getValue("iblIntensity").value)
         assertEquals(2.5f, node.params.getValue("keyLight").value)
 
         val restored = Stage3DAndParticlesGraphBinding.readStage3DState(updated)
@@ -174,6 +191,30 @@ class Stage3DAndParticlesGraphBindingTest {
                 )
         val legacy = base.copy(nodes = base.nodes.putting("my-stage", legacyNode))
         assertEquals(1.75f, Stage3DAndParticlesGraphBinding.readStage3DState(legacy).keyLight)
+    }
+
+    @Test
+    fun stage3DModelUriPersistsInInputsAndClears() {
+        val withUri =
+            Stage3DAndParticlesGraphBinding.upsertStage3DNode(
+                NodeGraph.passthrough(),
+                stageState(),
+                isTier3 = false,
+                modelUri = "/data/models/abc.glb",
+            )
+        assertEquals("/data/models/abc.glb", Stage3DAndParticlesGraphBinding.readStage3DModelUri(withUri))
+        val node = withUri.nodes.getValue(DEFAULT_STAGE3D_NODE_ID)
+        assertEquals(NodeInput.Literal("/data/models/abc.glb"), node.inputs.getValue("modelUri"))
+
+        val cleared =
+            Stage3DAndParticlesGraphBinding.upsertStage3DNode(
+                withUri,
+                stageState(),
+                isTier3 = false,
+                clearModelUri = true,
+            )
+        assertNull(Stage3DAndParticlesGraphBinding.readStage3DModelUri(cleared))
+        assertTrue(cleared.topoSort() is TopoSortResult.Success)
     }
 
     @Test

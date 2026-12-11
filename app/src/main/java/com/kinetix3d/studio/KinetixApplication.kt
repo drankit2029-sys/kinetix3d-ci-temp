@@ -9,6 +9,7 @@
 package com.kinetix3d.studio
 
 import android.app.Application
+import android.content.ComponentCallbacks2
 import android.os.Build
 import android.util.Log
 import com.kinetix3d.media.DecoderPool
@@ -49,6 +50,9 @@ class KinetixApplication : Application() {
 
     val proxyPreemptionController: ProxyPreemptionController =
         ProxyPreemptionController { platformApi.thermalAndMemory }
+
+    /** Process-scoped offscreen export GL session reused across GIF/sequence exports. */
+    val offscreenReaderCache: OffscreenReaderCache = OffscreenReaderCache()
 
     private var trimRegistration: AutoCloseable? = null
 
@@ -171,6 +175,13 @@ class KinetixApplication : Application() {
             )
         }
         mutableRenderGuard.value = inspection
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+            offscreenReaderCache.closeAsync()
+        }
     }
 
     override fun onTerminate() {

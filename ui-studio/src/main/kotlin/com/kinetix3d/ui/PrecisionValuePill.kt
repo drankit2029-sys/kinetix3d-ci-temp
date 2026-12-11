@@ -28,10 +28,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.kinetix3d.ui.theme.InkPrimary
 import com.kinetix3d.ui.theme.InkSecondary
 import com.kinetix3d.ui.theme.KinetixCyan
@@ -45,6 +48,22 @@ import com.kinetix3d.ui.theme.StudioIcons
 
 /** Minimum touch target (>= 44.dp primary; >= 24.dp absolute floor). */
 val PRECISION_PILL_MIN_TOUCH_TARGET: Dp = 44.dp
+
+internal enum class PrecisionPillLayoutMode {
+    VALUE_ONLY,
+    COMPACT_STACKED,
+    INLINE_LABELED,
+}
+
+internal fun resolvePrecisionPillLayout(
+    showLabel: Boolean,
+    compactStacked: Boolean,
+): PrecisionPillLayoutMode =
+    when {
+        !showLabel -> PrecisionPillLayoutMode.VALUE_ONLY
+        compactStacked -> PrecisionPillLayoutMode.COMPACT_STACKED
+        else -> PrecisionPillLayoutMode.INLINE_LABELED
+    }
 
 /**
  * Tappable Obsidian numeric pill ([KinetixTimecodeStyle] `tnum`,
@@ -66,6 +85,8 @@ fun PrecisionValuePill(
     onTextInputOrModalActiveChange: (Boolean) -> Unit = {},
     onCommit: (String) -> Unit = {},
     minTouchTarget: Dp = PRECISION_PILL_MIN_TOUCH_TARGET,
+    showLabel: Boolean = true,
+    compactStacked: Boolean = false,
 ) {
     var open by remember { mutableStateOf(false) }
     var draft by remember(valueText) { mutableStateOf(sanitizeNumeric(valueText)) }
@@ -77,27 +98,84 @@ fun PrecisionValuePill(
     }
 
     // pill
-    Row(
-        modifier =
-            modifier
-                .defaultMinSize(minWidth = minTouchTarget, minHeight = minTouchTarget)
-                .background(ObsidianCard, RoundedCornerShape(8.dp))
-                .border(1.dp, ObsidianHairline, RoundedCornerShape(8.dp))
-                .clickable(role = Role.Button) {
-                    draft = sanitizeNumeric(valueText)
-                    open = true
-                    emitActive(true)
-                }.padding(horizontal = 10.dp, vertical = 6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
-        Text(text = label, color = InkSecondary, style = KinetixTimecodeStyle.copy(color = InkSecondary), maxLines = 1)
-        Text(
-            text = valueText,
-            color = InkPrimary,
-            style = KinetixTimecodeStyle,
-            maxLines = 1,
-        )
+    val layoutMode = resolvePrecisionPillLayout(showLabel, compactStacked)
+    val pillModifier =
+        modifier
+            .defaultMinSize(minWidth = minTouchTarget, minHeight = minTouchTarget)
+            .background(ObsidianCard, RoundedCornerShape(8.dp))
+            .border(1.dp, ObsidianHairline, RoundedCornerShape(8.dp))
+            .clickable(role = Role.Button) {
+                draft = sanitizeNumeric(valueText)
+                open = true
+                emitActive(true)
+            }.padding(
+                horizontal = if (layoutMode == PrecisionPillLayoutMode.COMPACT_STACKED) 6.dp else 10.dp,
+                vertical = if (layoutMode == PrecisionPillLayoutMode.COMPACT_STACKED) 4.dp else 6.dp,
+            )
+
+    when (layoutMode) {
+        PrecisionPillLayoutMode.VALUE_ONLY -> {
+            Box(modifier = pillModifier, contentAlignment = Alignment.Center) {
+                Text(
+                    text = valueText,
+                    color = InkPrimary,
+                    style = KinetixTimecodeStyle,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Clip,
+                )
+            }
+        }
+
+        PrecisionPillLayoutMode.COMPACT_STACKED -> {
+            Column(
+                modifier = pillModifier,
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center,
+            ) {
+                Text(
+                    text = label,
+                    color = InkSecondary,
+                    style = KinetixTimecodeStyle.copy(color = InkSecondary, fontSize = 10.sp),
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Clip,
+                )
+                Text(
+                    text = valueText,
+                    color = InkPrimary,
+                    style = KinetixTimecodeStyle.copy(fontSize = 11.sp),
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Clip,
+                )
+            }
+        }
+
+        PrecisionPillLayoutMode.INLINE_LABELED -> {
+            Row(
+                modifier = pillModifier,
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    text = label,
+                    color = InkSecondary,
+                    style = KinetixTimecodeStyle.copy(color = InkSecondary),
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Clip,
+                )
+                Text(
+                    text = valueText,
+                    color = InkPrimary,
+                    style = KinetixTimecodeStyle,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Clip,
+                )
+            }
+        }
     }
 
     if (open) {

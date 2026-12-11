@@ -9,6 +9,7 @@ import com.kinetix3d.render.demoKernelGraph
 import com.kinetix3d.ui.demoProjectState
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -42,6 +43,21 @@ class StudioCoordinatorsTest {
         assertEquals(1, coordinator.redoStack.size)
         coordinator.applyEdit(coordinator.demoState.copy(projectId = "b"))
         assertTrue(coordinator.redoStack.isEmpty())
+    }
+
+    @Test
+    fun `creation state identity tracks edits for the cold-start restore guard`() {
+        val coordinator = TimelineEditCoordinator(demoProjectState())
+        assertFalse(coordinator.hasMovedBeyondCreationState)
+        coordinator.applyEdit(coordinator.demoState.copy(projectId = "edited"))
+        assertTrue(coordinator.hasMovedBeyondCreationState)
+    }
+
+    @Test
+    fun `direct demoState assignment also counts as moved beyond creation`() {
+        val coordinator = TimelineEditCoordinator(demoProjectState())
+        coordinator.demoState = coordinator.demoState.copy(projectId = "direct")
+        assertTrue(coordinator.hasMovedBeyondCreationState)
     }
 
     @Test
@@ -153,6 +169,186 @@ class StudioCoordinatorsTest {
     }
 
     @Test
+    fun `insertOperatorNode auto-splices and selects the new node`() {
+        val coordinator = NodeGraphCoordinator()
+        coordinator.nodeStudioGraphState.value = demoClipGraph()
+        val base = coordinator.nodeStudioGraphState.value!!
+        val newId = coordinator.insertOperatorNode(base, "kinetix.blur", "gaussian")
+        val graph = coordinator.nodeStudioGraphState.value!!
+        val added = graph.nodes.getValue(newId)
+        assertEquals("kinetix.blur", added.schemaId)
+        assertEquals(
+            com.kinetix3d.model.NodeInput
+                .FromNode(com.kinetix3d.model.NodeSchemaIds.GROUP_INPUT, "out"),
+            added.inputs["clipSource"],
+        )
+        assertEquals(
+            com.kinetix3d.model.NodeInput
+                .FromNode(newId, "out"),
+            graph.nodes.getValue(com.kinetix3d.model.NodeSchemaIds.GROUP_OUTPUT).inputs["clipSource"],
+        )
+        assertFalse(
+            com.kinetix3d.model.NodeGraphTopologyHelper
+                .hasAnyCycle(graph),
+        )
+    }
+
+    @Test
+    fun `connect rejects cycles without mutating state`() {
+        val coordinator = NodeGraphCoordinator()
+        val base = demoKernelGraph(listOf("warp", "glitch"))
+        coordinator.nodeStudioGraphState.value = base
+        val firstId =
+            base.nodes.values
+                .first { it.schemaId == "kinetix.warp" }
+                .nodeId
+        val secondId =
+            base.nodes.values
+                .first { it.schemaId == "kinetix.glitch" }
+                .nodeId
+        val accepted =
+            coordinator.connect(
+                base,
+                secondId,
+                "out",
+                firstId,
+                "clipSource",
+            )
+        assertFalse(accepted)
+        assertEquals(base, coordinator.nodeStudioGraphState.value)
+    }
+
+    @Test
+    fun `spliceNodeAtPosition splices and moves atomically`() {
+        val coordinator = NodeGraphCoordinator()
+        val base = demoKernelGraph(listOf("warp"))
+        coordinator.nodeStudioGraphState.value = base
+        val warpId =
+            base.nodes.values
+                .first { it.schemaId == "kinetix.warp" }
+                .nodeId
+        val glowId = coordinator.insertOperatorNode(base, "kinetix.glow", null, anchorNodeId = null)
+        val withGlow = coordinator.nodeStudioGraphState.value!!
+        coordinator.selectedNodeStudioIdState.value = glowId
+        val drop = com.kinetix3d.model.Vec2(400f, 300f)
+        coordinator.spliceNodeAtPosition(
+            withGlow,
+            warpId,
+            "clipSource",
+            glowId,
+            drop,
+        )
+        val graph = coordinator.nodeStudioGraphState.value!!
+        assertEquals(drop, graph.nodes.getValue(glowId).canvasPosition)
+        assertEquals(
+            glowId,
+            (graph.nodes.getValue(warpId).inputs["clipSource"] as com.kinetix3d.model.NodeInput.FromNode)
+                .nodeId,
+        )
+    }
+
+    @Test
+    fun `deleteNodeRewiring preserves upstream to downstream`() {
+        val coordinator = NodeGraphCoordinator()
+        val base = demoKernelGraph(listOf("warp", "glitch"))
+        coordinator.nodeStudioGraphState.value = base
+        val warpId =
+            base.nodes.values
+                .first { it.schemaId == "kinetix.warp" }
+                .nodeId
+        val glitchId =
+            base.nodes.values
+                .first { it.schemaId == "kinetix.glitch" }
+                .nodeId
+        coordinator.deleteNodeRewiring(base, warpId)
+        val graph = coordinator.nodeStudioGraphState.value!!
+        assertEquals(
+            com.kinetix3d.model.NodeSchemaIds.GROUP_INPUT,
+            (graph.nodes.getValue(glitchId).inputs["clipSource"] as com.kinetix3d.model.NodeInput.FromNode)
+                .nodeId,
+        )
+    }
+
+    @Test
+    fun `toggleKeyframe inserts removes and falls back to constant`() {
+        val coordinator = NodeGraphCoordinator()
+        val base = demoClipGraph()
+        coordinator.nodeStudioGraphState.value = base
+        val newId = coordinator.insertOperatorNode(base, "kinetix.blur", "gaussian")
+        var graph = coordinator.nodeStudioGraphState.value!!
+        coordinator.toggleKeyframe(graph, newId, "radius", 1_000_000L, 0.05f)
+        graph = coordinator.nodeStudioGraphState.value!!
+        val curve =
+            graph.nodes
+                .getValue(newId)
+                .params
+                .getValue("radius")
+                .curve
+        assertNotNull(curve)
+        assertEquals(1, curve.keyframes.size)
+        // Toggle at the same time removes it; channel falls back to constant.
+        coordinator.toggleKeyframe(graph, newId, "radius", 1_000_000L, 0.05f)
+        graph = coordinator.nodeStudioGraphState.value!!
+        val channel =
+            graph.nodes
+                .getValue(newId)
+                .params
+                .getValue("radius")
+        assertEquals(0.05f, channel.value)
+        val channelCurve = channel.curve
+        assertTrue(channelCurve == null || channelCurve.isEmpty)
+        // Within snap tolerance also toggles off.
+        coordinator.toggleKeyframe(graph, newId, "radius", 2_000_000L, 0.07f)
+        graph = coordinator.nodeStudioGraphState.value!!
+        coordinator.toggleKeyframe(graph, newId, "radius", 2_010_000L, 0.07f)
+        graph = coordinator.nodeStudioGraphState.value!!
+        val snapped =
+            graph.nodes
+                .getValue(newId)
+                .params
+                .getValue("radius")
+        val snappedCurve = snapped.curve
+        assertTrue(snappedCurve == null || snappedCurve.isEmpty)
+    }
+
+    @Test
+    fun `updateNodeParams and resetNodeParams round trip`() {
+        val coordinator = NodeGraphCoordinator()
+        val base = demoClipGraph()
+        coordinator.nodeStudioGraphState.value = base
+        val newId = coordinator.insertOperatorNode(base, "kinetix.blur", "gaussian")
+        var graph = coordinator.nodeStudioGraphState.value!!
+        coordinator.updateNodeParams(
+            graph,
+            newId,
+            mapOf(
+                "radius" to
+                    com.kinetix3d.model.ParamChannel
+                        .constant(0.09f),
+            ),
+        )
+        graph = coordinator.nodeStudioGraphState.value!!
+        assertEquals(
+            0.09f,
+            graph.nodes
+                .getValue(newId)
+                .params
+                .getValue("radius")
+                .value,
+        )
+        coordinator.resetNodeParams(graph, newId)
+        graph = coordinator.nodeStudioGraphState.value!!
+        assertEquals(
+            0.02f,
+            graph.nodes
+                .getValue(newId)
+                .params
+                .getValue("radius")
+                .value,
+        )
+    }
+
+    @Test
     fun `audio master branch re-anchors the clock`() {
         val playhead = mutableLongStateOf(0L)
         val coordinator = PlaybackCoordinator(playhead, durationUs = 10_000_000L, frameRate = 60.0)
@@ -163,5 +359,17 @@ class StudioCoordinatorsTest {
         // Wall clock continues from the audio anchor, not from the old one.
         val next = coordinator.advanceFrame(2_100_000_000L, audioPositionUs = null)
         assertTrue(next in 590_000..610_000, "next=$next")
+    }
+
+    @Test
+    fun `audio master beyond duration clamps playhead to timeline end`() {
+        val playhead = mutableLongStateOf(0L)
+        val coordinator = PlaybackCoordinator(playhead, durationUs = 4_000_000L, frameRate = 30.0)
+        coordinator.play(0L)
+        // Audio keeps rendering silence past the 4s timeline end (loop off);
+        // the playhead must clamp to durationUs instead of running unbounded.
+        val pts = coordinator.advanceFrame(5_000_000_000L, audioPositionUs = 9_000_000L)
+        assertEquals(4_000_000L, pts)
+        assertEquals(4_000_000L, playhead.longValue)
     }
 }

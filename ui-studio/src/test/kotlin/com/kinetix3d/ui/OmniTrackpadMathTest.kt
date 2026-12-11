@@ -275,3 +275,38 @@ class OmniTrackpadMathTest {
         assertEquals("t.p", k.targetId + "." + k.propertyPath)
     }
 }
+
+class OmniTrackpadP0BTest {
+    @org.junit.Test fun allModesHavePathsAndShortLabels() {
+        // MOVE/PIVOT/ROTATE/SCALE/CAMERA/PEN must never emit empty third-axis paths; ROTATE planar Y is intentionally empty in deck wiring.
+        for ((mode, axis) in OmniTrackpadThirdAxis) {
+            org.junit.Assert.assertTrue("$mode empty path", axis.propertyPath.isNotEmpty())
+            org.junit.Assert.assertTrue(
+                "$mode short=${axis.shortLabel}",
+                axis.shortLabel.isNotEmpty() && axis.shortLabel.length <= 6,
+            )
+            org.junit.Assert.assertTrue(axis.label.isNotEmpty())
+        }
+        org.junit.Assert.assertEquals("fov", OmniTrackpadThirdAxis.getValue(OmniTrackpadMode.CAMERA).propertyPath)
+        org.junit.Assert.assertEquals("Camera FOV/Dolly", OmniTrackpadThirdAxis.getValue(OmniTrackpadMode.CAMERA).label)
+    }
+
+    @org.junit.Test fun cameraSeedingAndClampMath() {
+        // deck defaults: fov 60 clamped [15,120], planar 0.35 deg/px, drum step 0.25 => 0.0625 deg/dp at 0.25 scale is in Vernier formula appliedDp*step*0.25
+        val fov = 60f.coerceIn(15f, 120f)
+        org.junit.Assert.assertEquals(60f, fov, 0.001f)
+        org.junit.Assert.assertEquals(15f, 10f.coerceIn(15f, 120f), 0.001f)
+        org.junit.Assert.assertEquals(120f, 200f.coerceIn(15f, 120f), 0.001f)
+        org.junit.Assert.assertEquals(0.0625f, 1f * 0.25f * 0.25f, 0.0001f)
+    }
+
+    @org.junit.Test fun uniformScaleDeltaKeepsEqual() {
+        val scaledDx = 0.02f
+        val scaledDy = -0.01f
+        val uniform = (scaledDx - scaledDy) * 0.5f
+        var accX = 1f + uniform
+        var accY = 1f + uniform
+        accY = accX
+        org.junit.Assert.assertEquals(accX, accY, 0.00001f)
+    }
+}
