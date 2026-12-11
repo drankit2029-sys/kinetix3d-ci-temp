@@ -1526,8 +1526,8 @@ adb -s "$PHONE" logcat -d -s KinetixWorkflow:V > "$OUT_DIR/a7_checks/a7_text_wor
 # edge, so find_node_bounds rejects its bounds. There is NO Presets entry
 # inside the FX sheet. Scroll the top bar left until it is on-screen.
 A7_SZ="$(get_display0_size)"; A7_SW="${A7_SZ%x*}"
-A7_ANCHOR_XY="$(find_node_bounds "Kinetix3D" "any" "0" 2>/dev/null || true)"
-test -n "$A7_ANCHOR_XY" || { echo "FAIL: A7.2 cannot locate visible top-bar anchor ('Kinetix3D') to scroll 'Presets' into view" >&2; exit 1; }
+A7_ANCHOR_XY="$(find_node_bounds "Untitled" "any" "1" 2>/dev/null || true)"
+test -n "$A7_ANCHOR_XY" || { echo "FAIL: A7.2 cannot locate visible top-bar anchor ('Untitled' project pill) to scroll 'Presets' into view" >&2; exit 1; }
 A7_TOP_Y="${A7_ANCHOR_XY#* }"
 A7_PRESETS_XY=""
 for _ in 1 2 3 4 5; do
