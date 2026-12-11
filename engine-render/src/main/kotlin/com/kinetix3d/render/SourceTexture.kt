@@ -14,6 +14,9 @@ interface SourceTexture {
     /** Display-oriented source height in pixels (post-rotation; 0 if unknown). */
     val sourceHeight: Int get() = 0
 
+    /** Active HDR tone-mapping mode (0=SDR, 1=HLG, 2=PQ). */
+    val hdrMode: Int get() = HdrToneMapPolicy.HDR_MODE_SDR
+
     /** True for `GL_TEXTURE_EXTERNAL_OES` sources (MediaCodec/SurfaceTexture). */
     val isExternal: Boolean get() = false
 
