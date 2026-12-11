@@ -1476,6 +1476,10 @@ tap_display0_ui "Add" "bottom" "0"
 sleep 0.8
 tap_display0_ui "Add Text" "any" "1"
 sleep 1.5
+# Mount the Text inspector (FX side panel) so there is a sheet to dismiss;
+# without it BACK exits the activity and the MAD comparison is meaningless.
+tap_display0_ui "FX" "bottom" "0"
+sleep 1.0
 # Author a large title so the persistence MAD is meaningful (a default 64 sp title
 # measures only ~2.3). Material3 slider thumbs ignore off-thumb swipes on this
 # device, so tap the Font Size track's right end (verified on-device).
