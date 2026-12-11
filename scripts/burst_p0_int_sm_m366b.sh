@@ -1606,6 +1606,11 @@ PY
 
 # ---- Scenario C: Steady-Playback Telemetry (KinetixRecomp == 0, >= 58 fps, >= 5 frameMs samples, 0 freezes >= 33ms, 0 GL errors, PSS < 380 MB) ----
 echo "=== [Scenario C] Steady-Playback Telemetry Window ==="
+# Scenario C: window (6s) + engagement latency must fit inside genuine
+# playback; the 4s fixture reaches EOF mid-window (loop off) and the
+# post-EOF duplicate presents pollute the fps median.
+ffmpeg -y -stream_loop 4 -i "$V1_LOCAL" -c copy "$OUT_DIR/v1_long20.mp4" >/dev/null 2>&1
+adb -s "$PHONE" push "$OUT_DIR/v1_long20.mp4" "$MEDIA_DIR/v1_base.mp4" >/dev/null
 adb -s "$PHONE" shell am force-stop "$PKG"
 adb -s "$PHONE" logcat -c
 adb -s "$PHONE" shell am start -W -n "$ACTIVITY" \
@@ -1663,6 +1668,7 @@ gl_err_matches = re.findall(r"(?:gl_error|glError|GL error(?: after blit)?:?\s*0
 
 assert recomp_count == 0, f"TELEMETRY_FAIL: KinetixRecomp scope= count {recomp_count} != 0"
 assert len(frames) >= 2 and frames[-1] > frames[0], f"TELEMETRY_FAIL: frames did not advance: {frames}"
+assert frames[-1] - frames[0] >= 300, f"TELEMETRY_FAIL: window not fully inside playback (frame span {frames[-1]-frames[0]} < 300)"
 assert len(frame_ms_samples) >= 5, f"TELEMETRY_FAIL: expected >= 5 frameMs= samples, got {len(frame_ms_samples)}"
 assert fps_vals and statistics.median(fps_vals) >= 58.0, f"TELEMETRY_FAIL: median fps < 58.0 ({fps_vals})"
 freezes = [ms for ms in frame_ms_samples if ms >= 33.0]
