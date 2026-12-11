@@ -1865,28 +1865,74 @@ echo "=== [Scenario C] Steady-Playback Telemetry Window ==="
 ffmpeg -y -stream_loop 4 -i "$V1_LOCAL" -c copy "$OUT_DIR/v1_long20.mp4" >/dev/null 2>&1
 adb -s "$PHONE" push "$OUT_DIR/v1_long20.mp4" "$MEDIA_DIR/v1_base.mp4" >/dev/null
 adb -s "$PHONE" shell am force-stop "$PKG"
+# Deterministic playback duration: wipe ONLY the persisted project store
+# (files/projects + files/wal) so the debug import below starts from the
+# empty creation project and creates a fresh V1 clip spanning the full
+# 20s fixture. Cumulative-burst failure evidence (last ui_dump.xml at
+# failure): timecode exactly 00:04.000, transport Play, v1_base pill
+# settled, restored V1+V2 tracks present. Cold-start restore applied
+# the persisted A/B project (4s V1 clip); rebindV1ClipForAsset bound()
+# preserves an existing clip's durationUs and never extends it to the
+# longer asset, so autoplay hit EOF at composition durationUs=4s and
+# the playback tick loop stopped (isPlaying=false) before the harness
+# could confirm "Pause"; a Play tap at EOF re-stops on the first frame.
+# Focused runs passed because no persisted clip existed to restore.
+# Everything else in app state (proxy cache, permissions, prefs) is
+# intentionally preserved; asserts below are unchanged.
+adb -s "$PHONE" shell "run-as $PKG rm -rf files/projects files/wal" || { echo "FAIL: Scenario C could not wipe persisted project store (run-as rm files/projects files/wal)" >&2; exit 1; }
 adb -s "$PHONE" logcat -c
 adb -s "$PHONE" shell am start -W -n "$ACTIVITY" \
   --es kinetix_import_path "$MEDIA_DIR/v1_base.mp4" \
   --ez kinetix_autoplay true >/dev/null
-sleep 2
+# Deterministic import readiness (Scenario A poll) instead of a fixed
+# sleep: the v1_base pill only publishes after the V1 rebind lands, at
+# which point the autoplay extra sets isPlaying=true. Waiting for
+# readiness removes the stale-dump Play-tap toggle race (a tap based on
+# a pre-autoplay "Play" dump landing after autoplay would pause).
+wait_for_v1_imported_display0 30
 # Deterministic playback engagement via UI dump (autoplay extra is
-# fire-and-forget): "Pause" content-desc => already playing; "Play" => tap.
-# Must complete BEFORE logcat -c so toggle recomposition is outside the
+# fire-and-forget): "Pause" content-desc => already playing; otherwise
+# tap "Play" from a fresh dump and re-poll, re-tapping on later
+# iterations so any toggle race recovers on the next pass. Must
+# complete BEFORE logcat -c so toggle recomposition is outside the
 # KinetixRecomp==0 window.
-if find_node_bounds "Pause" "any" "0" >/dev/null 2>&1; then
-  :
-elif C_PLAY_XY="$(find_node_bounds "Play" "any" "0" 2>/dev/null || true)" && [ -n "$C_PLAY_XY" ]; then
-  # shellcheck disable=SC2086
-  adb -s "$PHONE" shell input -d 0 tap $C_PLAY_XY
-else
-  echo "FAIL: Scenario C neither 'Pause' (playing) nor 'Play' transport node found" >&2; exit 1
-fi
-for _ in 1 2 3 4 5 6 7 8 9 10; do
+for _ in 1 2 3 4 5 6 7 8; do
   if find_node_bounds "Pause" "any" "0" >/dev/null 2>&1; then break; fi
+  if C_PLAY_XY="$(find_node_bounds "Play" "any" "0" 2>/dev/null || true)" && [ -n "$C_PLAY_XY" ]; then
+    # shellcheck disable=SC2086
+    adb -s "$PHONE" shell input -d 0 tap $C_PLAY_XY
+  fi
   sleep 0.5
 done
-find_node_bounds "Pause" "any" "0" >/dev/null 2>&1 || { echo "FAIL: Scenario C playback did not engage ('Pause' node never appeared)" >&2; exit 1; }
+find_node_bounds "Pause" "any" "0" >/dev/null 2>&1 || {
+  # Fail-closed diagnostics from the last dump + recent workflow/proxy logs.
+  python3 - "$OUT_DIR/ui_dump.xml" << 'PY'
+import re, sys, xml.etree.ElementTree as ET
+try:
+    tree = ET.parse(sys.argv[1])
+except Exception as exc:
+    print(f"Scenario C engagement diagnostics: ui_dump.xml unparsable ({exc})", file=sys.stderr)
+    sys.exit(0)
+transport, pill, timecode, tracks = [], [], "", []
+for node in tree.iter("node"):
+    txt = (node.attrib.get("text") or "").strip()
+    desc = (node.attrib.get("content-desc") or "").strip()
+    if desc in ("Play", "Pause"):
+        transport.append(f"{desc}@{node.attrib.get('bounds', '')}")
+    if "v1_base" in txt or "Procedural" in txt:
+        pill.append(txt[:60])
+    if re.fullmatch(r"\d{2}:\d{2}\.\d{3}", txt):
+        timecode = txt
+    if txt in ("V1", "V2", "A1"):
+        tracks.append(txt)
+print(
+    f"Scenario C engagement diagnostics: transport={transport} pill={pill[:2]} "
+    f"timecode={timecode!r} tracks={tracks}",
+    file=sys.stderr,
+)
+PY
+  adb -s "$PHONE" logcat -d -s KinetixWorkflow:V KinetixProxy:V 2>/dev/null | tail -n 50 >&2 || true
+  echo "FAIL: Scenario C playback did not engage ('Pause' node never appeared)" >&2; exit 1; }
 adb -s "$PHONE" logcat -c
 # 8s window (DECISION-P0INT-CLOSURE): stats post every 250ms, so the
 # first-to-last sample span is ~window-0.3s; at ~50 presents/s the span
