@@ -535,6 +535,53 @@ capture_vd_png() {
 }
 
 
+# VD preview-readiness pixel check: the landscape VD capture latched a black
+# preview surface (transform frame only; header/timeline rendered) at capture
+# moment while earlier runs captured fine. Mean luma of the central preview
+# band (x 30-70%, y 20-40% of frame, inside the preview viewport in every
+# canonical VD geometry) < 8 is suspect-black (verified: latched landscape
+# band = 4.84 vs 39-130 for held good compact/foldable/tablet captures).
+# Retry the capture (dimension validation in capture_vd_png unchanged) after
+# a 1.5 s settle, up to 3 attempts; fail-closed if still suspect-black.
+vd_preview_mean_luma() {
+  local p="$1"
+  python3 - "$p" << 'PY'
+import sys
+from PIL import Image
+
+
+img = Image.open(sys.argv[1]).convert("RGB")
+w, h = img.size
+crop = img.crop((int(w * 0.30), int(h * 0.20), int(w * 0.70), int(h * 0.40)))
+px = list(crop.getdata())
+mean_luma = sum(0.299 * r + 0.587 * g + 0.114 * b for r, g, b in px) / len(px)
+print(f"{mean_luma:.2f}")
+PY
+}
+
+
+capture_vd_png_checked() {
+  local out="$1" attempt mean_luma=""
+  for attempt in 1 2 3; do
+    capture_vd_png "$out" || return 1
+    if ! mean_luma="$(vd_preview_mean_luma "$out" 2>/dev/null)" || ! [[ "$mean_luma" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+      echo "FAIL: VD preview luma check could not measure $out (attempt=$attempt/3)" >&2
+      return 1
+    fi
+    echo "INFO: VD preview check attempt=$attempt/3 mean_luma=$mean_luma file=$out"
+    if awk -v v="$mean_luma" 'BEGIN{exit !(v >= 8.0)}'; then
+      return 0
+    fi
+    echo "WARN: VD preview suspect-black (central band mean_luma=$mean_luma < 8) attempt=$attempt/3 file=$out" >&2
+    if [ "$attempt" -lt 3 ]; then
+      sleep 1.5
+    fi
+  done
+  echo "FAIL: VD preview still suspect-black after 3 attempts (mean_luma=${mean_luma:-unknown} < 8, attempts=3, file=$out)" >&2
+  return 1
+}
+
+
 # Deterministic VD readiness poller (A6): verify foreground Kinetix3D activity + render/viewport/sheet mount
 wait_for_vd_ready() {
   local label="$1"
@@ -636,46 +683,122 @@ tap_display0_ui() {
 }
 
 
-# Select the first video clip in TimelinePanel by locating the "V1" track header and tapping inside the V1 clip lane
+# Deterministic V1 import-readiness poll (Scenario A).
+# The kinetix_import_path debug import is asynchronous (StudioDebugAutomationEffect
+# -> MediaImportCoordinator.importMediaFile probe on Dispatchers.IO ->
+# selectAssetForPreview V1 rebind) with no readiness handshake to the harness.
+# A fixed sleep raced it on a busy/cold device: capture/tap landed while the
+# timeline was still empty (Import Media card up, "Procedural" preview pill, no
+# V1 clip), so the lane tap hit empty track area and no selected-clip action
+# row mounted. The preview pill only publishes the imported fixture name
+# ("v1_base ...") after the V1 rebind applyEdit has landed, so poll the a11y
+# tree for it (plus the V1 track header) instead of sleeping a fixed duration.
+# Assertions are unchanged: readiness must hold within the timeout or fail.
+wait_for_v1_imported_display0() {
+  local timeout_s="${1:-30}"
+  local xml="$OUT_DIR/ui_dump.xml"
+  local deadline=$(( $(date +%s) + timeout_s ))
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    if adb -s "$PHONE" shell "uiautomator dump /sdcard/kinetix_ui.xml >/dev/null 2>&1 && cat /sdcard/kinetix_ui.xml" > "$xml" 2>/dev/null && grep -q '<hierarchy' "$xml" 2>/dev/null; then
+      if python3 - "$xml" << 'PY'
+import sys, xml.etree.ElementTree as ET
+try:
+    tree = ET.parse(sys.argv[1])
+except Exception:
+    sys.exit(1)
+has_v1_header = False
+imported = False
+for node in tree.iter("node"):
+    txt = (node.attrib.get("text") or "").strip()
+    if txt == "V1":
+        has_v1_header = True
+    # Imported-source preview pill, e.g. "v1_base · 62 fps · PROXY"; the
+    # empty-timeline demo pill reads "Procedural · 0 fps · LIVE".
+    if "v1_base" in txt and "Procedural" not in txt:
+        imported = True
+sys.exit(0 if (has_v1_header and imported) else 1)
+PY
+      then
+        return 0
+      fi
+    fi
+    sleep 1
+  done
+  echo "FAIL: Timed out after ${timeout_s}s waiting for V1 import readiness (v1_base preview pill + V1 track header)" >&2
+  return 1
+}
+
+
+# Select the first video clip in TimelinePanel by locating the "V1" track header and tapping inside the V1 clip lane.
+# Timeline clips are Canvas-drawn (TimelineStaticTracksLayer) with no per-clip
+# a11y node, so the lane row is derived from the V1 track-header node (header
+# rows are trackHeight tall and share the clip lane's vertical center) and the
+# tap retries across the lane, re-dumping between attempts, until the
+# selected-clip action row mounts. The action-row assertion is unchanged.
 select_first_v1_clip_display0() {
   local xml="$OUT_DIR/ui_dump.xml"
-  local sz sw sh xy
+  local sz sw sh xy attempt
   if find_node_bounds "Delete" "any" "0" >/dev/null 2>&1 || find_node_bounds "Transform" "any" "0" >/dev/null 2>&1; then
     return 0
   fi
+  # Clip must actually be imported before tapping the lane (see poll above);
+  # tapping an empty lane only moves the playhead and mounts nothing.
+  wait_for_v1_imported_display0 30 || return 1
   sz="$(get_display0_size)"
   sw="${sz%x*}"
   sh="${sz#*x}"
-  # Refresh UI dump via find_node_bounds("V1") then tap inside the V1 clip lane to the right of the track header
-  find_node_bounds "V1" "any" "0" >/dev/null
-  xy="$(python3 - "$xml" "$sw" "$sh" << 'PY'
+  xy=""
+  for attempt in 1 2 3; do
+    # Refresh UI dump via find_node_bounds("V1") then tap inside the V1 clip lane to the right of the track header
+    find_node_bounds "V1" "any" "0" >/dev/null
+    xy="$(python3 - "$xml" "$sw" "$sh" "$attempt" << 'PY'
 import re, sys, xml.etree.ElementTree as ET
-xml_path, sw, sh = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+xml_path, sw, sh, attempt = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])
 tree = ET.parse(xml_path)
+v1_box = None
+lane_right = None
 for node in tree.iter("node"):
     txt = (node.attrib.get("text") or "").strip()
-    if txt != "V1":
+    if txt not in ("V1", "VIDEO"):
         continue
     m = re.match(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", node.attrib.get("bounds", ""))
     if not m:
         continue
     x1, y1, x2, y2 = map(int, m.groups())
-    cy = (y1 + y2) // 2
+    if txt == "V1" and v1_box is None:
+        v1_box = (x1, y1, x2, y2)
+    if txt == "VIDEO":
+        lane_right = max(lane_right or 0, x2)
+if v1_box is None:
+    sys.exit(1)
+x1, y1, x2, y2 = v1_box
+cy = (y1 + y2) // 2
+# Header column right edge: the VIDEO type label sits at its right edge;
+# fall back to the V1 badge right edge when it is not dumped.
+lane_start = lane_right if lane_right is not None else x2
+if attempt == 1:
     cx = min(sw - 40, x2 + max(120, (sw - x2) // 3))
-    if 0 < cx < sw and 0 < cy < sh:
-        print(f"{cx} {cy}")
-        sys.exit(0)
+elif attempt == 2:
+    cx = min(sw - 40, lane_start + max(120, (sw - lane_start) // 2))
+else:
+    cx = min(sw - 40, lane_start + max(120, (sw - lane_start) // 4))
+if 0 < cx < sw and 0 < cy < sh:
+    print(f"{cx} {cy}")
+    sys.exit(0)
 sys.exit(1)
 PY
 )"
-  test -n "$xy"
-  # shellcheck disable=SC2086
-  adb -s "$PHONE" shell input -d 0 tap $xy
-  sleep 0.6
-  if ! find_node_bounds "Delete" "any" "0" >/dev/null 2>&1 && ! find_node_bounds "Transform" "any" "0" >/dev/null 2>&1; then
-    echo "FAIL: Tapping V1 clip lane ($xy) did not mount TimelinePanel selected-clip action row" >&2
-    return 1
-  fi
+    test -n "$xy"
+    # shellcheck disable=SC2086
+    adb -s "$PHONE" shell input -d 0 tap $xy
+    sleep 1
+    if find_node_bounds "Delete" "any" "0" >/dev/null 2>&1 || find_node_bounds "Transform" "any" "0" >/dev/null 2>&1; then
+      return 0
+    fi
+    echo "INFO: V1 lane tap attempt $attempt ($xy) did not mount action row yet; re-dumping and retrying across the lane" >&2
+  done
+  echo "FAIL: Tapping V1 clip lane ($xy) did not mount TimelinePanel selected-clip action row" >&2
+  return 1
 }
 
 
@@ -743,7 +866,9 @@ adb -s "$PHONE" logcat -c
 adb -s "$PHONE" shell am start -W -n "$ACTIVITY" \
   --es kinetix_import_path "$MEDIA_DIR/v1_base.mp4" \
   --ez kinetix_autoload_test_fixture true >/dev/null
-sleep 3
+# Deterministic readiness instead of a fixed sleep: the async debug import must
+# land (v1_base pill + V1 header) before capture/selection (see poll above).
+wait_for_v1_imported_display0 30
 capture_display0_png "$OUT_DIR/shots/p0int_01_display0_portrait.png"
 
 
@@ -784,7 +909,7 @@ for entry in \
   adb -s "$PHONE" shell am start --display "$VD_ID" -W -n "$ACTIVITY" \
     --es kinetix_import_path "$MEDIA_DIR/v1_base.mp4" >/dev/null
   wait_for_vd_ready "$tag" "" 15
-  capture_vd_png "$OUT_DIR/shots/p0int_ff_${tag}_workspace.png"
+  capture_vd_png_checked "$OUT_DIR/shots/p0int_ff_${tag}_workspace.png"
   if [ "$tag" = "foldable" ]; then
     adb -s "$PHONE" shell am force-stop "$PKG"
     adb -s "$PHONE" logcat -c
@@ -792,7 +917,7 @@ for entry in \
       --es kinetix_import_path "$MEDIA_DIR/v1_base.mp4" \
       --es kinetix_debug_fx "audio_mixer" >/dev/null
     wait_for_vd_ready "foldable_audio_mixer" "audio_mixer" 15
-    capture_vd_png "$OUT_DIR/shots/p0int_ff_foldable_audio_mixer.png"
+    capture_vd_png_checked "$OUT_DIR/shots/p0int_ff_foldable_audio_mixer.png"
   fi
   cleanup_vd
   if [ "$fscale" != "1.0" ]; then
@@ -1380,6 +1505,105 @@ adb -s "$PHONE" shell am start -W -n "$ACTIVITY" \
   --es kinetix_import_path "$MEDIA_DIR/v1_base.mp4" \
   --ez kinetix_open_stage3d true >/dev/null
 sleep 3
+# kinetix_open_stage3d alone does NOT open the Stage3D panel (verified: fresh
+# dump has 0 Stage3D matches; the plain editor is captured): the extra only
+# upserts the Stage3D/Particles nodes and shows the preview overlay. Proven
+# navigation: tap bottom-dock FX, tap the "3D Stage" FX-stack row to expand
+# it, then scroll the FX sheet so the STAGE 3D header + Import .glb /
+# Reset Camera / CAMERA cards are on-screen. Scroll swipes start on
+# non-slider anchors (Particles 3D row / Field of View label / card headers):
+# swipes starting on an inspector slider track are consumed by the slider
+# (verified: an 84%->58% swipe on the Transparency Mode track changed its
+# value instead of scrolling), so the mask-pattern swipe is only the fallback.
+B2_FX_XY="$(find_node_bounds "FX" "bottom" "0" 2>/dev/null || true)"
+test -n "$B2_FX_XY" || { echo "FAIL: B2_STAGE3D_NAV_FAIL stage=fx_dock (bottom-dock 'FX' not found on-screen)" >&2; exit 1; }
+# shellcheck disable=SC2086
+adb -s "$PHONE" shell input -d 0 tap $B2_FX_XY || { echo "FAIL: B2_STAGE3D_NAV_FAIL stage=fx_dock_tap (adb tap '$B2_FX_XY' failed)" >&2; exit 1; }
+sleep 1
+B2_ROW_XY="$(find_node_bounds "3D Stage" "any" "0" 2>/dev/null || true)"
+test -n "$B2_ROW_XY" || { echo "FAIL: B2_STAGE3D_NAV_FAIL stage=fx_3d_stage_row ('3D Stage' row not found in FX sheet)" >&2; exit 1; }
+# shellcheck disable=SC2086
+adb -s "$PHONE" shell input -d 0 tap $B2_ROW_XY || { echo "FAIL: B2_STAGE3D_NAV_FAIL stage=fx_3d_stage_row_tap (adb tap '$B2_ROW_XY' failed)" >&2; exit 1; }
+sleep 1
+B2_SZ="$(get_display0_size)"
+B2_SW="${B2_SZ%x*}"
+B2_SH="${B2_SZ#*x}"
+{ [ -n "$B2_SW" ] && [ -n "$B2_SH" ]; } || { echo "FAIL: B2_STAGE3D_NAV_FAIL stage=scroll_size (could not determine Display 0 size, got '$B2_SZ')" >&2; exit 1; }
+B2_STAGE3D_READY=0
+for B2_SCROLL in 1 2 3 4 5 6; do
+  if find_node_bounds "STAGE 3D" "any" "0" >/dev/null 2>&1 \
+    && find_node_bounds "Import .glb" "any" "0" >/dev/null 2>&1 \
+    && find_node_bounds "Reset Camera" "any" "0" >/dev/null 2>&1 \
+    && find_node_bounds "CAMERA" "any" "0" >/dev/null 2>&1; then
+    B2_STAGE3D_READY=1
+    break
+  fi
+  B2_ANCHOR=""
+  B2_ANCHOR_XY=""
+  for B2_ANCHOR_NAME in "Particles 3D" "Field of View" "STAGE 3D" "Import .glb"; do
+    if B2_ANCHOR_XY="$(find_node_bounds "$B2_ANCHOR_NAME" "any" "0" 2>/dev/null || true)" && [ -n "$B2_ANCHOR_XY" ]; then
+      B2_ANCHOR="$B2_ANCHOR_NAME"
+      break
+    fi
+    B2_ANCHOR_XY=""
+  done
+  if [ -z "$B2_ANCHOR_XY" ]; then
+    B2_ANCHOR="fallback_84pct"
+    B2_ANCHOR_XY="$((B2_SW / 2)) $((B2_SH * 84 / 100))"
+  fi
+  B2_AX="${B2_ANCHOR_XY%% *}"
+  B2_AY="${B2_ANCHOR_XY#* }"
+  B2_SWIPE_END_Y=$((B2_AY - B2_SH * 26 / 100))
+  if [ "$B2_SWIPE_END_Y" -lt 0 ]; then
+    B2_SWIPE_END_Y=0
+  fi
+  echo "INFO: B2 Stage3D scroll attempt $B2_SCROLL/6 anchor='$B2_ANCHOR' xy=$B2_ANCHOR_XY" >&2
+  adb -s "$PHONE" shell input -d 0 swipe "$B2_AX" "$B2_AY" "$B2_AX" "$B2_SWIPE_END_Y" 300 >/dev/null
+  sleep 0.8
+done
+test "$B2_STAGE3D_READY" -eq 1 || { echo "FAIL: B2_STAGE3D_NAV_FAIL stage=scroll (STAGE 3D / Import .glb / Reset Camera / CAMERA not all on-screen after 6 scroll attempts)" >&2; exit 1; }
+# Fresh-dump verification BEFORE capture: one new dump must contain the
+# STAGE 3D core nodes with on-screen bounds (PBR LIGHT RIG / AUTO-IBL are
+# further down the same panel and may be below the fold at this scroll
+# position, so their presence is reported, not required).
+B2_VERIFY_XML="$OUT_DIR/ui_dump.xml"
+B2_DUMP_OK=0
+for _b2_dump in 1 2 3; do
+  if adb -s "$PHONE" shell "uiautomator dump /sdcard/kinetix_ui.xml >/dev/null 2>&1 && cat /sdcard/kinetix_ui.xml" > "$B2_VERIFY_XML" 2>/dev/null \
+    && grep -q '<hierarchy' "$B2_VERIFY_XML" 2>/dev/null; then
+    B2_DUMP_OK=1
+    break
+  fi
+  sleep 0.5
+done
+[ "$B2_DUMP_OK" -eq 1 ] || { echo "FAIL: B2_STAGE3D_NAV_FAIL stage=verify_dump (fresh uiautomator dump failed after 3 attempts)" >&2; exit 1; }
+python3 - "$B2_VERIFY_XML" "$B2_SW" "$B2_SH" << 'PY' || { echo "FAIL: B2_STAGE3D_NAV_FAIL stage=verify (STAGE 3D core nodes not present/on-screen in fresh dump)" >&2; exit 1; }
+import re, sys
+import xml.etree.ElementTree as ET
+
+
+xml_path, sw, sh = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+tree = ET.parse(xml_path)
+present = {}
+onscreen = {}
+for node in tree.iter("node"):
+    txt = (node.attrib.get("text") or "").strip()
+    desc = (node.attrib.get("content-desc") or "").strip()
+    for name in ("STAGE 3D", "Import .glb", "Reset Camera", "CAMERA", "PBR LIGHT RIG", "AUTO-IBL"):
+        if name in (txt, desc):
+            present[name] = node.attrib.get("bounds", "")
+            m = re.match(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", node.attrib.get("bounds", ""))
+            if m:
+                x1, y1, x2, y2 = map(int, m.groups())
+                if x1 >= 0 and x2 <= sw and y1 >= 0 and y2 <= sh and (x2 - x1) >= 24 and (y2 - y1) >= 24:
+                    onscreen[name] = node.attrib.get("bounds", "")
+
+core = ("STAGE 3D", "Import .glb", "Reset Camera", "CAMERA")
+missing = [n for n in core if n not in onscreen]
+assert not missing, f"B2_STAGE3D_VERIFY_FAIL missing_on_screen={missing} present={sorted(present)}"
+extra = {n: present[n] for n in ("PBR LIGHT RIG", "AUTO-IBL") if n in present}
+print(f"B2_STAGE3D_VERIFY_PASS core_on_screen={ {n: onscreen[n] for n in core} } pbr_present={extra}")
+PY
 capture_display0_png "$OUT_DIR/shots/p0int_04_display0_stage3d_cubemap.png"
 adb -s "$PHONE" logcat -d -s Filament:W KinetixDagExecutor:W KinetixTestPattern:W KinetixRenderThread:W KinetixFboPool:W KinetixEglCore:W KinetixFullscreenQuad:W KinetixQuadEs3:W AndroidRuntime:E > "$OUT_DIR/stage3d_logcat.txt"
 
@@ -1598,17 +1822,128 @@ A7_TOP_Y="${A7_ANCHOR_XY#* }"
 A7_OVERFLOW_XY="$(find_node_bounds "More actions" "any" "0" 2>/dev/null || true)"
 test -n "$A7_OVERFLOW_XY" || { echo "FAIL: A7.2 'More actions' overflow button not found in top bar (anchor y=$A7_TOP_Y)" >&2; exit 1; }
 # shellcheck disable=SC2086
-adb -s "$PHONE" shell input -d 0 tap $A7_OVERFLOW_XY
+adb -s "$PHONE" shell input -d 0 tap $A7_OVERFLOW_XY || { echo "FAIL: A7.2 'More actions' overflow tap (adb input) failed" >&2; exit 1; }
 sleep 1.0
-A7_PRESETS_XY="$(find_node_bounds "Presets" "any" "0" 2>/dev/null || true)"
-test -n "$A7_PRESETS_XY" || { echo "FAIL: A7.2 overflow opened but 'Presets' item not found in overflow menu" >&2; exit 1; }
-# shellcheck disable=SC2086
-adb -s "$PHONE" shell input -d 0 tap $A7_PRESETS_XY
-sleep 1.0
-A7_SHARE_XY="$(find_node_bounds "Share / Import Card" "any" "0")"
+# Overflow-menu "Presets" centre-tap (mirror burst_task_011a §4 pattern from
+# 4697efa): the menu item's text node is ~45px tall on SM-M366B inside its
+# ~135px clickable parent row (§4's global finder rejects such nodes at its
+# 48px minimum; here a one-shot global-finder lookup intermittently misses
+# the item as bounds vary with font scale/menu state and a single dump can
+# land mid-animation, which failed B3 at 963cbce). Locate the exact
+# "Presets" node with local sane bounds (fully on-screen, w>=24px, h>=20px;
+# global finder untouched), polling across dumps,
+# tap its centre (inside the clickable parent), and verify the Preset
+# Manager opened ("Share / Import Card" node appears) before the existing
+# Share-row assert/tap below. One retry re-opens the overflow, mirroring §4.
+A7_SZ="$(get_display0_size)"
+A7_SW="${A7_SZ%x*}"
+A7_SH="${A7_SZ#*x}"
+{ [ -n "$A7_SW" ] && [ -n "$A7_SH" ]; } || { echo "FAIL: A7.2 could not determine Display 0 size for Presets centre-tap (got '$A7_SZ')" >&2; exit 1; }
+A7_PRESETS_TAPPED=0
+for A7_PRESETS_ATTEMPT in 1 2; do
+  if python3 - "$PHONE" "$OUT_DIR/ui_dump.xml" "$A7_SW" "$A7_SH" "$A7_PRESETS_ATTEMPT" << 'PY'
+import re, subprocess, sys, time
+import xml.etree.ElementTree as ET
+
+
+phone, out_xml, sw, sh, attempt_s = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), sys.argv[5]
+stage = f"presets_entry_attempt{attempt_s}"
+
+
+def fail(s, detail):
+    print(f"FAIL: A7.2 center-tap stage={s}: {detail}", file=sys.stderr)
+    raise SystemExit(1)
+
+
+def dump_nodes(s):
+    for _ in range(3):
+        r = subprocess.run(
+            ["adb", "-s", phone, "shell",
+             "uiautomator dump /sdcard/kinetix_ui.xml >/dev/null 2>&1 && cat /sdcard/kinetix_ui.xml"],
+            capture_output=True, text=True,
+        )
+        if "<hierarchy" in r.stdout:
+            open(out_xml, "w", encoding="utf-8").write(r.stdout)
+            return list(ET.fromstring(r.stdout).iter("node"))
+        time.sleep(0.5)
+    fail(s, "uiautomator dump failed after 3 attempts")
+
+
+def parse_bounds(node):
+    m = re.match(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", node.attrib.get("bounds", ""))
+    if not m:
+        return None
+    return tuple(map(int, m.groups()))
+
+
+def exact_candidates(nodes, value):
+    # Local sane-bounds bypass (see shell comment): fully on-screen exact
+    # text/content-desc match, w>=24px (same as global finder), h>=20px,
+    # polled across dumps instead of a one-shot global-finder lookup.
+    candidates = []
+    seen = []
+    for node in nodes:
+        if (node.attrib.get("text") or "").strip() != value and (node.attrib.get("content-desc") or "").strip() != value:
+            continue
+        b = parse_bounds(node)
+        if b is None:
+            continue
+        x1, y1, x2, y2 = b
+        seen.append(node.attrib.get("bounds", ""))
+        if x1 >= 0 and x2 <= sw and y1 >= 0 and y2 <= sh and (x2 - x1) >= 24 and (y2 - y1) >= 20:
+            candidates.append((y1, x1, (x1 + x2) // 2, (y1 + y2) // 2, node.attrib.get("bounds", "")))
+    candidates.sort()
+    return candidates, seen
+
+
+found = None
+seen = []
+for _attempt in range(5):
+    nodes = dump_nodes(stage)
+    candidates, seen = exact_candidates(nodes, "Presets")
+    if candidates:
+        found = candidates[0]
+        break
+    if _attempt + 1 < 5:
+        time.sleep(1)
+if found is None:
+    fail(stage, f"no on-screen exact 'Presets' overflow-menu node (w>=24, h>=20, inside {sw}x{sh}) after 5 attempts; seen bounds={seen}")
+_, _, cx, cy, bounds = found
+subprocess.run(["adb", "-s", phone, "shell", "input", "-d", "0", "tap", str(cx), str(cy)],
+               capture_output=True, text=True)
+time.sleep(1)
+print(f"CENTER_TAP_STAGE_PASS({stage}): tapped 'Presets' center {cx},{cy} bounds={bounds}")
+
+
+seen_verify = []
+for _verify in range(5):
+    time.sleep(1)
+    nodes = dump_nodes(f"{stage}_verify")
+    candidates, seen_verify = exact_candidates(nodes, "Share / Import Card")
+    if candidates:
+        _y1, _x1, scx, scy, sbounds = candidates[0]
+        print(f"CENTER_TAP_STAGE_PASS({stage}_verify): Preset Manager opened, 'Share / Import Card' bounds={sbounds} center=({scx},{scy})")
+        raise SystemExit(0)
+fail(f"{stage}_verify", f"Preset Manager did not open after tapping 'Presets' bounds={bounds}: 'Share / Import Card' node not found within 5s; seen bounds={seen_verify}")
+PY
+  then
+    A7_PRESETS_TAPPED=1
+    break
+  fi
+  echo "INFO: A7.2 Presets overflow centre-tap attempt $A7_PRESETS_ATTEMPT failed (stage FAIL above); re-opening 'More actions' overflow and retrying once" >&2
+  if [ "$A7_PRESETS_ATTEMPT" -eq 1 ]; then
+    A7_OVERFLOW_XY="$(find_node_bounds "More actions" "any" "0" 2>/dev/null || true)"
+    test -n "$A7_OVERFLOW_XY" || { echo "FAIL: A7.2 retry could not re-locate 'More actions' overflow button" >&2; exit 1; }
+    # shellcheck disable=SC2086
+    adb -s "$PHONE" shell input -d 0 tap $A7_OVERFLOW_XY || { echo "FAIL: A7.2 retry 'More actions' overflow tap (adb input) failed" >&2; exit 1; }
+    sleep 1.0
+  fi
+done
+test "$A7_PRESETS_TAPPED" -eq 1 || { echo "FAIL: A7.2 'Presets' overflow item centre-tap failed after 2 attempts (Presets node not tappable or Preset Manager did not open; see stage FAILs above)" >&2; exit 1; }
+A7_SHARE_XY="$(find_node_bounds "Share / Import Card" "any" "0" 2>/dev/null || true)"
 test -n "$A7_SHARE_XY" || { echo "FAIL: A7.2 'Share / Import Card' button not found or clipped in portrait Preset Manager" >&2; exit 1; }
 # shellcheck disable=SC2086
-adb -s "$PHONE" shell input -d 0 tap $A7_SHARE_XY
+adb -s "$PHONE" shell input -d 0 tap $A7_SHARE_XY || { echo "FAIL: A7.2 'Share / Import Card' tap (adb input) failed" >&2; exit 1; }
 sleep 1.0
 A7_FG="$(adb -s "$PHONE" shell "dumpsys activity activities 2>/dev/null | grep -E 'mResumedActivity|topResumedActivity|ResumedActivity'" 2>/dev/null | tr -d '\r' || true)"
 printf '%s\n' "$A7_FG" | grep -q "$PKG" || { echo "FAIL: A7.2 tapping 'Share / Import Card' in portrait triggered system gesture / backgrounded $PKG" >&2; exit 1; }
@@ -1676,28 +2011,74 @@ echo "=== [Scenario C] Steady-Playback Telemetry Window ==="
 ffmpeg -y -stream_loop 4 -i "$V1_LOCAL" -c copy "$OUT_DIR/v1_long20.mp4" >/dev/null 2>&1
 adb -s "$PHONE" push "$OUT_DIR/v1_long20.mp4" "$MEDIA_DIR/v1_base.mp4" >/dev/null
 adb -s "$PHONE" shell am force-stop "$PKG"
+# Deterministic playback duration: wipe ONLY the persisted project store
+# (files/projects + files/wal) so the debug import below starts from the
+# empty creation project and creates a fresh V1 clip spanning the full
+# 20s fixture. Cumulative-burst failure evidence (last ui_dump.xml at
+# failure): timecode exactly 00:04.000, transport Play, v1_base pill
+# settled, restored V1+V2 tracks present. Cold-start restore applied
+# the persisted A/B project (4s V1 clip); rebindV1ClipForAsset bound()
+# preserves an existing clip's durationUs and never extends it to the
+# longer asset, so autoplay hit EOF at composition durationUs=4s and
+# the playback tick loop stopped (isPlaying=false) before the harness
+# could confirm "Pause"; a Play tap at EOF re-stops on the first frame.
+# Focused runs passed because no persisted clip existed to restore.
+# Everything else in app state (proxy cache, permissions, prefs) is
+# intentionally preserved; asserts below are unchanged.
+adb -s "$PHONE" shell "run-as $PKG rm -rf files/projects files/wal" || { echo "FAIL: Scenario C could not wipe persisted project store (run-as rm files/projects files/wal)" >&2; exit 1; }
 adb -s "$PHONE" logcat -c
 adb -s "$PHONE" shell am start -W -n "$ACTIVITY" \
   --es kinetix_import_path "$MEDIA_DIR/v1_base.mp4" \
   --ez kinetix_autoplay true >/dev/null
-sleep 2
+# Deterministic import readiness (Scenario A poll) instead of a fixed
+# sleep: the v1_base pill only publishes after the V1 rebind lands, at
+# which point the autoplay extra sets isPlaying=true. Waiting for
+# readiness removes the stale-dump Play-tap toggle race (a tap based on
+# a pre-autoplay "Play" dump landing after autoplay would pause).
+wait_for_v1_imported_display0 30
 # Deterministic playback engagement via UI dump (autoplay extra is
-# fire-and-forget): "Pause" content-desc => already playing; "Play" => tap.
-# Must complete BEFORE logcat -c so toggle recomposition is outside the
+# fire-and-forget): "Pause" content-desc => already playing; otherwise
+# tap "Play" from a fresh dump and re-poll, re-tapping on later
+# iterations so any toggle race recovers on the next pass. Must
+# complete BEFORE logcat -c so toggle recomposition is outside the
 # KinetixRecomp==0 window.
-if find_node_bounds "Pause" "any" "0" >/dev/null 2>&1; then
-  :
-elif C_PLAY_XY="$(find_node_bounds "Play" "any" "0" 2>/dev/null || true)" && [ -n "$C_PLAY_XY" ]; then
-  # shellcheck disable=SC2086
-  adb -s "$PHONE" shell input -d 0 tap $C_PLAY_XY
-else
-  echo "FAIL: Scenario C neither 'Pause' (playing) nor 'Play' transport node found" >&2; exit 1
-fi
-for _ in 1 2 3 4 5 6 7 8 9 10; do
+for _ in 1 2 3 4 5 6 7 8; do
   if find_node_bounds "Pause" "any" "0" >/dev/null 2>&1; then break; fi
+  if C_PLAY_XY="$(find_node_bounds "Play" "any" "0" 2>/dev/null || true)" && [ -n "$C_PLAY_XY" ]; then
+    # shellcheck disable=SC2086
+    adb -s "$PHONE" shell input -d 0 tap $C_PLAY_XY
+  fi
   sleep 0.5
 done
-find_node_bounds "Pause" "any" "0" >/dev/null 2>&1 || { echo "FAIL: Scenario C playback did not engage ('Pause' node never appeared)" >&2; exit 1; }
+find_node_bounds "Pause" "any" "0" >/dev/null 2>&1 || {
+  # Fail-closed diagnostics from the last dump + recent workflow/proxy logs.
+  python3 - "$OUT_DIR/ui_dump.xml" << 'PY'
+import re, sys, xml.etree.ElementTree as ET
+try:
+    tree = ET.parse(sys.argv[1])
+except Exception as exc:
+    print(f"Scenario C engagement diagnostics: ui_dump.xml unparsable ({exc})", file=sys.stderr)
+    sys.exit(0)
+transport, pill, timecode, tracks = [], [], "", []
+for node in tree.iter("node"):
+    txt = (node.attrib.get("text") or "").strip()
+    desc = (node.attrib.get("content-desc") or "").strip()
+    if desc in ("Play", "Pause"):
+        transport.append(f"{desc}@{node.attrib.get('bounds', '')}")
+    if "v1_base" in txt or "Procedural" in txt:
+        pill.append(txt[:60])
+    if re.fullmatch(r"\d{2}:\d{2}\.\d{3}", txt):
+        timecode = txt
+    if txt in ("V1", "V2", "A1"):
+        tracks.append(txt)
+print(
+    f"Scenario C engagement diagnostics: transport={transport} pill={pill[:2]} "
+    f"timecode={timecode!r} tracks={tracks}",
+    file=sys.stderr,
+)
+PY
+  adb -s "$PHONE" logcat -d -s KinetixWorkflow:V KinetixProxy:V 2>/dev/null | tail -n 50 >&2 || true
+  echo "FAIL: Scenario C playback did not engage ('Pause' node never appeared)" >&2; exit 1; }
 adb -s "$PHONE" logcat -c
 # 8s window (DECISION-P0INT-CLOSURE): stats post every 250ms, so the
 # first-to-last sample span is ~window-0.3s; at ~50 presents/s the span

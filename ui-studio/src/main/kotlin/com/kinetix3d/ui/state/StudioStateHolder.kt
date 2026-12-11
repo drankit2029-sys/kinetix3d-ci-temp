@@ -91,6 +91,7 @@ class StudioStateHolder(
     val showPrivacySheetState = mutableStateOf(false)
     val showStarterTemplatesState = mutableStateOf(false)
     val showPermissionsHubState = mutableStateOf(false)
+    val showOssLicensesState = mutableStateOf(false)
 
     // ---- Timeline range ----
     val inPointUsState = mutableLongStateOf(0L)

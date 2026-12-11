@@ -62,6 +62,7 @@ import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -171,6 +172,12 @@ internal fun StudioViewportContainer(
     val activeSourcePath = activeSourcePathProvider()
     val previewVisibleState = holder.previewVisibleState
     val previewBoundsState = holder.previewBoundsState
+    // Compose-phase read: overlays below must not be first composed while
+    // previewBounds is still Zero (container then measures 0x0 and their
+    // semantics nodes are poisoned/excluded from the a11y tree for good,
+    // even after the container is placed at its real size).
+    val previewBounds = previewBoundsState.value
+    val hasPreviewBounds = previewBounds.width > 0 && previewBounds.height > 0
     val previewFullscreen = holder.previewFullscreenState.value
     val viewportOverlayMode = holder.viewportOverlayModeState.value
     val viewerSplitEnabled = viewportOverlayMode == ViewportOverlayMode.VIEWER_SPLIT
@@ -268,7 +275,7 @@ internal fun StudioViewportContainer(
         }
         // Empty-canvas prompt / decode-error pill: non-blocking overlay
         // (no clickable modifier) above the dark preview surface.
-        if (mediaError != null) {
+        if (mediaError != null && hasPreviewBounds) {
             Column(
                 modifier =
                     Modifier
@@ -332,40 +339,53 @@ internal fun StudioViewportContainer(
                     }
                 }
             }
-        } else if (activeSourcePath == null && previewVisibleState.value) {
-            Column(
+        } else if (activeSourcePath == null && previewVisibleState.value && hasPreviewBounds) {
+            // Explicit-size merged wrapper: wrap-content card subtree under this
+            // custom-layout container never enters the a11y tree (dump shows only
+            // the explicit-size preview_viewport_rect sibling), so surface the card
+            // through a matchParentSize semantics node like that sibling.
+            Box(
                 modifier =
                     Modifier
-                        .align(Alignment.Center)
-                        .padding(16.dp)
-                        .background(ObsidianCard.copy(alpha = 0.85f), RoundedCornerShape(10.dp))
-                        .border(1.dp, ObsidianHairline, RoundedCornerShape(10.dp))
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                        .matchParentSize()
+                        .semantics(mergeDescendants = true) { contentDescription = "Import Media" },
             ) {
-                Text(
-                    text = "Import a video or photo to start editing",
-                    color = InkSecondary,
-                    fontSize = 12.sp,
-                )
-                Box(
+                Column(
                     modifier =
                         Modifier
-                            .defaultMinSize(minWidth = 44.dp, minHeight = 44.dp)
-                            .clip(RoundedCornerShape(999.dp))
-                            .background(KinetixCyan, RoundedCornerShape(999.dp))
-                            .clickable(role = Role.Button) { onRelinkMedia() }
-                            .padding(horizontal = 16.dp, vertical = 8.dp),
-                    contentAlignment = Alignment.Center,
+                            .align(Alignment.Center)
+                            .padding(16.dp)
+                            .background(ObsidianCard.copy(alpha = 0.85f), RoundedCornerShape(10.dp))
+                            .border(1.dp, ObsidianHairline, RoundedCornerShape(10.dp))
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Text(
-                        text = "Import Media",
-                        color = KinetixOnCyan,
+                        text = "Import a video or photo to start editing",
+                        color = InkSecondary,
                         fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
                     )
+                    Box(
+                        modifier =
+                            Modifier
+                                .defaultMinSize(minWidth = 44.dp, minHeight = 44.dp)
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(KinetixCyan, RoundedCornerShape(999.dp))
+                                .semantics(mergeDescendants = true) { contentDescription = "Import Media" }
+                                .testTag("empty_import_media_button")
+                                .clickable(role = Role.Button) { onRelinkMedia() }
+                                .padding(horizontal = 16.dp, vertical = 8.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = "Import Media",
+                            color = KinetixOnCyan,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                        )
+                    }
                 }
             }
         }

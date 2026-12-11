@@ -324,7 +324,7 @@ class ColorAndTimeKernels(
         GLES20.glUniform1f(GLES20.glGetUniformLocation(p, "uTime"), timeSeconds)
         GLES20.glUniform1i(GLES20.glGetUniformLocation(p, "uSlots"), slots)
         // bind history frames to texture units 1..
-        val historyCount = history.size.coerceAtMost(slots)
+        val historyCount = history.size.coerceAtMost(slots).coerceAtMost(MAX_HISTORY_UNITS)
         for (i in 0 until historyCount) {
             val unit = 1 + i
             GLES20.glActiveTexture(GLES20.GL_TEXTURE0 + unit)
@@ -568,7 +568,7 @@ class ColorAndTimeKernels(
     }
 
     companion object {
-        private const val MAX_HISTORY_UNITS = 32
+        internal const val MAX_HISTORY_UNITS = 15
 
         private const val COMMON = """precision highp float;
 in vec2 vUv;
@@ -792,15 +792,16 @@ void main(){
         private val HISTORY_SAMPLER_FN: String =
             buildString {
                 appendLine("vec4 sampleHistory(int idx, vec2 uv) {")
-                for (i in 0 until 32) {
+                for (i in 0 until MAX_HISTORY_UNITS) {
                     appendLine("  if (idx == $i) return texture(uHistory[$i], uv);")
                 }
                 appendLine("  return vec4(0.0);")
                 append("}")
             }
 
-        private val TIME_FX_FRAG = """#version 300 es
+        internal val TIME_FX_FRAG = """#version 300 es
 $COMMON
+precision highp sampler2D;
 uniform sampler2D uTexture;
 uniform int uMode;
 uniform float uShutterAngle;
@@ -809,15 +810,15 @@ uniform int uEchoCount;
 uniform float uTime;
 uniform int uSlots;
 uniform int uHistoryCount;
-uniform sampler2D uHistory[32];
+uniform sampler2D uHistory[$MAX_HISTORY_UNITS];
 $HISTORY_SAMPLER_FN
 void main(){
   vec4 cur = texture(uTexture, vUv);
-  int hist = clamp(uHistoryCount, 0, 32);
+  int hist = clamp(uHistoryCount, 0, $MAX_HISTORY_UNITS);
   if (uMode == 0) { // ECHO
     vec4 acc = cur; float total = 1.0;
     int n = clamp(uEchoCount, 1, hist + 1);
-    for (int i = 0; i < 32; i++){
+    for (int i = 0; i < $MAX_HISTORY_UNITS; i++){
       if (i >= n - 1) break;
       if (i < hist) { acc += sampleHistory(i, vUv); total += 1.0; }
     }
@@ -830,15 +831,15 @@ void main(){
     vec4 acc = cur; float total = 1.0;
     float shutter = clamp(uShutterAngle / 360.0, 0.0, 1.0);
     int n = clamp(int(ceil(shutter * float(max(hist, 1)))) + 1, 1, hist + 1);
-    for (int i = 0; i < 32; i++){
+    for (int i = 0; i < $MAX_HISTORY_UNITS; i++){
       if (i >= n - 1) break;
       if (i < hist) { acc += sampleHistory(i, vUv); total += 1.0; }
     }
     fragColor = acc / total;
     return;
   } else if (uMode == 3) { // STROBE
-    float step = max(uStepSeconds, 1e-4);
-    bool on = mod(floor(uTime / step), 2.0) < 0.5;
+    float stepSec = max(uStepSeconds, 1e-4);
+    bool on = mod(floor(uTime / stepSec), 2.0) < 0.5;
     fragColor = on ? cur : (hist > 0 ? texture(uHistory[0], vUv) : vec4(0.0, 0.0, 0.0, cur.a));
     return;
   }

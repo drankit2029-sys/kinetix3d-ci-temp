@@ -1,31 +1,18 @@
-# Kinetix3D Studio release keep rules (Phase 6D R8).
-#
-# Covers the JNI surfaces (Filament, gltfio, KinetixAudioNative), kotlinx
-# serialization (generated $serializer + Companion.serializer() plus the
-# custom persistent collections serializers), Compose runtime/UI reflection,
-# and Media3/MediaCodec entry points.
+# Kinetix3D Studio release keep rules (TASK-011A — R8 Full Mode Hardened).
+# Module-specific rules live in:
+#   - core-model/src/main/resources/META-INF/proguard/core-model.pro
+#   - engine-media/consumer-rules.pro
+#   - engine-render/consumer-rules.pro
 
-# ---- Filament / gltfio JNI ----
--keep class com.google.android.filament.** { *; }
--keep class com.google.android.filament.utils.** { *; }
--keep class com.google.android.filament.gltfio.** { *; }
--keepclasseswithmembernames,includedescriptorclasses class com.google.android.filament.** {
-    native <methods>;
-}
-
-# ---- Kinetix audio native (Rust cpal/AAudio bridge) ----
--keep class com.kinetix3d.media.KinetixAudioNative { *; }
--keepclasseswithmembernames,includedescriptorclasses class com.kinetix3d.media.KinetixAudioNative {
-    native <methods>;
-}
-
-# ---- kotlinx.serialization ----
--keepattributes *Annotation*, InnerClasses, Signature, RuntimeVisibleAnnotations
+# ---- Kotlin / Serialization Metadata ----
+-keepattributes *Annotation*, InnerClasses, Signature, EnclosingMethod, RuntimeVisibleAnnotations
 -dontnote kotlinx.serialization.**
--keepclassmembers class kotlinx.serialization.json.** {
+
+# ---- kotlinx.serialization (ProtoBuf ONLY — no JSON dependency) ----
+-keepclassmembers class kotlinx.serialization.protobuf.** {
     *** Companion;
 }
--keepclasseswithmembers class kotlinx.serialization.json.** {
+-keepclasseswithmembers class kotlinx.serialization.protobuf.** {
     kotlinx.serialization.KSerializer serializer(...);
 }
 -keep,includedescriptorclasses class com.kinetix3d.**$$serializer { *; }
@@ -35,33 +22,19 @@
 -keepclasseswithmembers class com.kinetix3d.** {
     kotlinx.serialization.KSerializer serializer(...);
 }
-# Persistent collection serializers referenced from @Serializable annotations.
--keep class com.kinetix3d.model.PersistentMapSerializer { *; }
--keep class com.kinetix3d.model.PersistentListSerializer { *; }
--keep class com.kinetix3d.model.PersistentSetSerializer { *; }
 
-# ---- Compose runtime / UI ----
--keep class androidx.compose.runtime.** { *; }
--keep class androidx.compose.ui.platform.** { *; }
--dontwarn androidx.compose.**
-# Compose lambdas are invoked reflectively by the runtime slot table.
--keepclassmembers class androidx.compose.runtime.** {
-    <methods>;
+# App/UI enum valueOf/values lookups (core-model serializers, VideoMime, and @KinetixPlugin
+# are owned solely by core-model/src/main/resources/META-INF/proguard/core-model.pro)
+-keepclassmembers enum com.kinetix3d.** {
+    public static **[] values();
+    public static ** valueOf(java.lang.String);
 }
+-keep enum com.kinetix3d.ui.ExportFormat { *; }
+-keep enum com.kinetix3d.ui.RateControlMode { *; }
 
-# ---- Media3 / MediaCodec ----
--keep class androidx.media3.** { *; }
--dontwarn androidx.media3.**
--keep class android.media.MediaCodec { *; }
--keep class android.media.MediaExtractor { *; }
--keep class android.media.MediaMuxer { *; }
--keep class android.media.MediaMetadataRetriever { *; }
--keepclassmembers class * {
-    @android.media.MediaCodec$* <methods>;
-}
-
-# ---- App entry points reached from the OS ----
+# ---- App OS Entry Points & FileProvider ----
 -keep class com.kinetix3d.studio.MainActivity { *; }
 -keep class com.kinetix3d.studio.ExportForegroundService { *; }
 -keep class com.kinetix3d.studio.KinetixApplication { *; }
 -keep class com.kinetix3d.studio.ProxyPreemptionController { *; }
+-keep class androidx.core.content.FileProvider { *; }

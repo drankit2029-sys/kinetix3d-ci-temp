@@ -12,7 +12,7 @@ layout(std140) uniform PolygonData {
   // xy = p0, zw = p1
   vec4 uSegments[MAX_SEGMENTS];
   // x = featherStart, y = featherEnd, z = isLine(flag), w = unused
-  vec4 uFeather[MAX_SEGMENTS];
+  vec4 uSegmentFeathers[MAX_SEGMENTS];
 };
 
 uniform int uSegmentCount;
@@ -74,7 +74,7 @@ float sdPolygon(vec2 p, int start, int count, out float featherAtClosest) {
     }
   }
   float signedDist = inside ? -minD : minD;
-  vec4 f = uFeather[bestIdx];
+  vec4 f = uSegmentFeathers[bestIdx];
   featherAtClosest = mix(f.x, f.y, clamp(bestT, 0.0, 1.0));
   return signedDist;
 }
@@ -160,6 +160,8 @@ void main() {
 """
 
     const val CURVE_DEFORM_VERT = """#version 300 es
+precision highp float;
+precision highp sampler2D;
 layout(location = 0) in vec2 aPos;
 layout(location = 1) in vec2 aUv;
 uniform sampler2D uArcLut;
@@ -184,7 +186,7 @@ void main() {
   vUv = aUv;
   float t = clamp(aUv.x, 0.0, 1.0);
   vec4 p = lutLerp(t, 0); // pos.xy
-  vec4 tan = lutLerp(t, 1); // tangent.xy
+  vec4 tangent = lutLerp(t, 1); // tangent.xy
   vec4 nrm = lutLerp(t, 2); // normal.xy
   // aPos.y is the across-path offset in normalized units; aPos.x is along-path (0..1)
   vec2 flatPos = aPos;

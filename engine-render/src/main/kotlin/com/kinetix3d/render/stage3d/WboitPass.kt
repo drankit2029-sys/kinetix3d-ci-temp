@@ -209,15 +209,16 @@ void main() {
 """
 
         const val FRAGMENT_SHADER: String = """#version 300 es
-precision mediump float;
+precision highp float;
+precision highp sampler2D;
 in vec2 vUv;
 uniform sampler2D uAccum;
 uniform sampler2D uRevealage;
 out vec4 fragColor;
 void main() {
   vec4 accum = texture(uAccum, vUv);
-  float revealage = texture(uRevealage, vUv).r;
-  vec3 color = accum.rgb / max(accum.a, 1e-5);
+  float revealage = clamp(texture(uRevealage, vUv).r, 0.0, 1.0);
+  vec3 color = accum.rgb / max(accum.a, 1e-4);
   fragColor = vec4(color, 1.0 - revealage);
 }
 """

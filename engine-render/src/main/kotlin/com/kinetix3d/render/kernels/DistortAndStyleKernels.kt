@@ -468,7 +468,7 @@ void main(){
 """
 
         // ---- copy-background ----
-        private const val COPY_BACKGROUND_FRAG = """#version 300 es
+        internal const val COPY_BACKGROUND_FRAG = """#version 300 es
 $COMMON
 uniform sampler2D uCurrent;
 uniform sampler2D uUnderlying;
@@ -482,18 +482,17 @@ void main(){
   vec4 cur = unpremul(texture(uCurrent, vUv));
   vec2 uv = vUv;
   if (uLiquid == 1) {
-    // liquid refraction using current alpha as a surface; ior refract
+    // liquid refraction using current alpha as a surface; ior refraction
     vec2 centered = vUv - 0.5;
     float h = cur.a;
     vec2 normal = vec2(dFdx(h), dFdy(h));
     float ior = max(uIor, 1.0);
-    vec2 refract = normal * (1.0 / ior - 1.0);
-    uv = vUv + refract * 0.1;
+    vec2 refractOffset = normal * (1.0 / ior - 1.0);
+    uv = vUv + refractOffset * 0.1;
     // fresnel rim
     float fres = pow(1.0 - clamp(length(centered) * 2.0, 0.0, 1.0), 3.0) * uFresnel;
     vec3 base = unpremul(texture(uUnderlying, clamp(uv, 0.0, 1.0))).rgb;
     vec3 outRgb = mix(base, vec3(1.0), fres);
-    fragColor = premul(outRgb * (1.0 - uTint * 0.0) + vec3(uTint) * 0.0, max(cur.a, 0.0));
     // recombine with current coverage
     float outA = cur.a;
     fragColor = vec4(outRgb * outA, outA);

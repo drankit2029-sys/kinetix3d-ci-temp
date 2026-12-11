@@ -237,7 +237,8 @@ class PbrLightRig(
                             size,
                             0,
                         )
-                    tex.setImage(engine, level, face, 0, 0, size, size, 1, descriptor)
+                    val (xOffset, yOffset, zOffset) = cubemapFaceOffset(face)
+                    tex.setImage(engine, level, xOffset, yOffset, zOffset, size, size, 1, descriptor)
                 }
             }
             tex
@@ -304,6 +305,8 @@ class PbrLightRig(
     }
 
     companion object {
+        internal fun cubemapFaceOffset(face: Int): Triple<Int, Int, Int> = Triple(0, 0, face)
+
         /** Lux scale applied to the unit IBL multiplier (matches build()). */
         const val IBL_LUX_SCALE: Float = 30_000f
 

@@ -1,0 +1,90 @@
+Kinetix3D Studio — Third-Party Open Source Notices
+====================================================
+
+This application includes third-party open source software. The notices and
+license summaries below are provided in accordance with the respective
+Apache License, Version 2.0, and MIT License terms. Full license texts are
+available from the upstream projects listed below. Kinetix3D Studio itself is
+distributed under its own separate terms.
+
+------------------------------------------------------------------------
+Google Filament 1.80.1 (filament-android, gltfio-android,
+filament-utils-android)
+------------------------------------------------------------------------
+Copyright The Filament Authors. Licensed under the Apache License, Version 2.0.
+Upstream: https://github.com/google/filament
+Apache License: https://www.apache.org/licenses/LICENSE-2.0
+
+------------------------------------------------------------------------
+AndroidX & Jetpack Compose
+(core-ktx, lifecycle-*, activity-compose, compose-ui, compose-material3,
+material3-window-size-class, material-icons-core, sqlite-framework,
+media3-extractor)
+------------------------------------------------------------------------
+Copyright The Android Open Source Project. Licensed under the Apache
+License, Version 2.0.
+Upstream: https://developer.android.com/jetpack/androidx
+Apache License: https://www.apache.org/licenses/LICENSE-2.0
+
+Note: androidx.media3 (Media3) extractor components are included under the
+Apache License, Version 2.0, as listed above.
+
+------------------------------------------------------------------------
+Kotlin Standard Library & kotlinx.* (kotlinx-coroutines,
+kotlinx-collections-immutable, kotlinx-serialization-protobuf)
+------------------------------------------------------------------------
+Copyright JetBrains s.r.o. and contributors. Licensed under the Apache
+License, Version 2.0.
+Upstream: https://kotlinlang.org
+Apache License: https://www.apache.org/licenses/LICENSE-2.0
+
+------------------------------------------------------------------------
+Rust Audio DSP Crates (engine-media/rust/Cargo.lock)
+------------------------------------------------------------------------
+The Rust native audio core (libkinetix_audio.so) builds on the following
+crates, each licensed under the MIT License and/or the Apache License,
+Version 2.0 (MIT / Apache-2.0):
+
+  jni 0.22.4
+  jni-sys (jni-sys-macros 0.4.1)
+  jni-macros
+  thiserror 2.0.21
+  log
+  bytes
+  memchr
+  combine
+  cfg-if
+  simdutf8
+  simd_cesu8
+  walkdir
+  semver
+  same-file
+  rustc_version
+
+Upstream: https://crates.io
+License texts: MIT License (https://opensource.org/licenses/MIT) and
+Apache License, Version 2.0 (https://www.apache.org/licenses/LICENSE-2.0).
+
+------------------------------------------------------------------------
+Kinetix3D Built-in GLSL Recipes (BuiltinGlslRecipes.kt)
+------------------------------------------------------------------------
+Copyright Kinetix3D Studio contributors. Licensed under the MIT License.
+These built-in GLSL ES shader recipes ship with Kinetix3D Studio under the
+MIT License.
+
+------------------------------------------------------------------------
+License summaries
+------------------------------------------------------------------------
+Apache License, Version 2.0: Licensed under the Apache License, Version 2.0;
+you may not use the covered components except in compliance with that
+license. Unless required by applicable law or agreed to in writing, software
+distributed under the Apache License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the Apache License for the specific language governing permissions and
+limitations under the license.
+
+MIT License: Permission is hereby granted, free of charge, to any person
+obtaining a copy of the covered software to deal in it without restriction,
+subject to including the copyright notice and this permission notice in all
+copies or substantial portions of the software. THE SOFTWARE IS PROVIDED
+"AS IS", WITHOUT WARRANTY OF ANY KIND, express or implied.

@@ -86,7 +86,10 @@ object ProxyDecisionPolicy {
         return Regex(".*_(540|544|720|960|1280)p_\\d+fps\\.mp4$", RegexOption.IGNORE_CASE).matches(name)
     }
 
-    fun assertNotProxyPath(path: String, role: String = "source") {
+    fun assertNotProxyPath(
+        path: String,
+        role: String = "source",
+    ) {
         require(!isProxyPath(path)) { "Export $role cannot use proxy file: $path" }
     }
 }

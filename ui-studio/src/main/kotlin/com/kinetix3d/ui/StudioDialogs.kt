@@ -49,6 +49,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -69,11 +70,13 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.layout
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -144,9 +147,11 @@ import com.kinetix3d.ui.theme.StudioIcons
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.persistentMapOf
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Locale
 import kotlin.math.roundToInt
@@ -3062,7 +3067,10 @@ internal fun StudioDialogHost(
             onDismissRequest = { holder.showSettingsState.value = false },
             title = { Text("Project settings") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
                     Text(
                         "Resolution",
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -3073,6 +3081,7 @@ internal fun StudioDialogHost(
                             modifier =
                                 Modifier
                                     .fillMaxWidth()
+                                    .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
                                     .selectable(
                                         selected = settings.width == width && settings.height == height,
                                         onClick = { timeline.applySettings(width, height, settings.fps) },
@@ -3097,6 +3106,7 @@ internal fun StudioDialogHost(
                             modifier =
                                 Modifier
                                     .fillMaxWidth()
+                                    .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
                                     .selectable(
                                         selected = settings.fps == fps,
                                         onClick = { timeline.applySettings(settings.width, settings.height, fps) },
@@ -3122,6 +3132,7 @@ internal fun StudioDialogHost(
                             modifier =
                                 Modifier
                                     .fillMaxWidth()
+                                    .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
                                     .selectable(
                                         selected =
                                             export.exportWidthState.intValue == width &&
@@ -3170,6 +3181,7 @@ internal fun StudioDialogHost(
                             modifier =
                                 Modifier
                                     .fillMaxWidth()
+                                    .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
                                     .selectable(
                                         selected = export.exportBitRateState.intValue == rate,
                                         onClick = { export.exportBitRateState.intValue = rate },
@@ -3189,7 +3201,7 @@ internal fun StudioDialogHost(
                         modifier =
                             Modifier
                                 .fillMaxWidth()
-                                .defaultMinSize(minHeight = 44.dp),
+                                .defaultMinSize(minHeight = 48.dp),
                         colors =
                             ButtonDefaults.buttonColors(
                                 containerColor = ObsidianCard,
@@ -3199,11 +3211,14 @@ internal fun StudioDialogHost(
                         Text("Share Diagnostics")
                     }
                     Button(
-                        onClick = { holder.showPrivacySheetState.value = true },
+                        onClick = {
+                            holder.showSettingsState.value = false
+                            holder.showPrivacySheetState.value = true
+                        },
                         modifier =
                             Modifier
                                 .fillMaxWidth()
-                                .defaultMinSize(minHeight = 44.dp),
+                                .defaultMinSize(minHeight = 48.dp),
                         colors =
                             ButtonDefaults.buttonColors(
                                 containerColor = ObsidianCard,
@@ -3230,10 +3245,78 @@ internal fun StudioDialogHost(
                     ) {
                         Text("Permissions & Restrictions")
                     }
+                    Button(
+                        onClick = {
+                            holder.showSettingsState.value = false
+                            holder.showOssLicensesState.value = true
+                        },
+                        modifier =
+                            Modifier
+                                .fillMaxWidth()
+                                .defaultMinSize(minHeight = 48.dp),
+                        colors =
+                            ButtonDefaults.buttonColors(
+                                containerColor = ObsidianCard,
+                                contentColor = KinetixCyan,
+                            ),
+                    ) {
+                        Text("Open Source Licenses")
+                    }
                 }
             },
             confirmButton = {
-                TextButton(onClick = { holder.showSettingsState.value = false }) {
+                TextButton(
+                    onClick = { holder.showSettingsState.value = false },
+                    modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp),
+                ) {
+                    Text("Done")
+                }
+            },
+        )
+    }
+    if (holder.showOssLicensesState.value) {
+        val ossContext = LocalContext.current
+        var noticesText by remember { mutableStateOf<String?>(null) }
+        LaunchedEffect(ossContext) {
+            noticesText =
+                runCatching {
+                    withContext(Dispatchers.IO) {
+                        ossContext.assets
+                            .open("OSS_NOTICES.txt")
+                            .bufferedReader()
+                            .use { it.readText() }
+                    }
+                }.getOrElse { "Unable to load open source license notices." }
+        }
+        val maxBodyHeight = (LocalConfiguration.current.screenHeightDp.dp * 0.50f).coerceIn(160.dp, 320.dp)
+        ObsidianDialog(
+            onDismissRequest = { holder.showOssLicensesState.value = false },
+            title = { Text("Open Source Licenses") },
+            text = {
+                Column(
+                    modifier =
+                        Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = maxBodyHeight)
+                            .verticalScroll(rememberScrollState()),
+                ) {
+                    if (noticesText == null) {
+                        Text("Loading open source licenses...")
+                    } else {
+                        Text(
+                            noticesText!!,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.sp,
+                            lineHeight = 16.sp,
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = { holder.showOssLicensesState.value = false },
+                    modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp),
+                ) {
                     Text("Done")
                 }
             },
@@ -3512,10 +3595,15 @@ internal fun StudioOverlaySheets(
     // TASK-P0D §3.5: same snapshot-flush dispatchExport pipeline as Tab 2 quick export;
     // sheet stays open across Running -> Success (completion card), dismiss guarded inside.
     val exportSheetContext = LocalContext.current
-    val exportAvailableBytes =
-        remember(exportSheetContext) {
-            runCatching { android.os.StatFs(exportSheetContext.cacheDir.path).availableBytes }
-                .getOrDefault(Long.MAX_VALUE)
+    val exportAvailableBytes by
+        produceState<Long?>(initialValue = null, exportSheetContext, export.showExportSheetState.value) {
+            if (export.showExportSheetState.value) {
+                value =
+                    withContext(Dispatchers.IO) {
+                        runCatching { android.os.StatFs(exportSheetContext.cacheDir.path).availableBytes }
+                            .getOrDefault(Long.MAX_VALUE)
+                    }
+            }
         }
     val compForExport = timeline.demoState.activeComposition()
     ExportStudioSheet(
@@ -3548,7 +3636,7 @@ internal fun StudioOverlaySheets(
                 export.exportWidthState.intValue,
                 export.exportHeightState.intValue,
             ),
-        availableBytes = exportAvailableBytes,
+        availableBytes = exportAvailableBytes ?: Long.MAX_VALUE,
     )
 
     // Phase 6D: live GLSL editor sheet.
@@ -3800,6 +3888,7 @@ internal fun StudioDebugAutomationEffect(
             nodeGraph.showPresetManagerState.value = false
             holder.showShortcutsState.value = false
             holder.showSettingsState.value = false
+            holder.showOssLicensesState.value = false
             holder.showProjectsState.value = false
             holder.showMediaState.value = false
             holder.showMarkersState.value = false
@@ -4035,6 +4124,7 @@ internal fun Modifier.studioKeyboardShortcuts(
                 holder.showStarterTemplatesState.value ||
                 // TASK-008C: permissions hub + permission guide overlay
                 holder.showPermissionsHubState.value ||
+                holder.showOssLicensesState.value ||
                 permissionGuideVisible()
         if (isTextInputFocused || hasModalDialog) {
             return@onPreviewKeyEvent false

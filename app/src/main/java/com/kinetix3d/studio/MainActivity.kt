@@ -40,6 +40,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import com.kinetix3d.platform.ops.DiagnosticReportBuilder
 import com.kinetix3d.platform.project.ProjectCatalog
 import com.kinetix3d.platform.project.ProjectStore
+import com.kinetix3d.platform.wal.AndroidWalJournal
 import com.kinetix3d.ui.DebugAutomationConfig
 import com.kinetix3d.ui.ExportRequest
 import com.kinetix3d.ui.KinetixStudioApp
@@ -129,11 +130,19 @@ class MainActivity : ComponentActivity() {
             val context = LocalContext.current
             val ioScope = rememberCoroutineScope()
             var activeProjectId by rememberSaveable { mutableStateOf("demo") }
-            val projectStore =
-                remember(activeProjectId) {
-                    ProjectStore.create(context.applicationContext, activeProjectId)
+            val projectsDir =
+                remember(context) {
+                    File(File(context.applicationInfo.dataDir, "files"), "projects")
                 }
-            val catalog = remember { ProjectCatalog(File(context.filesDir, "projects")) }
+            val projectStore =
+                remember(projectsDir, activeProjectId) {
+                    ProjectStore(
+                        directory = projectsDir,
+                        wal = AndroidWalJournal(context.applicationContext, activeProjectId),
+                        projectId = activeProjectId,
+                    )
+                }
+            val catalog = remember(projectsDir) { ProjectCatalog(projectsDir) }
             // ProjectCatalog list/create I/O never runs on the main thread.
             var projects by remember { mutableStateOf(emptyList<com.kinetix3d.platform.project.ProjectSummary>()) }
             LaunchedEffect(catalog) {
@@ -144,7 +153,28 @@ class MainActivity : ComponentActivity() {
             // start path consumes and nulls it first (no double start).
             val activity = this@MainActivity
             val lifecycle = this@MainActivity.lifecycle
-            val permissionPrefs = remember { context.getSharedPreferences("kinetix_perms", Context.MODE_PRIVATE) }
+            var requestedPermissions by remember { mutableStateOf<Set<String>>(emptySet()) }
+            var requestedPermissionsLoaded by remember { mutableStateOf(false) }
+
+            suspend fun ensureRequestedPermissionsLoaded(): Set<String> {
+                if (requestedPermissionsLoaded) return requestedPermissions
+                val loaded =
+                    withContext(Dispatchers.IO) {
+                        val prefs =
+                            context.applicationContext.getSharedPreferences("kinetix_perms", Context.MODE_PRIVATE)
+                        PermissionKind.entries
+                            .map(::requestedKey)
+                            .filter { prefs.getBoolean(it, false) }
+                            .toSet()
+                    }
+                val merged = requestedPermissions + loaded
+                requestedPermissions = merged
+                requestedPermissionsLoaded = true
+                return merged
+            }
+            LaunchedEffect(Unit) {
+                ensureRequestedPermissionsLoaded()
+            }
             val permissionSnapshotState = remember { mutableStateOf(readPermissionSnapshot(context)) }
             val permissionGuideState = remember { mutableStateOf(PermissionGuideState.Hidden) }
             var pendingPermissionKind by remember { mutableStateOf<PermissionKind?>(null) }
@@ -154,7 +184,15 @@ class MainActivity : ComponentActivity() {
                     val kind = pendingPermissionKind
                     pendingPermissionKind = null
                     if (kind != null) {
-                        permissionPrefs.edit().putBoolean(requestedKey(kind), true).apply()
+                        val key = requestedKey(kind)
+                        requestedPermissions = requestedPermissions + key
+                        ioScope.launch(Dispatchers.IO) {
+                            context.applicationContext
+                                .getSharedPreferences("kinetix_perms", Context.MODE_PRIVATE)
+                                .edit()
+                                .putBoolean(key, true)
+                                .apply()
+                        }
                         permissionSnapshotState.value = readPermissionSnapshot(context)
                         if (granted) {
                             permissionGuideState.value = PermissionGuideState.Hidden
@@ -223,22 +261,29 @@ class MainActivity : ComponentActivity() {
                         ExportForegroundService.start(context, request)
                     } else {
                         pendingExportRequest = request
-                        val stage =
-                            PermissionFlowController.decide(
-                                granted = false,
-                                hasRequestedBefore = permissionPrefs.getBoolean(requestedKey(missing), false),
-                                shouldShowRationale =
-                                    ActivityCompat.shouldShowRequestPermissionRationale(
-                                        activity,
-                                        manifestPermission(missing),
-                                    ),
-                            )
-                        permissionGuideState.value =
-                            PermissionGuideState(
-                                kind = missing,
-                                stage = stage,
-                                hasPendingExport = true,
-                            )
+                        val showGuide: (Set<String>) -> Unit = { reqSet ->
+                            val stage =
+                                PermissionFlowController.decide(
+                                    granted = false,
+                                    hasRequestedBefore = requestedKey(missing) in reqSet,
+                                    shouldShowRationale =
+                                        ActivityCompat.shouldShowRequestPermissionRationale(
+                                            activity,
+                                            manifestPermission(missing),
+                                        ),
+                                )
+                            permissionGuideState.value =
+                                PermissionGuideState(
+                                    kind = missing,
+                                    stage = stage,
+                                    hasPendingExport = true,
+                                )
+                        }
+                        if (requestedPermissionsLoaded) {
+                            showGuide(requestedPermissions)
+                        } else {
+                            ioScope.launch { showGuide(ensureRequestedPermissionsLoaded()) }
+                        }
                     }
                 },
                 permissionGuideState = permissionGuideState,
@@ -258,14 +303,20 @@ class MainActivity : ComponentActivity() {
                     }
                 },
                 onRequestPermission = { kind ->
-                    if (permissionPrefs.getBoolean(requestedKey(kind), false) &&
-                        !ActivityCompat.shouldShowRequestPermissionRationale(activity, manifestPermission(kind))
-                    ) {
-                        // Permanently denied: recover through App Settings.
-                        openAppSettings(context)
+                    val dispatchRequest: (Set<String>) -> Unit = { reqSet ->
+                        if (requestedKey(kind) in reqSet &&
+                            !ActivityCompat.shouldShowRequestPermissionRationale(activity, manifestPermission(kind))
+                        ) {
+                            openAppSettings(context)
+                        } else {
+                            pendingPermissionKind = kind
+                            permissionLauncher.launch(manifestPermission(kind))
+                        }
+                    }
+                    if (requestedPermissionsLoaded) {
+                        dispatchRequest(requestedPermissions)
                     } else {
-                        pendingPermissionKind = kind
-                        permissionLauncher.launch(manifestPermission(kind))
+                        ioScope.launch { dispatchRequest(ensureRequestedPermissionsLoaded()) }
                     }
                 },
                 onCancelExport = { ExportForegroundService.cancel(context) },

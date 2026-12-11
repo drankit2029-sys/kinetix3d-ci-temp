@@ -52,20 +52,24 @@ object MediaImportProbe {
             val width = if (f.containsKey(MediaFormat.KEY_WIDTH)) f.getInteger(MediaFormat.KEY_WIDTH) else 0
             val height = if (f.containsKey(MediaFormat.KEY_HEIGHT)) f.getInteger(MediaFormat.KEY_HEIGHT) else 0
             val rotation = if (f.containsKey(MediaFormat.KEY_ROTATION)) f.getInteger(MediaFormat.KEY_ROTATION) else 0
-            val rotationDegrees = when (rotation) {
-                90, 180, 270 -> rotation
-                else -> 0
-            }
+            val rotationDegrees =
+                when (rotation) {
+                    90, 180, 270 -> rotation
+                    else -> 0
+                }
             val durationUs = if (f.containsKey(MediaFormat.KEY_DURATION)) f.getLong(MediaFormat.KEY_DURATION) else 0L
             val mime = f.getString(MediaFormat.KEY_MIME)
 
-            val declaredFps = runCatching {
-                if (f.containsKey(MediaFormat.KEY_FRAME_RATE)) {
-                    // may be int or float depending on muxer
-                    runCatching { f.getInteger(MediaFormat.KEY_FRAME_RATE).toDouble() }
-                        .getOrElse { f.getFloat(MediaFormat.KEY_FRAME_RATE).toDouble() }
-                } else 0.0
-            }.getOrDefault(0.0)
+            val declaredFps =
+                runCatching {
+                    if (f.containsKey(MediaFormat.KEY_FRAME_RATE)) {
+                        // may be int or float depending on muxer
+                        runCatching { f.getInteger(MediaFormat.KEY_FRAME_RATE).toDouble() }
+                            .getOrElse { f.getFloat(MediaFormat.KEY_FRAME_RATE).toDouble() }
+                    } else {
+                        0.0
+                    }
+                }.getOrDefault(0.0)
 
             val timestamps = ArrayList<Long>(60)
             var samples = 0
@@ -77,11 +81,12 @@ object MediaImportProbe {
                 samples++
             }
             val (measuredFps, isVfr) = classifyVfr(timestamps.sorted(), declaredFps)
-            val fps = when {
-                measuredFps > 0.0 -> measuredFps
-                declaredFps > 0.0 -> declaredFps
-                else -> 30.0
-            }
+            val fps =
+                when {
+                    measuredFps > 0.0 -> measuredFps
+                    declaredFps > 0.0 -> declaredFps
+                    else -> 30.0
+                }
 
             val colorStandard = mapColorStandard(f)
             val colorTransfer = mapColorTransfer(f)
@@ -108,7 +113,10 @@ object MediaImportProbe {
 
     fun classifyVfr(sortedTimestampsUs: List<Long>): Pair<Double, Boolean> = classifyVfr(sortedTimestampsUs, 0.0)
 
-    fun classifyVfr(sortedTimestampsUs: List<Long>, declaredFps: Double): Pair<Double, Boolean> {
+    fun classifyVfr(
+        sortedTimestampsUs: List<Long>,
+        declaredFps: Double,
+    ): Pair<Double, Boolean> {
         if (sortedTimestampsUs.size < 3) {
             val fps = if (declaredFps > 0.0) declaredFps else 0.0
             return fps to false
@@ -134,7 +142,12 @@ object MediaImportProbe {
     fun computeFastFingerprint(file: File): String {
         val digest = MessageDigest.getInstance("SHA-256")
         val len = file.length()
-        val buf8 = ByteBuffer.allocate(8).order(ByteOrder.BIG_ENDIAN).putLong(len).array()
+        val buf8 =
+            ByteBuffer
+                .allocate(8)
+                .order(ByteOrder.BIG_ENDIAN)
+                .putLong(len)
+                .array()
         digest.update(buf8)
         RandomAccessFile(file, "r").use { raf ->
             val headSize = minOf(64 * 1024L, len).toInt()

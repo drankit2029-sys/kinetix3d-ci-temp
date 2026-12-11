@@ -257,7 +257,7 @@ void main() {
 """
 
         const val FRAGMENT_SHADER: String = """#version 300 es
-precision mediump float;
+precision highp float;
 in vec4 vColor;
 out vec4 fragColor;
 void main() {
@@ -266,7 +266,7 @@ void main() {
 """
 
         const val WBOIT_FRAGMENT_SHADER: String = """#version 300 es
-precision mediump float;
+precision highp float;
 in vec4 vColor;
 layout(location = 0) out vec4 fragAccum;
 layout(location = 1) out vec4 fragRevealage;
