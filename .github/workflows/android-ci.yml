@@ -3,6 +3,7 @@ name: Android CI
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -46,15 +47,90 @@ jobs:
           # x86_64 runner: drives the NDK for all four ABIs (see engine-media/build.gradle.kts)
           cargo install cargo-ndk --locked
 
-      - name: Unit tests (JVM — model, evaluator, render planner & timeline)
-        run: ./gradlew :core-model:test :core-evaluator:test :engine-render:testDebugUnitTest :ui-studio:testDebugUnitTest --console=plain
+      # TASK-011A §4.1.1: shader validation + standalone ktlint tooling.
+      - name: Install glslang-tools & standalone ktlint-1.8.0
+        run: |
+          set -euxo pipefail
+          sudo apt-get update
+          sudo apt-get install -y glslang-tools
+          glslangValidator --version
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL -o "$HOME/.local/bin/ktlint" https://github.com/ktlint/ktlint/releases/download/1.8.0/ktlint
+          chmod +x "$HOME/.local/bin/ktlint"
+          export PATH="$HOME/.local/bin:$PATH"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          ktlint --version
+
+      # TASK-011A §4.1.2: Rust unit tests.
+      - name: Rust unit tests (cargo test)
+        run: cargo test --manifest-path engine-media/rust/Cargo.toml
+
+      # TASK-011A §4.1.3: full module JVM unit test suite.
+      - name: Unit tests (JVM — all modules)
+        run: ./gradlew :core-model:test :core-evaluator:test :core-platform-api:testDebugUnitTest :engine-media:testDebugUnitTest :engine-render:testDebugUnitTest :ui-studio:testDebugUnitTest :app:testDebugUnitTest --console=plain
+
+      # TASK-011A §4.1.4: static quality, shader & regression gates.
+      - name: Android Lint (lintDebug)
+        run: ./gradlew lintDebug --console=plain
+
+      - name: Standalone ktlint-1.8.0 (--relative, module source globs)
+        run: |
+          ktlint --relative \
+            "app/src/**/*.kt" \
+            "core-evaluator/src/**/*.kt" \
+            "core-model/src/**/*.kt" \
+            "core-platform-api/src/**/*.kt" \
+            "engine-media/src/**/*.kt" \
+            "engine-render/src/**/*.kt" \
+            "ui-studio/src/**/*.kt"
+
+      - name: Dead-wire audit (dead_wire_count == 0)
+        run: python3 scripts/audit_dead_wires.py
+
+      - name: GLSL ES 3.00 verification (glslangValidator required)
+        run: python3 scripts/verify_all_shaders_glslang.py --require-glslang
 
       - name: Assemble debug APK
         run: ./gradlew assembleDebug --console=plain
+
+      # TASK-011A §4.1.5: R8 release APK/AAB. Debug-sign opt-in only on
+      # non-tag builds; tagged releases must use real signing secrets
+      # (KINETIX_* env) and fail closed without them.
+      - name: Build release APK & AAB (R8; real signing required on tags)
+        env:
+          KINETIX_KEYSTORE_PATH: ${{ secrets.KINETIX_KEYSTORE_PATH }}
+          KINETIX_KEYSTORE_PASSWORD: ${{ secrets.KINETIX_KEYSTORE_PASSWORD }}
+          KINETIX_KEY_ALIAS: ${{ secrets.KINETIX_KEY_ALIAS }}
+          KINETIX_KEY_PASSWORD: ${{ secrets.KINETIX_KEY_PASSWORD }}
+        run: |
+          set -euxo pipefail
+          # Empty secret values must not shadow keystore.properties or the
+          # fail-closed signing logic in app/build.gradle.kts.
+          for v in KINETIX_KEYSTORE_PATH KINETIX_KEYSTORE_PASSWORD KINETIX_KEY_ALIAS KINETIX_KEY_PASSWORD; do
+            if [ -z "${!v:-}" ]; then unset "$v"; fi
+          done
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            ./gradlew :app:assembleRelease :app:bundleRelease --console=plain
+          else
+            ./gradlew :app:assembleRelease :app:bundleRelease -PkinetixAllowDebugSign=true --console=plain
+          fi
+
+      - name: Verify release APK & AAB compliance
+        run: python3 scripts/verify_release_aab.py
 
       - name: Upload debug-signed APK
         uses: actions/upload-artifact@v4
         with:
           name: kinetix3d-studio-debug-signed-apk
           path: app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 14
+
+      - name: Upload release APK, AAB & R8 mapping
+        uses: actions/upload-artifact@v4
+        with:
+          name: kinetix3d-studio-release-apk-aab-mapping
+          path: |
+            app/build/outputs/apk/release/app-release.apk
+            app/build/outputs/bundle/release/app-release.aab
+            app/build/outputs/mapping/release/mapping.txt
           retention-days: 14
