@@ -14,6 +14,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.SemanticsActions
@@ -74,6 +75,43 @@ class TimelineGestureAndPortraitUiTest {
 
     private fun boundsOf(tag: String) = composeRule.onNodeWithTag(tag).fetchSemanticsNode().boundsInRoot
 
+    /** Actual device px-per-dp (activity display density); never assume a fixed device density. */
+    private fun devicePxPerDp(): Float = composeRule.activity.resources.displayMetrics.density
+
+    /**
+     * Canvas height is exactly [trackCount] rows of the default 44.dp track
+     * height (TimelinePanel passes rulerHeight=0.dp to the static tracks
+     * layer), so px-per-dp derives from the laid-out canvas bounds themselves:
+     * heightPx / (44dp * trackCount). Cross-checked against the device density
+     * the harness now uses, so a wrong track count fails loudly here instead
+     * of silently injecting touches at twice the intended offset.
+     */
+    private fun canvasPxPerDp(
+        canvasBounds: Rect,
+        trackCount: Int,
+    ): Float {
+        val pxPerDp = canvasBounds.height / (44f * trackCount)
+        assertTrue("canvas height must be laid out before touch injection: $canvasBounds", pxPerDp > 0f)
+        assertTrue(
+            "canvas-derived pxPerDp $pxPerDp != device density ${devicePxPerDp()} (bounds=$canvasBounds)",
+            kotlin.math.abs(pxPerDp - devicePxPerDp()) < 0.05f,
+        )
+        return pxPerDp
+    }
+
+    /** Waits for idle + a non-empty canvas layout, then returns bounds fetched after that wait. */
+    private fun awaitCanvasBounds(): Rect {
+        composeRule.waitForIdle()
+        var bounds = boundsOf("timeline_tracks_canvas")
+        composeRule.waitUntil(timeoutMillis = 5_000) {
+            bounds = boundsOf("timeline_tracks_canvas")
+            bounds.width > 0f && bounds.height > 0f
+        }
+        composeRule.waitForIdle()
+        bounds = boundsOf("timeline_tracks_canvas")
+        return bounds
+    }
+
     @Composable
     private fun PanelHarness(
         project: TimelineProjectUi,
@@ -91,9 +129,15 @@ class TimelineGestureAndPortraitUiTest {
                 screenHeightDp = heightDp
                 this.fontScale = fontScale
             }
+        // Keep the ambient (device) density: forcing a fixed density makes a
+        // 384.dp panel request more px than a compact window offers (e.g.
+        // 384dp * 2.625 = 1008px on a 768px-wide compact-api36 AVD), pushing
+        // the timeline canvas' right edge outside the window so injected
+        // touches there never land. Only fontScale is overridden.
+        val ambientDensity = LocalDensity.current
         CompositionLocalProvider(
             LocalConfiguration provides config,
-            LocalDensity provides Density(2.625f, fontScale),
+            LocalDensity provides Density(ambientDensity.density, fontScale),
         ) {
             Box(
                 modifier =
@@ -168,10 +212,11 @@ class TimelineGestureAndPortraitUiTest {
             var selected by remember { mutableStateOf<String?>("clip-1") }
             PanelHarness(project, widthDp, heightDp, fontScale, selected, { selected = it })
         }
+        composeRule.waitForIdle()
         composeRule.onNodeWithTag("timeline_timecode_badge").assertIsDisplayed()
-        composeRule.onNodeWithTag("timeline_timecode_badge").assertHeightIsAtMost(36.dp)
+        composeRule.onNodeWithTag("timeline_timecode_badge").assertHeightIsAtMost(36.dp, devicePxPerDp())
         val badgeNode = composeRule.onNodeWithTag("timeline_timecode_badge").fetchSemanticsNode()
-        val containerRightPx = widthDp * 2.625f
+        val containerRightPx = widthDp * devicePxPerDp()
         assertTrue(
             "badge right ${badgeNode.boundsInRoot.right} > container $containerRightPx",
             badgeNode.boundsInRoot.right <= containerRightPx + 1f,
@@ -228,20 +273,33 @@ class TimelineGestureAndPortraitUiTest {
         }
         val canvas = composeRule.onNodeWithTag("timeline_tracks_canvas")
         canvas.assertIsDisplayed()
-        val canvasBounds = boundsOf("timeline_tracks_canvas")
-        // px per dp derived from panel density 2.625 used in harness.
-        val pxPerDp = 2.625f
-        val clipRightX = canvasBounds.left + 288f * pxPerDp
-        val centerY = 22f * pxPerDp
+        // Derive px-per-dp from the laid-out canvas (44.dp rows), not a
+        // hardcoded density: on compact-api36 the device density is 2.0, so a
+        // hardcoded 2.625 put the right-edge touch ~977px from the window's
+        // left edge on a 768px-wide window and the drag never reached the canvas.
+        var canvasBounds = awaitCanvasBounds()
+        // emptyProjectState() fixture has V1+A1, so the canvas is 2 track rows tall.
+        val trackCount = coordinator.demoState.activeComposition().tracks.size
+        var pxPerDp = canvasPxPerDp(canvasBounds, trackCount)
+        var centerY = 22f * pxPerDp
         // Tap clip center to select.
         canvas.performTouchInput {
             click(Offset(100f * pxPerDp, centerY))
         }
         composeRule.waitUntil(timeoutMillis = 5_000) { selectedState.value == "clip-1" }
 
+        // Selection recomposes the panel; re-fetch bounds after idle so the
+        // drag origin uses the final layout. Clip right edge is at the full
+        // 4s timeline width (4s * 72dp/s = 288dp from the canvas' left edge).
+        composeRule.waitForIdle()
+        canvasBounds = awaitCanvasBounds()
+        pxPerDp = canvasPxPerDp(canvasBounds, trackCount)
+        centerY = 22f * pxPerDp
+        val clipRightLocalX = 288f * pxPerDp
+
         // Right-edge drag: start 8dp outside the right edge, 20 steps left, 6dp each.
         canvas.performTouchInput {
-            down(Offset(clipRightX - canvasBounds.left + 8f * pxPerDp, centerY))
+            down(Offset(clipRightLocalX + 8f * pxPerDp, centerY))
             repeat(20) {
                 moveBy(Offset(-6f * pxPerDp, 0f))
                 advanceEventTime(16L)
@@ -259,6 +317,12 @@ class TimelineGestureAndPortraitUiTest {
         val firstMetric = metrics.first { it.first == "clip_trim" }
         assertEquals(0, firstMetric.second)
         assertEquals(1, firstMetric.third)
+
+        // Right trim recomposes with a shorter timeline; re-fetch bounds after idle.
+        composeRule.waitForIdle()
+        canvasBounds = awaitCanvasBounds()
+        pxPerDp = canvasPxPerDp(canvasBounds, trackCount)
+        centerY = 22f * pxPerDp
 
         // Left-edge drag: start 8dp inside left edge, 20 steps right, 6dp each.
         canvas.performTouchInput {
@@ -309,7 +373,9 @@ class TimelineGestureAndPortraitUiTest {
         }
         val canvas = composeRule.onNodeWithTag("timeline_tracks_canvas")
         canvas.assertIsDisplayed()
-        val pxPerDp = 2.625f
+        // Same bounds-derived px-per-dp as the trim test (44.dp rows x track count).
+        val pxPerDp =
+            canvasPxPerDp(awaitCanvasBounds(), coordinator.demoState.activeComposition().tracks.size)
         val centerY = 22f * pxPerDp
         // Clip1 center: clip spans 0..216dp (3s * 72dp/s); center 108dp.
         canvas.performTouchInput {
@@ -344,9 +410,12 @@ class TimelineGestureAndPortraitUiTest {
     }
 }
 
-private fun androidx.compose.ui.test.SemanticsNodeInteraction.assertHeightIsAtMost(max: androidx.compose.ui.unit.Dp) {
+private fun androidx.compose.ui.test.SemanticsNodeInteraction.assertHeightIsAtMost(
+    max: androidx.compose.ui.unit.Dp,
+    pxPerDp: Float,
+) {
     val node = fetchSemanticsNode()
-    val maxPx = max.value * 2.625f
+    val maxPx = max.value * pxPerDp
     assertTrue(
         "height ${node.boundsInRoot.height} > $maxPx",
         node.boundsInRoot.height <= maxPx + 1f,
