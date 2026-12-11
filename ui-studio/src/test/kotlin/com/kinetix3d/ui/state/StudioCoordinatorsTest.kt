@@ -360,4 +360,16 @@ class StudioCoordinatorsTest {
         val next = coordinator.advanceFrame(2_100_000_000L, audioPositionUs = null)
         assertTrue(next in 590_000..610_000, "next=$next")
     }
+
+    @Test
+    fun `audio master beyond duration clamps playhead to timeline end`() {
+        val playhead = mutableLongStateOf(0L)
+        val coordinator = PlaybackCoordinator(playhead, durationUs = 4_000_000L, frameRate = 30.0)
+        coordinator.play(0L)
+        // Audio keeps rendering silence past the 4s timeline end (loop off);
+        // the playhead must clamp to durationUs instead of running unbounded.
+        val pts = coordinator.advanceFrame(5_000_000_000L, audioPositionUs = 9_000_000L)
+        assertEquals(4_000_000L, pts)
+        assertEquals(4_000_000L, playhead.longValue)
+    }
 }

@@ -83,7 +83,11 @@ class PlaybackCoordinator(
         val nextPts =
             if (audioPositionUs != null) {
                 clock.seekTo(audioPositionUs, frameNanos)
-                audioPositionUs
+                // seekTo clamps the clock anchor, but the audio master keeps
+                // rendering silence past the timeline end; returning the raw
+                // audio position would push the playhead (and every ticket)
+                // unboundedly past durationUs with loop off.
+                audioPositionUs.coerceIn(0L, clock.durationUs)
             } else {
                 clock.framePtsUsAt(frameNanos)
             }
@@ -157,8 +161,11 @@ class PlaybackCoordinator(
         while (isPlaying()) {
             androidx.compose.runtime.withFrameNanos { frameNanos ->
                 val audio = audioPositionUs()
-                advanceFrame(frameNanos, audio)
-                if (audio == null && !clock.isPlaying) stop()
+                val nextPts = advanceFrame(frameNanos, audio)
+                // Audio-master EOF: the clamped playhead reaches durationUs
+                // while clock.isPlaying stays true (seekTo re-anchors), so
+                // stop on the playhead bound for both clock sources.
+                if ((audio == null && !clock.isPlaying) || nextPts >= clock.durationUs) stop()
             }
         }
     }
