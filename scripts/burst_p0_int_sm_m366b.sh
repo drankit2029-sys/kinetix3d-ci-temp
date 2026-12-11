@@ -1394,6 +1394,7 @@ if ! [[ "$GIF_PSS_BEFORE_KB" =~ ^[0-9]+$ ]] || [ "$GIF_PSS_BEFORE_KB" -le 0 ]; t
 fi
 GIF_PSS_PEAK_KB="$GIF_PSS_BEFORE_KB"
 run_gif_export_and_wait "warm" 180
+EXPORTED_GIF="$(adb -s "$PHONE" shell "ls -t /sdcard/Pictures/Kinetix3D/kinetix-export-*.gif /sdcard/Movies/Kinetix3D/kinetix-export-*.gif /sdcard/Download/kinetix-export-*.gif 2>/dev/null | head -n 1" | tr -d '\r')"
 test -n "$EXPORTED_GIF"
 adb -s "$PHONE" pull "$EXPORTED_GIF" "$OUT_DIR/exports/p0int_export.gif" >/dev/null
 adb -s "$PHONE" shell "rm -f '$EXPORTED_GIF'" || true
