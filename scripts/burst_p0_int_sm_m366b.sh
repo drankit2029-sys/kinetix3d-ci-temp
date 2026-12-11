@@ -636,46 +636,122 @@ tap_display0_ui() {
 }
 
 
-# Select the first video clip in TimelinePanel by locating the "V1" track header and tapping inside the V1 clip lane
+# Deterministic V1 import-readiness poll (Scenario A).
+# The kinetix_import_path debug import is asynchronous (StudioDebugAutomationEffect
+# -> MediaImportCoordinator.importMediaFile probe on Dispatchers.IO ->
+# selectAssetForPreview V1 rebind) with no readiness handshake to the harness.
+# A fixed sleep raced it on a busy/cold device: capture/tap landed while the
+# timeline was still empty (Import Media card up, "Procedural" preview pill, no
+# V1 clip), so the lane tap hit empty track area and no selected-clip action
+# row mounted. The preview pill only publishes the imported fixture name
+# ("v1_base ...") after the V1 rebind applyEdit has landed, so poll the a11y
+# tree for it (plus the V1 track header) instead of sleeping a fixed duration.
+# Assertions are unchanged: readiness must hold within the timeout or fail.
+wait_for_v1_imported_display0() {
+  local timeout_s="${1:-30}"
+  local xml="$OUT_DIR/ui_dump.xml"
+  local deadline=$(( $(date +%s) + timeout_s ))
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    if adb -s "$PHONE" shell "uiautomator dump /sdcard/kinetix_ui.xml >/dev/null 2>&1 && cat /sdcard/kinetix_ui.xml" > "$xml" 2>/dev/null && grep -q '<hierarchy' "$xml" 2>/dev/null; then
+      if python3 - "$xml" << 'PY'
+import sys, xml.etree.ElementTree as ET
+try:
+    tree = ET.parse(sys.argv[1])
+except Exception:
+    sys.exit(1)
+has_v1_header = False
+imported = False
+for node in tree.iter("node"):
+    txt = (node.attrib.get("text") or "").strip()
+    if txt == "V1":
+        has_v1_header = True
+    # Imported-source preview pill, e.g. "v1_base · 62 fps · PROXY"; the
+    # empty-timeline demo pill reads "Procedural · 0 fps · LIVE".
+    if "v1_base" in txt and "Procedural" not in txt:
+        imported = True
+sys.exit(0 if (has_v1_header and imported) else 1)
+PY
+      then
+        return 0
+      fi
+    fi
+    sleep 1
+  done
+  echo "FAIL: Timed out after ${timeout_s}s waiting for V1 import readiness (v1_base preview pill + V1 track header)" >&2
+  return 1
+}
+
+
+# Select the first video clip in TimelinePanel by locating the "V1" track header and tapping inside the V1 clip lane.
+# Timeline clips are Canvas-drawn (TimelineStaticTracksLayer) with no per-clip
+# a11y node, so the lane row is derived from the V1 track-header node (header
+# rows are trackHeight tall and share the clip lane's vertical center) and the
+# tap retries across the lane, re-dumping between attempts, until the
+# selected-clip action row mounts. The action-row assertion is unchanged.
 select_first_v1_clip_display0() {
   local xml="$OUT_DIR/ui_dump.xml"
-  local sz sw sh xy
+  local sz sw sh xy attempt
   if find_node_bounds "Delete" "any" "0" >/dev/null 2>&1 || find_node_bounds "Transform" "any" "0" >/dev/null 2>&1; then
     return 0
   fi
+  # Clip must actually be imported before tapping the lane (see poll above);
+  # tapping an empty lane only moves the playhead and mounts nothing.
+  wait_for_v1_imported_display0 30 || return 1
   sz="$(get_display0_size)"
   sw="${sz%x*}"
   sh="${sz#*x}"
-  # Refresh UI dump via find_node_bounds("V1") then tap inside the V1 clip lane to the right of the track header
-  find_node_bounds "V1" "any" "0" >/dev/null
-  xy="$(python3 - "$xml" "$sw" "$sh" << 'PY'
+  xy=""
+  for attempt in 1 2 3; do
+    # Refresh UI dump via find_node_bounds("V1") then tap inside the V1 clip lane to the right of the track header
+    find_node_bounds "V1" "any" "0" >/dev/null
+    xy="$(python3 - "$xml" "$sw" "$sh" "$attempt" << 'PY'
 import re, sys, xml.etree.ElementTree as ET
-xml_path, sw, sh = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+xml_path, sw, sh, attempt = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])
 tree = ET.parse(xml_path)
+v1_box = None
+lane_right = None
 for node in tree.iter("node"):
     txt = (node.attrib.get("text") or "").strip()
-    if txt != "V1":
+    if txt not in ("V1", "VIDEO"):
         continue
     m = re.match(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", node.attrib.get("bounds", ""))
     if not m:
         continue
     x1, y1, x2, y2 = map(int, m.groups())
-    cy = (y1 + y2) // 2
+    if txt == "V1" and v1_box is None:
+        v1_box = (x1, y1, x2, y2)
+    if txt == "VIDEO":
+        lane_right = max(lane_right or 0, x2)
+if v1_box is None:
+    sys.exit(1)
+x1, y1, x2, y2 = v1_box
+cy = (y1 + y2) // 2
+# Header column right edge: the VIDEO type label sits at its right edge;
+# fall back to the V1 badge right edge when it is not dumped.
+lane_start = lane_right if lane_right is not None else x2
+if attempt == 1:
     cx = min(sw - 40, x2 + max(120, (sw - x2) // 3))
-    if 0 < cx < sw and 0 < cy < sh:
-        print(f"{cx} {cy}")
-        sys.exit(0)
+elif attempt == 2:
+    cx = min(sw - 40, lane_start + max(120, (sw - lane_start) // 2))
+else:
+    cx = min(sw - 40, lane_start + max(120, (sw - lane_start) // 4))
+if 0 < cx < sw and 0 < cy < sh:
+    print(f"{cx} {cy}")
+    sys.exit(0)
 sys.exit(1)
 PY
 )"
-  test -n "$xy"
-  # shellcheck disable=SC2086
-  adb -s "$PHONE" shell input -d 0 tap $xy
-  sleep 0.6
-  if ! find_node_bounds "Delete" "any" "0" >/dev/null 2>&1 && ! find_node_bounds "Transform" "any" "0" >/dev/null 2>&1; then
-    echo "FAIL: Tapping V1 clip lane ($xy) did not mount TimelinePanel selected-clip action row" >&2
-    return 1
-  fi
+    test -n "$xy"
+    # shellcheck disable=SC2086
+    adb -s "$PHONE" shell input -d 0 tap $xy
+    sleep 1
+    if find_node_bounds "Delete" "any" "0" >/dev/null 2>&1 || find_node_bounds "Transform" "any" "0" >/dev/null 2>&1; then
+      return 0
+    fi
+    echo "INFO: V1 lane tap attempt $attempt ($xy) did not mount action row yet; re-dumping and retrying across the lane" >&2
+  done
+  echo "FAIL: Tapping V1 clip lane ($xy) did not mount TimelinePanel selected-clip action row" >&2
+  return 1
 }
 
 
@@ -743,7 +819,9 @@ adb -s "$PHONE" logcat -c
 adb -s "$PHONE" shell am start -W -n "$ACTIVITY" \
   --es kinetix_import_path "$MEDIA_DIR/v1_base.mp4" \
   --ez kinetix_autoload_test_fixture true >/dev/null
-sleep 3
+# Deterministic readiness instead of a fixed sleep: the async debug import must
+# land (v1_base pill + V1 header) before capture/selection (see poll above).
+wait_for_v1_imported_display0 30
 capture_display0_png "$OUT_DIR/shots/p0int_01_display0_portrait.png"
 
 
