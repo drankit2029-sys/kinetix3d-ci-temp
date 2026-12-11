@@ -535,6 +535,53 @@ capture_vd_png() {
 }
 
 
+# VD preview-readiness pixel check: the landscape VD capture latched a black
+# preview surface (transform frame only; header/timeline rendered) at capture
+# moment while earlier runs captured fine. Mean luma of the central preview
+# band (x 30-70%, y 20-40% of frame, inside the preview viewport in every
+# canonical VD geometry) < 8 is suspect-black (verified: latched landscape
+# band = 4.84 vs 39-130 for held good compact/foldable/tablet captures).
+# Retry the capture (dimension validation in capture_vd_png unchanged) after
+# a 1.5 s settle, up to 3 attempts; fail-closed if still suspect-black.
+vd_preview_mean_luma() {
+  local p="$1"
+  python3 - "$p" << 'PY'
+import sys
+from PIL import Image
+
+
+img = Image.open(sys.argv[1]).convert("RGB")
+w, h = img.size
+crop = img.crop((int(w * 0.30), int(h * 0.20), int(w * 0.70), int(h * 0.40)))
+px = list(crop.getdata())
+mean_luma = sum(0.299 * r + 0.587 * g + 0.114 * b for r, g, b in px) / len(px)
+print(f"{mean_luma:.2f}")
+PY
+}
+
+
+capture_vd_png_checked() {
+  local out="$1" attempt mean_luma=""
+  for attempt in 1 2 3; do
+    capture_vd_png "$out" || return 1
+    if ! mean_luma="$(vd_preview_mean_luma "$out" 2>/dev/null)" || ! [[ "$mean_luma" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+      echo "FAIL: VD preview luma check could not measure $out (attempt=$attempt/3)" >&2
+      return 1
+    fi
+    echo "INFO: VD preview check attempt=$attempt/3 mean_luma=$mean_luma file=$out"
+    if awk -v v="$mean_luma" 'BEGIN{exit !(v >= 8.0)}'; then
+      return 0
+    fi
+    echo "WARN: VD preview suspect-black (central band mean_luma=$mean_luma < 8) attempt=$attempt/3 file=$out" >&2
+    if [ "$attempt" -lt 3 ]; then
+      sleep 1.5
+    fi
+  done
+  echo "FAIL: VD preview still suspect-black after 3 attempts (mean_luma=${mean_luma:-unknown} < 8, attempts=3, file=$out)" >&2
+  return 1
+}
+
+
 # Deterministic VD readiness poller (A6): verify foreground Kinetix3D activity + render/viewport/sheet mount
 wait_for_vd_ready() {
   local label="$1"
@@ -862,7 +909,7 @@ for entry in \
   adb -s "$PHONE" shell am start --display "$VD_ID" -W -n "$ACTIVITY" \
     --es kinetix_import_path "$MEDIA_DIR/v1_base.mp4" >/dev/null
   wait_for_vd_ready "$tag" "" 15
-  capture_vd_png "$OUT_DIR/shots/p0int_ff_${tag}_workspace.png"
+  capture_vd_png_checked "$OUT_DIR/shots/p0int_ff_${tag}_workspace.png"
   if [ "$tag" = "foldable" ]; then
     adb -s "$PHONE" shell am force-stop "$PKG"
     adb -s "$PHONE" logcat -c
@@ -870,7 +917,7 @@ for entry in \
       --es kinetix_import_path "$MEDIA_DIR/v1_base.mp4" \
       --es kinetix_debug_fx "audio_mixer" >/dev/null
     wait_for_vd_ready "foldable_audio_mixer" "audio_mixer" 15
-    capture_vd_png "$OUT_DIR/shots/p0int_ff_foldable_audio_mixer.png"
+    capture_vd_png_checked "$OUT_DIR/shots/p0int_ff_foldable_audio_mixer.png"
   fi
   cleanup_vd
   if [ "$fscale" != "1.0" ]; then
@@ -1458,6 +1505,105 @@ adb -s "$PHONE" shell am start -W -n "$ACTIVITY" \
   --es kinetix_import_path "$MEDIA_DIR/v1_base.mp4" \
   --ez kinetix_open_stage3d true >/dev/null
 sleep 3
+# kinetix_open_stage3d alone does NOT open the Stage3D panel (verified: fresh
+# dump has 0 Stage3D matches; the plain editor is captured): the extra only
+# upserts the Stage3D/Particles nodes and shows the preview overlay. Proven
+# navigation: tap bottom-dock FX, tap the "3D Stage" FX-stack row to expand
+# it, then scroll the FX sheet so the STAGE 3D header + Import .glb /
+# Reset Camera / CAMERA cards are on-screen. Scroll swipes start on
+# non-slider anchors (Particles 3D row / Field of View label / card headers):
+# swipes starting on an inspector slider track are consumed by the slider
+# (verified: an 84%->58% swipe on the Transparency Mode track changed its
+# value instead of scrolling), so the mask-pattern swipe is only the fallback.
+B2_FX_XY="$(find_node_bounds "FX" "bottom" "0" 2>/dev/null || true)"
+test -n "$B2_FX_XY" || { echo "FAIL: B2_STAGE3D_NAV_FAIL stage=fx_dock (bottom-dock 'FX' not found on-screen)" >&2; exit 1; }
+# shellcheck disable=SC2086
+adb -s "$PHONE" shell input -d 0 tap $B2_FX_XY || { echo "FAIL: B2_STAGE3D_NAV_FAIL stage=fx_dock_tap (adb tap '$B2_FX_XY' failed)" >&2; exit 1; }
+sleep 1
+B2_ROW_XY="$(find_node_bounds "3D Stage" "any" "0" 2>/dev/null || true)"
+test -n "$B2_ROW_XY" || { echo "FAIL: B2_STAGE3D_NAV_FAIL stage=fx_3d_stage_row ('3D Stage' row not found in FX sheet)" >&2; exit 1; }
+# shellcheck disable=SC2086
+adb -s "$PHONE" shell input -d 0 tap $B2_ROW_XY || { echo "FAIL: B2_STAGE3D_NAV_FAIL stage=fx_3d_stage_row_tap (adb tap '$B2_ROW_XY' failed)" >&2; exit 1; }
+sleep 1
+B2_SZ="$(get_display0_size)"
+B2_SW="${B2_SZ%x*}"
+B2_SH="${B2_SZ#*x}"
+{ [ -n "$B2_SW" ] && [ -n "$B2_SH" ]; } || { echo "FAIL: B2_STAGE3D_NAV_FAIL stage=scroll_size (could not determine Display 0 size, got '$B2_SZ')" >&2; exit 1; }
+B2_STAGE3D_READY=0
+for B2_SCROLL in 1 2 3 4 5 6; do
+  if find_node_bounds "STAGE 3D" "any" "0" >/dev/null 2>&1 \
+    && find_node_bounds "Import .glb" "any" "0" >/dev/null 2>&1 \
+    && find_node_bounds "Reset Camera" "any" "0" >/dev/null 2>&1 \
+    && find_node_bounds "CAMERA" "any" "0" >/dev/null 2>&1; then
+    B2_STAGE3D_READY=1
+    break
+  fi
+  B2_ANCHOR=""
+  B2_ANCHOR_XY=""
+  for B2_ANCHOR_NAME in "Particles 3D" "Field of View" "STAGE 3D" "Import .glb"; do
+    if B2_ANCHOR_XY="$(find_node_bounds "$B2_ANCHOR_NAME" "any" "0" 2>/dev/null || true)" && [ -n "$B2_ANCHOR_XY" ]; then
+      B2_ANCHOR="$B2_ANCHOR_NAME"
+      break
+    fi
+    B2_ANCHOR_XY=""
+  done
+  if [ -z "$B2_ANCHOR_XY" ]; then
+    B2_ANCHOR="fallback_84pct"
+    B2_ANCHOR_XY="$((B2_SW / 2)) $((B2_SH * 84 / 100))"
+  fi
+  B2_AX="${B2_ANCHOR_XY%% *}"
+  B2_AY="${B2_ANCHOR_XY#* }"
+  B2_SWIPE_END_Y=$((B2_AY - B2_SH * 26 / 100))
+  if [ "$B2_SWIPE_END_Y" -lt 0 ]; then
+    B2_SWIPE_END_Y=0
+  fi
+  echo "INFO: B2 Stage3D scroll attempt $B2_SCROLL/6 anchor='$B2_ANCHOR' xy=$B2_ANCHOR_XY" >&2
+  adb -s "$PHONE" shell input -d 0 swipe "$B2_AX" "$B2_AY" "$B2_AX" "$B2_SWIPE_END_Y" 300 >/dev/null
+  sleep 0.8
+done
+test "$B2_STAGE3D_READY" -eq 1 || { echo "FAIL: B2_STAGE3D_NAV_FAIL stage=scroll (STAGE 3D / Import .glb / Reset Camera / CAMERA not all on-screen after 6 scroll attempts)" >&2; exit 1; }
+# Fresh-dump verification BEFORE capture: one new dump must contain the
+# STAGE 3D core nodes with on-screen bounds (PBR LIGHT RIG / AUTO-IBL are
+# further down the same panel and may be below the fold at this scroll
+# position, so their presence is reported, not required).
+B2_VERIFY_XML="$OUT_DIR/ui_dump.xml"
+B2_DUMP_OK=0
+for _b2_dump in 1 2 3; do
+  if adb -s "$PHONE" shell "uiautomator dump /sdcard/kinetix_ui.xml >/dev/null 2>&1 && cat /sdcard/kinetix_ui.xml" > "$B2_VERIFY_XML" 2>/dev/null \
+    && grep -q '<hierarchy' "$B2_VERIFY_XML" 2>/dev/null; then
+    B2_DUMP_OK=1
+    break
+  fi
+  sleep 0.5
+done
+[ "$B2_DUMP_OK" -eq 1 ] || { echo "FAIL: B2_STAGE3D_NAV_FAIL stage=verify_dump (fresh uiautomator dump failed after 3 attempts)" >&2; exit 1; }
+python3 - "$B2_VERIFY_XML" "$B2_SW" "$B2_SH" << 'PY' || { echo "FAIL: B2_STAGE3D_NAV_FAIL stage=verify (STAGE 3D core nodes not present/on-screen in fresh dump)" >&2; exit 1; }
+import re, sys
+import xml.etree.ElementTree as ET
+
+
+xml_path, sw, sh = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+tree = ET.parse(xml_path)
+present = {}
+onscreen = {}
+for node in tree.iter("node"):
+    txt = (node.attrib.get("text") or "").strip()
+    desc = (node.attrib.get("content-desc") or "").strip()
+    for name in ("STAGE 3D", "Import .glb", "Reset Camera", "CAMERA", "PBR LIGHT RIG", "AUTO-IBL"):
+        if name in (txt, desc):
+            present[name] = node.attrib.get("bounds", "")
+            m = re.match(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", node.attrib.get("bounds", ""))
+            if m:
+                x1, y1, x2, y2 = map(int, m.groups())
+                if x1 >= 0 and x2 <= sw and y1 >= 0 and y2 <= sh and (x2 - x1) >= 24 and (y2 - y1) >= 24:
+                    onscreen[name] = node.attrib.get("bounds", "")
+
+core = ("STAGE 3D", "Import .glb", "Reset Camera", "CAMERA")
+missing = [n for n in core if n not in onscreen]
+assert not missing, f"B2_STAGE3D_VERIFY_FAIL missing_on_screen={missing} present={sorted(present)}"
+extra = {n: present[n] for n in ("PBR LIGHT RIG", "AUTO-IBL") if n in present}
+print(f"B2_STAGE3D_VERIFY_PASS core_on_screen={ {n: onscreen[n] for n in core} } pbr_present={extra}")
+PY
 capture_display0_png "$OUT_DIR/shots/p0int_04_display0_stage3d_cubemap.png"
 adb -s "$PHONE" logcat -d -s Filament:W KinetixDagExecutor:W KinetixTestPattern:W KinetixRenderThread:W KinetixFboPool:W KinetixEglCore:W KinetixFullscreenQuad:W KinetixQuadEs3:W AndroidRuntime:E > "$OUT_DIR/stage3d_logcat.txt"
 
