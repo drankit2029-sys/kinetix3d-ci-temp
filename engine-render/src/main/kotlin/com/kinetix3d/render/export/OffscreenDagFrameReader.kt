@@ -73,11 +73,17 @@ class OffscreenDagFrameReader(
         core.refreshGlVersion()
         // Bounded pool for readback: full export budget (up to 128MB+) inflates
         // Graphics PSS during GIF/image-sequence export (TASK-P0D PSS gate).
+        // The cap must still cover the peak concurrent FBOs of a full overlay
+        // graph at 1080p (target + group-input + composite (+transform temps)
+        // + polygon + color ~= 5 x 8.3MB); 32MB starved execComposite/polygon
+        // acquires and silently produced 0-frame GIFs. 64MB is allocated once
+        // during warm-up and reused by the process-scoped reader cache, so the
+        // measured warm PSS delta stays bounded.
         val baseBudget = FboBudget.forProfile(profile)
         val readbackBudget =
             baseBudget.copy(
-                previewBudgetBytes = minOf(baseBudget.previewBudgetBytes, 32L * 1024 * 1024),
-                exportBudgetBytes = 32L * 1024 * 1024,
+                previewBudgetBytes = minOf(baseBudget.previewBudgetBytes, 64L * 1024 * 1024),
+                exportBudgetBytes = 64L * 1024 * 1024,
             )
         val fboPool = ReferenceCountedFboPool(readbackBudget.exportBudgetBytes)
         pool = fboPool

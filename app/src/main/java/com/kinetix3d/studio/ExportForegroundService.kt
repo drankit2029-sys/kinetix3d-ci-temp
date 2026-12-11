@@ -537,43 +537,47 @@ class ExportForegroundService : Service() {
                     if (retriever != null) retriever.setDataSource(request.sourcePath)
                     var recycle: Bitmap? = null
                     var pixelBuffer: IntArray? = null
-                    output.outputStream().buffered().use { stream ->
-                        GifExporter().encodeStreaming(
-                            width = width,
-                            height = height,
-                            frameCount = frameCount,
-                            fps = request.fps.toInt().coerceIn(1, 24),
-                            outputStream = stream,
-                            isCancelled = { cancelRequested },
-                            onProgress = { done ->
-                                mutableState.value =
-                                    ExportState.Running(done.toFloat() / frameCount.coerceAtLeast(1))
-                            },
-                            frameProvider = { index ->
-                                val ptsUs =
-                                    request.startUs +
-                                        (index * 1_000_000L / request.fps.coerceAtLeast(1.0)).toLong()
-                                val bitmap =
-                                    if (reader != null) {
-                                        reader.readFrame(ptsUs, recycle).also { recycle = it }
-                                    } else {
-                                        retriever?.getFrameAtTime(
-                                            ptsUs,
-                                            MediaMetadataRetriever.OPTION_CLOSEST,
-                                        )
-                                    } ?: return@encodeStreaming null
-                                // Single reused pixel buffer (bounded-RAM streaming):
-                                // encoder consumes synchronously; pass-1 samples are copied there.
-                                val needed = bitmap.width * bitmap.height
-                                val pixels =
-                                    pixelBuffer?.takeIf { it.size >= needed }
-                                        ?: IntArray(needed).also { pixelBuffer = it }
-                                bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
-                                pixels
-                            },
-                        )
-                    }
-                    frameCount
+                    val writtenFrames =
+                        output.outputStream().buffered().use { stream ->
+                            GifExporter().encodeStreaming(
+                                width = width,
+                                height = height,
+                                frameCount = frameCount,
+                                fps = request.fps.toInt().coerceIn(1, 24),
+                                outputStream = stream,
+                                isCancelled = { cancelRequested },
+                                onProgress = { done ->
+                                    mutableState.value =
+                                        ExportState.Running(done.toFloat() / frameCount.coerceAtLeast(1))
+                                },
+                                frameProvider = { index ->
+                                    val ptsUs =
+                                        request.startUs +
+                                            (index * 1_000_000L / request.fps.coerceAtLeast(1.0)).toLong()
+                                    val bitmap =
+                                        if (reader != null) {
+                                            reader.readFrame(ptsUs, recycle).also { recycle = it }
+                                        } else {
+                                            retriever?.getFrameAtTime(
+                                                ptsUs,
+                                                MediaMetadataRetriever.OPTION_CLOSEST,
+                                            )
+                                        } ?: return@encodeStreaming null
+                                    // Single reused pixel buffer (bounded-RAM streaming):
+                                    // encoder consumes synchronously; pass-1 samples are copied there.
+                                    val needed = bitmap.width * bitmap.height
+                                    val pixels =
+                                        pixelBuffer?.takeIf { it.size >= needed }
+                                            ?: IntArray(needed).also { pixelBuffer = it }
+                                    bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
+                                    pixels
+                                },
+                            )
+                        }
+                    // Never report success for a 0-frame encode (e.g. reader
+                    // returning null for every frame): fail closed instead.
+                    check(writtenFrames > 0) { "GIF export wrote 0 frames" }
+                    writtenFrames
                 } finally {
                     if (offscreen == null) runCatching { reader?.close() }
                     runCatching { retriever?.release() }

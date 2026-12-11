@@ -75,7 +75,10 @@ class ReferenceCountedFboPool(
     }
 
     fun trim() {
-        free.forEach { delete(it) }
+        free.forEach { handle ->
+            delete(handle)
+            allocatedBytes -= handle.bytes
+        }
         free.clear()
     }
 
