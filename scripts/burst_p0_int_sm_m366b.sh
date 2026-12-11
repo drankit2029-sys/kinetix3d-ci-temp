@@ -1521,21 +1521,23 @@ adb -s "$PHONE" logcat -d -s KinetixWorkflow:V > "$OUT_DIR/a7_checks/a7_text_wor
 
 
 # A7.2: Open Preset Manager in portrait (no landscape rotation), assert "Share / Import Card" clears gesture-nav bar, and tap it directly
-# "Presets" is a content-desc-only icon in StudioTopBar's horizontally
-# scrollable Row (COMPACT_PORTRAIT): at scroll 0 it sits beyond the right
-# edge, so find_node_bounds rejects its bounds. There is NO Presets entry
-# inside the FX sheet. Scroll the top bar left until it is on-screen.
-A7_SZ="$(get_display0_size)"; A7_SW="${A7_SZ%x*}"
+# StudioTopBar is a bounded, non-scrolling Row tiered by width: the
+# "Presets" icon is only composed at >=840dp (fullTier, showPresets). At
+# burst portrait width (~384dp) it exists only as a "Presets" text item in
+# the "More actions" (MoreVert) overflow DropdownMenu, so open that menu
+# and tap the item. There is NO Presets entry inside the FX sheet.
+# Anchor on the "Untitled" project pill to confirm the top bar is present
+# (wordmark is hidden below 600dp) before seeking the overflow button.
 A7_ANCHOR_XY="$(find_node_bounds "Untitled" "any" "1" 2>/dev/null || true)"
-test -n "$A7_ANCHOR_XY" || { echo "FAIL: A7.2 cannot locate visible top-bar anchor ('Untitled' project pill) to scroll 'Presets' into view" >&2; exit 1; }
+test -n "$A7_ANCHOR_XY" || { echo "FAIL: A7.2 cannot locate visible top-bar anchor ('Untitled' project pill)" >&2; exit 1; }
 A7_TOP_Y="${A7_ANCHOR_XY#* }"
-A7_PRESETS_XY=""
-for _ in 1 2 3 4 5; do
-  if A7_PRESETS_XY="$(find_node_bounds "Presets" "any" "0" 2>/dev/null || true)" && [ -n "$A7_PRESETS_XY" ]; then break; fi
-  adb -s "$PHONE" shell input -d 0 swipe $((A7_SW * 85 / 100)) "$A7_TOP_Y" $((A7_SW * 20 / 100)) "$A7_TOP_Y" 250
-  sleep 0.5
-done
-test -n "$A7_PRESETS_XY" || { echo "FAIL: A7.2 'Presets' top-bar icon still off-screen after horizontal top-bar scroll" >&2; exit 1; }
+A7_OVERFLOW_XY="$(find_node_bounds "More actions" "any" "0" 2>/dev/null || true)"
+test -n "$A7_OVERFLOW_XY" || { echo "FAIL: A7.2 'More actions' overflow button not found in top bar (anchor y=$A7_TOP_Y)" >&2; exit 1; }
+# shellcheck disable=SC2086
+adb -s "$PHONE" shell input -d 0 tap $A7_OVERFLOW_XY
+sleep 1.0
+A7_PRESETS_XY="$(find_node_bounds "Presets" "any" "0" 2>/dev/null || true)"
+test -n "$A7_PRESETS_XY" || { echo "FAIL: A7.2 overflow opened but 'Presets' item not found in overflow menu" >&2; exit 1; }
 # shellcheck disable=SC2086
 adb -s "$PHONE" shell input -d 0 tap $A7_PRESETS_XY
 sleep 1.0
