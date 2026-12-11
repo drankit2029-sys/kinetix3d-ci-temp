@@ -126,6 +126,9 @@ class MainActivity : ComponentActivity() {
             val deviceProfile by kinetix.deviceProfile.collectAsState()
             val renderGuard by kinetix.renderGuard.collectAsState()
             val quirks by kinetix.quirks.collectAsState()
+            LaunchedEffect(quirks) {
+                kinetix.proxyPreemptionController.setQuirks(quirks)
+            }
             val debugAutomation by debugAutomationState.collectAsState()
             val context = LocalContext.current
             val ioScope = rememberCoroutineScope()
