@@ -805,14 +805,36 @@ sleep 2
 FIXTURE_STEM="${FIXTURE_NAME%.mp4}"
 tap_display0_ui "Import Media" "any"
 sleep 1
-if ! scroll_and_tap_display0 "$FIXTURE_STEM" "any" "contains" 2>/dev/null; then
-  VIDEOS_XY=""
-  if VIDEOS_XY="$(find_display0_node "Videos" "any" "exact" 2>/dev/null)" && [ -n "$VIDEOS_XY" ]; then
-    # shellcheck disable=SC2086
-    adb -s "$PHONE" shell input -d 0 tap $VIDEOS_XY
-    sleep 1
-  fi
-  scroll_and_tap_display0 "$FIXTURE_STEM" "any" "contains"
+# SAF picker determinism: the app launches OpenDocument with
+# video/*,image/*,audio/* (KinetixStudioApp.kt), so DocumentsUI opens in the
+# Images root (e.g. Images / WhatsApp Images), where the video fixture never
+# appears. Live SM-M366B dumps show: "Show roots" (content-desc, top-left
+# hamburger) opens the roots drawer containing a "Videos" row; the Videos
+# root then lists folders (not a flat file list), so tap the script-created
+# KinetixTest folder before scrolling to the fixture inside it.
+# DocumentsUI remembers its last root across picker launches, so the picker
+# may reopen in Images, Recent, or Videos/KinetixTest. Region "sheet" picks
+# the lowest exact match, which disambiguates the drawer "Videos" row from
+# breadcrumb/header "Videos" nodes earlier in the tree (region "any" would
+# tap the breadcrumb and miss the drawer row).
+if ! tap_display0_ui "Show roots" "top" "exact"; then
+  echo "FAIL: SAF picker 'Show roots' hamburger not found after Import Media on Display 0" >&2
+  exit 1
+fi
+sleep 1
+if ! tap_display0_ui "Videos" "sheet" "exact"; then
+  echo "FAIL: SAF 'Videos' category not found in picker roots drawer on Display 0" >&2
+  exit 1
+fi
+sleep 1
+if ! scroll_and_tap_display0 "KinetixTest" "any" "exact"; then
+  echo "FAIL: SAF 'KinetixTest' folder not found under Videos category on Display 0" >&2
+  exit 1
+fi
+sleep 1
+if ! scroll_and_tap_display0 "$FIXTURE_STEM" "any" "contains"; then
+  echo "FAIL: SAF fixture '$FIXTURE_NAME' not found/tappable inside KinetixTest folder on Display 0" >&2
+  exit 1
 fi
 DAG_READY=0
 for _ in $(seq 1 15); do
