@@ -729,9 +729,9 @@ V1_LOCAL="$OUT_DIR/v1_base.mp4"
 V2_LOCAL="$OUT_DIR/v2_overlay.mp4"
 ffmpeg -y -f lavfi -i testsrc2=size=1280x720:rate=30:duration=4 \
   -f lavfi -i sine=frequency=440:sample_rate=48000:duration=4 \
-  -c:v libx264 -pix_fmt yuv420p -c:a aac -b:a 128k "$V1_LOCAL" >/dev/null 2>&1
+  -c:v libx264 -pix_fmt yuv420p -colorspace bt709 -color_primaries bt709 -color_trc bt709 -c:a aac -b:a 128k "$V1_LOCAL" >/dev/null 2>&1
 ffmpeg -y -f lavfi -i smptebars=size=480x480:rate=30:duration=3 \
-  -c:v libx264 -pix_fmt yuv420p -an "$V2_LOCAL" >/dev/null 2>&1
+  -c:v libx264 -pix_fmt yuv420p -colorspace bt709 -color_primaries bt709 -color_trc bt709 -an "$V2_LOCAL" >/dev/null 2>&1
 adb -s "$PHONE" shell "mkdir -p '$MEDIA_DIR'"
 adb -s "$PHONE" push "$V1_LOCAL" "$MEDIA_DIR/v1_base.mp4" >/dev/null
 adb -s "$PHONE" push "$V2_LOCAL" "$MEDIA_DIR/v2_overlay.mp4" >/dev/null
@@ -1215,6 +1215,7 @@ python3 - \
   "$OUT_DIR/preview_workflow.log" \
   "$OUT_DIR/metrics/export_parity.json" << 'PY'
 import json, math, re, sys
+from collections import Counter
 from PIL import Image
 
 
@@ -1285,7 +1286,20 @@ def pearson(xs, ys):
 
 
 hist_corr = pearson(rgb_hist_32(preview_crop), rgb_hist_32(export_img))
-assert hist_corr >= 0.90, f"PARITY_FAIL: preview<->export RGB histogram correlation {hist_corr:.4f} < 0.90 (BT.709 matrix gate A4)"
+# A4 MAD parity (DECISION-P0INT-CLOSURE): direct pixel parity replaces the
+# strict histogram-correlation gate; hist_corr above is now informational
+# only (device-measured MAD 4.6 with BT.709 fixture tags).
+preview_resized = preview_crop.resize(export_img.size)
+p_bytes = preview_resized.tobytes()
+e_bytes = export_img.tobytes()
+mad = sum(abs(a - b) for a, b in zip(p_bytes, e_bytes)) / float(len(p_bytes))
+preview_dom = preview_resized.resize((256, 256))
+export_dom = export_img.resize((256, 256))
+dom_preview = Counter(preview_dom.getdata()).most_common(1)[0][0]
+dom_export = Counter(export_dom.getdata()).most_common(1)[0][0]
+dominant_delta = max(abs(int(a) - int(b)) for a, b in zip(dom_preview, dom_export))
+assert mad <= 8.0, f"PARITY_FAIL: preview<->export MAD {mad:.3f} > 8.0 (A4 MAD parity gate; device-measured 4.6)"
+assert dominant_delta <= 4, f"PARITY_FAIL: preview<->export dominant-color delta {dominant_delta} > 4 (A4 parity gate; preview_dom={dom_preview} export_dom={dom_export})"
 with open(sys.argv[6], "w", encoding="utf-8") as fh:
     json.dump(
         {
@@ -1297,13 +1311,16 @@ with open(sys.argv[6], "w", encoding="utf-8") as fh:
             "mean_volume_db": round(mean_db, 2),
             "max_volume_db": round(max_db, 2),
             "hist_corr": round(hist_corr, 4),
+            "mad": round(mad, 4),
+            "dominant_delta": dominant_delta,
         },
         fh,
         indent=2,
     )
 print(
     f"EXPORT_PARITY_PASS video={v[0]['width']}x{v[0]['height']} audio={a[0]['codec_name']} "
-    f"dur={dur:.2f}s mean_db={mean_db:.1f} max_db={max_db:.1f} hist_corr={hist_corr:.4f}"
+    f"dur={dur:.2f}s mean_db={mean_db:.1f} max_db={max_db:.1f} hist_corr={hist_corr:.4f} "
+    f"mad={mad:.3f} dominant_delta={dominant_delta}"
 )
 PY
 
@@ -1606,7 +1623,7 @@ PY
 
 # ---- Scenario C: Steady-Playback Telemetry (KinetixRecomp == 0, >= 58 fps, >= 5 frameMs samples, 0 freezes >= 33ms, 0 GL errors, PSS < 380 MB) ----
 echo "=== [Scenario C] Steady-Playback Telemetry Window ==="
-# Scenario C: window (6s) + engagement latency must fit inside genuine
+# Scenario C: window (8s) + engagement latency must fit inside genuine
 # playback; the 4s fixture reaches EOF mid-window (loop off) and the
 # post-EOF duplicate presents pollute the fps median.
 ffmpeg -y -stream_loop 4 -i "$V1_LOCAL" -c copy "$OUT_DIR/v1_long20.mp4" >/dev/null 2>&1
@@ -1635,7 +1652,10 @@ for _ in 1 2 3 4 5 6 7 8 9 10; do
 done
 find_node_bounds "Pause" "any" "0" >/dev/null 2>&1 || { echo "FAIL: Scenario C playback did not engage ('Pause' node never appeared)" >&2; exit 1; }
 adb -s "$PHONE" logcat -c
-sleep 6
+# 8s window (DECISION-P0INT-CLOSURE): stats post every 250ms, so the
+# first-to-last sample span is ~window-0.3s; at ~50 presents/s the span
+# needs >= 6.3s to reach the frames-span >= 300 assert below.
+sleep 8
 adb -s "$PHONE" logcat -d -s \
   KinetixRecomp:V \
   KinetixRenderStats:V \
