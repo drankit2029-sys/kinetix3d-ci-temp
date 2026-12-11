@@ -447,6 +447,7 @@ class DagRenderExecutor(
                     tileScaleX = 1f,
                     tileScaleY = 1f,
                     textureMatrix = source.textureMatrix(),
+                    hdrMode = source.hdrMode,
                 )
             } else {
                 passThrough.render(
@@ -503,6 +504,7 @@ class DagRenderExecutor(
                 tileScaleX = ctx.scaleX,
                 tileScaleY = ctx.scaleY,
                 textureMatrix = source.textureMatrix(),
+                hdrMode = source.hdrMode,
             )
         } else {
             passThrough.render(
@@ -1511,6 +1513,7 @@ class DagRenderExecutor(
                             tileScaleX = 1f,
                             tileScaleY = 1f,
                             textureMatrix = overlay.textureMatrix(),
+                            hdrMode = overlay.hdrMode,
                         )
                         overlay2dTex = rawOverlayFbo!!.textureId
                     } else {
@@ -1570,6 +1573,7 @@ class DagRenderExecutor(
                     overlayMatrix = overlay.textureMatrix(),
                     blendMode = blendMode,
                     overlayPremultiplied = false,
+                    overlayHdrMode = overlay.hdrMode,
                 )
             }
         }
