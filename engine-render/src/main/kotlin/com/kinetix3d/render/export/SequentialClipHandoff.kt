@@ -11,7 +11,10 @@
 package com.kinetix3d.render.export
 
 import com.kinetix3d.media.DecoderPool
+import com.kinetix3d.media.PtsIndexRepository
+import com.kinetix3d.model.GpuCodecQuirks
 import com.kinetix3d.model.HardwareTier
+import com.kinetix3d.render.HdrToneMapPolicy
 import com.kinetix3d.render.SourceTexture
 import com.kinetix3d.render.SynchronousVideoSource
 
@@ -21,6 +24,8 @@ import com.kinetix3d.render.SynchronousVideoSource
  */
 class SequentialClipHandoff(
     private val decoderPool: DecoderPool? = null,
+    private val quirks: GpuCodecQuirks = GpuCodecQuirks(),
+    private val ptsIndexRepository: PtsIndexRepository? = null,
 ) : AutoCloseable {
     private class Slot {
         var path: String? = null
@@ -37,12 +42,14 @@ class SequentialClipHandoff(
 
     val activePaths: List<String> get() = slots.mapNotNull { it.path }
 
-    /** Resolve the decoder cap from the device tier + transition flag. */
+    /** Resolve the decoder cap from the device tier + transition flag + quirks. */
     fun setMaxForTier(
         tier: HardwareTier,
         transition: Boolean,
     ) {
-        maxActiveDecoders = if (tier == HardwareTier.TIER_3 || !transition) 1 else 2
+        val tierCap = if (tier == HardwareTier.TIER_3 || !transition) 1 else 2
+        val quirkCap = quirks.maxHwDecodersOverride?.coerceAtLeast(1) ?: Int.MAX_VALUE
+        maxActiveDecoders = minOf(tierCap, quirkCap)
     }
 
     /** Stable [SourceTexture] view of [slotIndex] for the DAG executor. */
@@ -80,7 +87,7 @@ class SequentialClipHandoff(
         ExportSourceGuard.validate(path, null)
 
         // 4. Open the incoming clip.
-        val source = SynchronousVideoSource(path, decoderPool)
+        val source = SynchronousVideoSource(path, decoderPool, quirks, ptsIndexRepository)
         if (!source.initialize()) {
             source.release()
             return false
@@ -107,6 +114,13 @@ class SequentialClipHandoff(
         private val slotIndex: Int,
     ) : SourceTexture {
         override val textureId: Int get() = slots[slotIndex].source?.textureId ?: 0
+
+        override val sourceWidth: Int get() = slots[slotIndex].source?.sourceWidth ?: 0
+
+        override val sourceHeight: Int get() = slots[slotIndex].source?.sourceHeight ?: 0
+
+        override val hdrMode: Int
+            get() = slots[slotIndex].source?.hdrMode ?: HdrToneMapPolicy.HDR_MODE_SDR
 
         override val isExternal: Boolean get() = true
 

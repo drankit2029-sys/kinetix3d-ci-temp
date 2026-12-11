@@ -28,10 +28,12 @@ import com.kinetix3d.media.AndroidThermalMonitor
 import com.kinetix3d.media.AudioClipSource
 import com.kinetix3d.media.ExportThermalProfile
 import com.kinetix3d.media.OfflineAudioMixer
+import com.kinetix3d.media.PtsIndexRepository
 import com.kinetix3d.media.TimelineAudioMixPlan
 import com.kinetix3d.media.WavStemWriter
 import com.kinetix3d.model.CompSettings
 import com.kinetix3d.model.DeviceCapabilityProfile
+import com.kinetix3d.model.GpuCodecQuirks
 import com.kinetix3d.model.ProjectFileCodec
 import com.kinetix3d.model.ProjectState
 import com.kinetix3d.model.TrackType
@@ -367,6 +369,15 @@ class ExportForegroundService : Service() {
                 "thermal level=${thermalProfile.level} fps=${adjusted.fps} " +
                     "res=${adjusted.width}x${adjusted.height} br=${adjusted.bitRate} pause=${adjusted.shouldPause}",
             )
+            val baseQuirks = kinetix?.quirks?.value ?: GpuCodecQuirks()
+            val exportQuirks =
+                if (Build.VERSION.SDK_INT in 1..30) {
+                    baseQuirks.copy(forceSdrToneMap = true)
+                } else {
+                    baseQuirks
+                }
+            val ptsIndexRepository =
+                PtsIndexRepository(File(getExternalFilesDir(null) ?: filesDir, "proxies"))
             try {
                 // CRITICAL pause/resume: wait (never throw) until back to <= MODERATE.
                 while (adjusted.shouldPause && !cancelRequested) {
@@ -432,6 +443,8 @@ class ExportForegroundService : Service() {
                             } else {
                                 null
                             },
+                        quirks = exportQuirks,
+                        ptsIndexRepository = ptsIndexRepository,
                     ).export(
                         onProgress = { progress ->
                             if (adjusted.interFrameDelayMs > 0L) {
@@ -448,6 +461,7 @@ class ExportForegroundService : Service() {
                     )
                 result.frames
             } finally {
+                ptsIndexRepository.close()
                 thermalListener.close()
             }
         }
