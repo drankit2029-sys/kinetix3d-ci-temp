@@ -12,7 +12,7 @@ layout(std140) uniform PolygonData {
   // xy = p0, zw = p1
   vec4 uSegments[MAX_SEGMENTS];
   // x = featherStart, y = featherEnd, z = isLine(flag), w = unused
-  vec4 uFeather[MAX_SEGMENTS];
+  vec4 uSegmentFeathers[MAX_SEGMENTS];
 };
 
 uniform int uSegmentCount;
@@ -74,7 +74,7 @@ float sdPolygon(vec2 p, int start, int count, out float featherAtClosest) {
     }
   }
   float signedDist = inside ? -minD : minD;
-  vec4 f = uFeather[bestIdx];
+  vec4 f = uSegmentFeathers[bestIdx];
   featherAtClosest = mix(f.x, f.y, clamp(bestT, 0.0, 1.0));
   return signedDist;
 }
