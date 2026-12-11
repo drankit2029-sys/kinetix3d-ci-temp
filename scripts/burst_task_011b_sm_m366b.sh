@@ -703,6 +703,38 @@ wait_for_latched_frames() {
 }
 
 
+# Bounded latch retry: a cached proxy can swap in before the first HDR10 HEVC frame,
+# MediaCodecSource abandons the seek after 1.5s and (autoplay=false) parks forever.
+# Re-issuing a small seek wakes the decoder; longer waits do not.
+wait_for_latched_frames_retry() {
+  local name="$1"
+  local max_retries="${2:-2}"
+  local disp_id="${3:-$VD_ID}"
+  local attempt=0 frames=""
+  while :; do
+    if frames="$(wait_for_latched_frames 25)"; then
+      if [ "$attempt" -gt 0 ]; then
+        log_assert "VD_LATCH_RECOVERED name=$name attempt=$attempt"
+      fi
+      echo "$frames"
+      return 0
+    fi
+    if [ "$attempt" -ge "$max_retries" ]; then
+      log_assert "VD_LATCH_FAIL name=$name after $max_retries retries"
+      return 1
+    fi
+    attempt=$((attempt + 1))
+    log_assert "VD_LATCH_RETRY name=$name attempt=$attempt/$max_retries"
+    if [ -n "$disp_id" ] && [ "$disp_id" != "0" ]; then
+      adb -s "$PHONE" shell am start -W --display "$disp_id" -n "$ACTIVITY" --el kinetix_seek_us 1000000 >/dev/null
+    else
+      adb -s "$PHONE" shell am start -W -n "$ACTIVITY" --el kinetix_seek_us 1000000 >/dev/null
+    fi
+    sleep 2
+  done
+}
+
+
 vd_preview_mean_luma() {
   local png="$1"
   local x0="${2:-0.30}" y0="${3:-0.20}" x1="${4:-0.70}" y1="${5:-0.40}"
@@ -948,11 +980,11 @@ capture_vd_form_factor() {
   adb -s "$PHONE" shell am start -W --display "$VD_ID" -n "$ACTIVITY" \
     --grant-read-uri-permission -d "$HDR10_URI" -t "video/mp4" \
     --es kinetix_import_uri "$HDR10_URI" --es kinetix_import_mode replace --ez kinetix_autoplay false >/dev/null
-  wait_for_latched_frames 25 >/dev/null
+  wait_for_latched_frames_retry "$name" 2 >/dev/null
   ensure_playback_active "$VD_ID"
   sleep 2
   local f0
-  f0="$(wait_for_latched_frames 25)"
+  f0="$(wait_for_latched_frames_retry "$name" 2)"
   local out_png="$SHOT_DIR/${name}.png" cap_ok=0 cap_attempt preview_luma=""
   for cap_attempt in 1 2 3; do
     if ! kill -0 "$SCRCPY_PID" 2>/dev/null; then
@@ -995,7 +1027,7 @@ adb -s "$PHONE" logcat -c
 adb -s "$PHONE" shell am start -W -n "$ACTIVITY" \
   --grant-read-uri-permission -d "$HDR10_URI" -t "video/mp4" \
   --es kinetix_import_uri "$HDR10_URI" --es kinetix_import_mode replace --ez kinetix_autoplay false >/dev/null
-wait_for_latched_frames 25 >/dev/null
+wait_for_latched_frames_retry "d0_hdr10" 2 >/dev/null
 ensure_playback_active 0
 sleep 2
 F0_HDR10="$(wait_for_latched_frames 25)"
