@@ -7,6 +7,7 @@
 package com.kinetix3d.media
 
 import android.util.Log
+import com.kinetix3d.model.GpuCodecQuirks
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -35,6 +36,8 @@ class AllIntraProxyWorker(
     private val onProgress: (Float) -> Unit = {},
     private val canRun: () -> Boolean = { true },
     private val cacheManager: ProxyCacheManager? = null,
+    private val quirks: GpuCodecQuirks = GpuCodecQuirks(),
+    private val onCancelled: () -> Unit = {},
 ) {
     private val cancelled = AtomicBoolean(false)
 
@@ -92,11 +95,18 @@ class AllIntraProxyWorker(
                 )
             activeTranscoder = transcoder
             try {
-                if (!canRun()) throw CancellationException("Proxy preempted")
+                if (quirks.disableProxyWorker || !canRun()) {
+                    Log.d(TAG, "proxy disabled or preempted for $sourcePath")
+                    throw CancellationException("Proxy disabled or preempted")
+                }
                 if (decoderPool != null) {
                     val delays = longArrayOf(250L, 500L, 1000L, 1500L, 2000L)
                     var attempt = 0
-                    while (isActive && !cancelled.get() && canRun()) {
+                    while (isActive && !cancelled.get()) {
+                        if (quirks.disableProxyWorker || !canRun()) {
+                            Log.d(TAG, "proxy disabled or preempted for $sourcePath")
+                            throw CancellationException("Proxy disabled or preempted")
+                        }
                         lease = decoderPool.acquire(sourcePath)
                         if (lease != null) break
                         if (attempt >= delays.size) break
@@ -118,6 +128,11 @@ class AllIntraProxyWorker(
                 withContext(Dispatchers.Main.immediate) { onComplete(outputPath) }
             } catch (t: CancellationException) {
                 runCatching { tmp.delete() }
+                // Compose state must only be touched on the main thread, even
+                // while the cancellation exception propagates.
+                withContext(NonCancellable + Dispatchers.Main.immediate) {
+                    runCatching { onCancelled() }
+                }
                 throw t
             } catch (t: Throwable) {
                 runCatching { tmp.delete() }

@@ -1,6 +1,7 @@
 package com.kinetix3d.studio
 
 import com.kinetix3d.media.AllIntraProxyWorker
+import com.kinetix3d.model.GpuCodecQuirks
 import com.kinetix3d.platform.api.ThermalAndMemoryApiManager
 import com.kinetix3d.platform.api.ThermalStatus
 import com.kinetix3d.platform.api.TrimReason
@@ -18,6 +19,16 @@ class ProxyPreemptionController(
     private val workers = CopyOnWriteArraySet<AllIntraProxyWorker>()
     private val throttled = AtomicBoolean(false)
     private val exportActive = AtomicBoolean(false)
+
+    @Volatile private var quirks: GpuCodecQuirks = GpuCodecQuirks()
+
+    /** Applies live GPU/codec quirks; a disabled proxy worker is cancelled immediately. */
+    fun setQuirks(quirks: GpuCodecQuirks) {
+        this.quirks = quirks
+        if (quirks.disableProxyWorker) {
+            workers.forEach { it.cancel() }
+        }
+    }
 
     fun registerRenderView(view: KinetixRenderView) {
         renderViews.add(WeakReference(view))
@@ -62,7 +73,7 @@ class ProxyPreemptionController(
     }
 
     fun canStartProxy(): Boolean {
-        if (exportActive.get()) return false
+        if (quirks.disableProxyWorker || exportActive.get()) return false
         return when (thermalApiProvider().currentThermalStatus()) {
             ThermalStatus.NONE, ThermalStatus.LIGHT, ThermalStatus.UNKNOWN -> {
                 throttled.set(false)

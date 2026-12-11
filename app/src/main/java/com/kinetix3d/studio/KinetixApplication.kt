@@ -118,6 +118,7 @@ class KinetixApplication : Application() {
                     socModel = currentSocModel(),
                     deviceModel = Build.MODEL,
                     killSwitch = killSwitch,
+                    sdkInt = Build.VERSION.SDK_INT,
                 )
             }.stateIn(appScope, SharingStarted.Eagerly, GpuCodecQuirks())
         val profiler = HardwareCapabilityProfiler(this)

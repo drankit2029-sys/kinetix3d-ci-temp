@@ -32,6 +32,19 @@ data class GpuCodecQuirks(
     val matchedRules: List<String> = emptyList(),
 )
 
+/**
+ * Optional offline-safe override hook (e.g., local test harness or signed
+ * cached config). Overrides can only tighten quirks, never loosen them.
+ */
+fun interface GpuCodecQuirksOverrideProvider {
+    fun overrideFor(
+        glRenderer: String?,
+        socModel: String?,
+        deviceModel: String?,
+        sdkInt: Int,
+    ): GpuCodecQuirks?
+}
+
 object GpuCodecQuirksRegistry {
     /** Adreno 6xx is capped at 3 concurrent hardware decoders. */
     const val ADRENO_6XX_MAX_DECODERS = 3
@@ -39,18 +52,27 @@ object GpuCodecQuirksRegistry {
     /** PowerVR / MediaTek entries fall back to 2 decoders. */
     const val CONSERVATIVE_MAX_DECODERS = 2
 
+    /** Baseline SDK level assumed when [resolve] is called without one. */
+    const val DEFAULT_SDK_INT: Int = 34
+
+    /** Exynos 1380 / Mali-G68 hardware decoder ceiling. */
+    const val EXYNOS_MALI_G68_MAX_DECODERS: Int = 3
+
     /**
      * Resolves the built-in rules for [glRenderer] / [socModel] / [deviceModel]
-     * and merges [killSwitch] on top.
+     * and merges [killSwitch], [overrideProvider] and [sdkInt] on top.
      *
      * Null or blank inputs simply match no rule; the kill switch is always
-     * applied.
+     * applied. All merges are tightening-only: booleans are OR-ed and the
+     * decoder cap is the minimum of every non-null cap.
      */
     fun resolve(
         glRenderer: String?,
         socModel: String? = null,
         deviceModel: String? = null,
         killSwitch: RemoteKillSwitchConfig = RemoteKillSwitchConfig.DEFAULT,
+        sdkInt: Int = DEFAULT_SDK_INT,
+        overrideProvider: GpuCodecQuirksOverrideProvider? = null,
     ): GpuCodecQuirks {
         val renderer = glRenderer.orEmpty().lowercase()
         val soc = socModel.orEmpty().lowercase()
@@ -91,18 +113,39 @@ object GpuCodecQuirksRegistry {
             maxHwDecodersOverride = CONSERVATIVE_MAX_DECODERS
             matched += "mediatek"
         }
+        // Exynos 1380 (Galaxy M36 5G / SM-M366B) ships a Mali-G68 MC4 whose
+        // fragment path needs highp and whose decoder firmware is stable at 3.
+        if (socOrDeviceHas("s5e8835", "exynos 1380", "exynos1380", "sm-m366b")) {
+            forceHighpFragment = true
+            maxHwDecodersOverride =
+                minOf(maxHwDecodersOverride ?: Int.MAX_VALUE, EXYNOS_MALI_G68_MAX_DECODERS)
+            matched += "exynos_mali_g68"
+        }
+        // OS-level KEY_COLOR_TRANSFER_REQUEST only exists on API 31+; on
+        // API 26-30 the GLSL tone-mapper must own HDR->SDR unconditionally.
+        if (sdkInt in 1..30) {
+            forceSdrToneMap = true
+            matched += "api_pre_31_hdr"
+        }
+
+        val override = overrideProvider?.overrideFor(glRenderer, socModel, deviceModel, sdkInt)
+        if (override != null) matched += "override"
 
         val mergedMaxDecoders =
-            (killSwitch.maxHwDecodersOverride ?: maxHwDecodersOverride)?.coerceAtLeast(1)
+            listOfNotNull(
+                maxHwDecodersOverride,
+                override?.maxHwDecodersOverride,
+                killSwitch.maxHwDecodersOverride,
+            ).minOrNull()?.coerceAtLeast(1)
 
         return GpuCodecQuirks(
-            forceSdrToneMap = forceSdrToneMap || killSwitch.disableHdrToneMap,
-            disableEgl15Sync = disableEgl15Sync || killSwitch.disableEgl15Sync,
+            forceSdrToneMap = forceSdrToneMap || override?.forceSdrToneMap == true || killSwitch.disableHdrToneMap,
+            disableEgl15Sync = disableEgl15Sync || override?.disableEgl15Sync == true || killSwitch.disableEgl15Sync,
             maxHwDecodersOverride = mergedMaxDecoders,
-            forceHighpFragment = forceHighpFragment,
-            disableFilament3d = killSwitch.disableFilament3d,
-            disableGlslSandbox = killSwitch.disableGlslSandbox,
-            disableProxyWorker = killSwitch.disableProxyWorker,
+            forceHighpFragment = forceHighpFragment || override?.forceHighpFragment == true,
+            disableFilament3d = override?.disableFilament3d == true || killSwitch.disableFilament3d,
+            disableGlslSandbox = override?.disableGlslSandbox == true || killSwitch.disableGlslSandbox,
+            disableProxyWorker = override?.disableProxyWorker == true || killSwitch.disableProxyWorker,
             matchedRules = matched.toList(),
         )
     }
