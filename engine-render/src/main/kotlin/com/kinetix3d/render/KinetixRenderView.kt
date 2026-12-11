@@ -35,7 +35,7 @@ class KinetixRenderView
         attrs: AttributeSet? = null,
     ) : SurfaceView(context, attrs),
         SurfaceHolder.Callback {
-        private val renderThread = RenderThread(context.filesDir)
+        private val renderThread = RenderThread(File(context.applicationInfo.dataDir, "files"))
         private var profile = DeviceCapabilityProfile.tier2Default()
         private var quirks = GpuCodecQuirks()
         private var projectState: ProjectState? = null
