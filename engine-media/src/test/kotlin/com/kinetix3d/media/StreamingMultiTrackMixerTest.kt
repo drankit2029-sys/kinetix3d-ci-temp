@@ -46,6 +46,7 @@ class StreamingMultiTrackMixerTest {
     private class ZeroReader(
         override val decoderState: ClipDecoderState,
         override val decoderFailure: Throwable? = null,
+        override val isAtEndOfStream: Boolean = false,
     ) : ClipBlockReader {
         override fun seekSourceUs(sourceUs: Long) = Unit
 
@@ -262,6 +263,116 @@ class StreamingMultiTrackMixerTest {
         assertEquals(0f, blocks[0][0], 1e-6f)
         assertEquals(0f, blocks[1][0], 1e-6f)
         assertTrue(blocks[2][0] > 0.05f, "signal arrives after transient zeros: ${blocks[2][0]}")
+    }
+
+    @Test
+    fun `open but starved reader throws in fail loud mode after bounded streak`() {
+        val plan =
+            TimelineAudioMixPlan(
+                tracks = listOf(track("A1", listOf(clip("a1", "A1")))),
+                master = MasterDspConfig(),
+            )
+        val mixer =
+            StreamingMultiTrackMixer(
+                plan,
+                readerFactory = { ZeroReader(ClipDecoderState.OPEN) },
+                failOnDecoderOpenFailure = true,
+            )
+        val limit = StreamingMultiTrackMixer.STARVED_ZERO_BLOCK_LIMIT
+        val stepUs = StreamingMultiTrackMixer.BLOCK_FRAMES * 1_000_000L / StreamingMultiTrackMixer.SAMPLE_RATE_HZ
+        // Blocks before the limit are silent but must not throw yet.
+        for (index in 0 until limit - 1) {
+            mixer.renderBlock(index * stepUs, FloatArray(StreamingMultiTrackMixer.BLOCK_FRAMES * 2))
+        }
+        val err =
+            assertFailsWith<IllegalStateException> {
+                mixer.renderBlock((limit - 1) * stepUs, FloatArray(StreamingMultiTrackMixer.BLOCK_FRAMES * 2))
+            }
+        mixer.close()
+        assertTrue(err.message.orEmpty().contains("starved"), "message names starvation: ${err.message}")
+        assertTrue(err.message.orEmpty().contains("a1"), "message names clip: ${err.message}")
+        assertTrue(err.message.orEmpty().contains("/tmp/a1.wav"), "message names path: ${err.message}")
+        assertTrue(
+            err.message.orEmpty().contains("zeroFrameStreak=$limit"),
+            "message names streak at limit: ${err.message}",
+        )
+    }
+
+    @Test
+    fun `open but starved reader stays silent in preview mode`() {
+        val plan =
+            TimelineAudioMixPlan(
+                tracks = listOf(track("A1", listOf(clip("a1", "A1")))),
+                master = MasterDspConfig(),
+            )
+        val mixer =
+            StreamingMultiTrackMixer(
+                plan,
+                readerFactory = { ZeroReader(ClipDecoderState.OPEN) },
+            )
+        val blocks = renderBlocks(mixer, StreamingMultiTrackMixer.STARVED_ZERO_BLOCK_LIMIT + 3)
+        mixer.close()
+        assertTrue(blocks.all { block -> block.all { it == 0f } }, "preview never throws: silent fallback")
+    }
+
+    @Test
+    fun `open reader at end of stream stays silent in fail loud mode`() {
+        val plan =
+            TimelineAudioMixPlan(
+                tracks = listOf(track("A1", listOf(clip("a1", "A1")))),
+                master = MasterDspConfig(),
+            )
+        val mixer =
+            StreamingMultiTrackMixer(
+                plan,
+                readerFactory = { ZeroReader(ClipDecoderState.OPEN, isAtEndOfStream = true) },
+                failOnDecoderOpenFailure = true,
+            )
+        val blocks = renderBlocks(mixer, StreamingMultiTrackMixer.STARVED_ZERO_BLOCK_LIMIT + 3)
+        mixer.close()
+        assertTrue(blocks.all { block -> block.all { it == 0f } }, "legitimate EOF silence is not starvation")
+    }
+
+    @Test
+    fun `not attempted zero reader stays silent in fail loud mode`() {
+        val plan =
+            TimelineAudioMixPlan(
+                tracks = listOf(track("A1", listOf(clip("a1", "A1")))),
+                master = MasterDspConfig(),
+            )
+        val mixer =
+            StreamingMultiTrackMixer(
+                plan,
+                readerFactory = { ZeroReader(ClipDecoderState.NOT_ATTEMPTED) },
+                failOnDecoderOpenFailure = true,
+            )
+        val blocks = renderBlocks(mixer, StreamingMultiTrackMixer.STARVED_ZERO_BLOCK_LIMIT + 3)
+        mixer.close()
+        assertTrue(
+            blocks.all { block ->
+                block.all { it == 0f }
+            },
+            "legacy readers that never attempted keep old behavior",
+        )
+    }
+
+    @Test
+    fun `transient zeros just below starved limit do not fail loud`() {
+        val plan =
+            TimelineAudioMixPlan(
+                tracks = listOf(track("A1", listOf(clip("a1", "A1")))),
+                master = MasterDspConfig(),
+            )
+        val limit = StreamingMultiTrackMixer.STARVED_ZERO_BLOCK_LIMIT
+        val mixer =
+            StreamingMultiTrackMixer(
+                plan,
+                readerFactory = { TransientZeroReader(zeroReads = limit - 1, level = 0.4f) },
+                failOnDecoderOpenFailure = true,
+            )
+        val blocks = renderBlocks(mixer, limit + 1)
+        mixer.close()
+        assertTrue(blocks[limit - 1][0] > 0.05f, "signal arrives just under the limit: ${blocks[limit - 1][0]}")
     }
 
     @Test

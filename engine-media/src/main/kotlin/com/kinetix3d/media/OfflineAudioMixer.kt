@@ -715,10 +715,15 @@ class OfflineAudioMixer(
     ): Long {
         // Offline/export path: pooled readers + fail loud on decoder-open
         // failure (preview constructs its mixer with the default false).
+        // Readers also get the bounded first-frame wait: export has no
+        // realtime deadline, and a cold-start codec under burst contention
+        // must not be misread as starved within the normal 16-round budget.
         val mixer =
             StreamingMultiTrackMixer(
                 plan,
-                readerFactory = { entry -> MediaClipBlockReader(entry, decoderPool) },
+                readerFactory = { entry ->
+                    MediaClipBlockReader(entry, decoderPool, boundedFirstFrameWait = true)
+                },
                 failOnDecoderOpenFailure = true,
             )
         var framesWritten = 0L

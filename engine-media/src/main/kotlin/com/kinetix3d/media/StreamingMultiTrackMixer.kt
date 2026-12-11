@@ -245,6 +245,16 @@ interface ClipBlockReader : AutoCloseable {
     /** Cause of an [ClipDecoderState.OPEN_FAILED] outcome, when known. */
     val decoderFailure: Throwable?
         get() = null
+
+    /**
+     * True once the reader knows no more frames will ever arrive (source EOF /
+     * codec EOS fully drained). Defaults to false for readers that cannot
+     * report it; the real [MediaClipBlockReader] reports its exhausted flag.
+     * The offline fail-loud starvation check uses this to avoid firing at
+     * legitimate end-of-stream.
+     */
+    val isAtEndOfStream: Boolean
+        get() = false
 }
 
 /** Live VU snapshot (lock-free reads for the Audio Mixer UI). */
@@ -497,6 +507,16 @@ class StreamingMultiTrackMixer(
         } else {
             val streak = (zeroFrameStreaks[clip.clipId] ?: 0) + 1
             zeroFrameStreaks[clip.clipId] = streak
+            if (streak == 1 && reader.decoderState == ClipDecoderState.OPEN && !reader.isAtEndOfStream) {
+                // First zero block of an episode only: no per-block spam.
+                runCatching {
+                    Log.w(
+                        MEDIA_CLIP_BLOCK_READER_TAG,
+                        "audio reader zero frames clip=${clip.clipId} path=${clip.sourcePath} " +
+                            "state=${reader.decoderState} streak=$streak blockStartUs=$blockStartUs",
+                    )
+                }
+            }
             // Fail loud only on a known decoder-open failure. OPEN_FAILED is a
             // sticky cached state in MediaClipBlockReader (cleared on seek), so a
             // streak threshold of 1 cannot false-fail on transient short reads
@@ -507,6 +527,27 @@ class StreamingMultiTrackMixer(
                     "Audio decoder open failed for clip ${clip.clipId} path=${clip.sourcePath} " +
                         "zeroFrameStreak=$streak",
                     reader.decoderFailure,
+                )
+            }
+            // Second silent path (post-f28ef08 device burst): decoder OPENED
+            // but never yields frames (starved codec / EOS mishandling), so
+            // the OPEN_FAILED check above never fires and the export mixes
+            // digital silence. Fail loud after a bounded streak well under
+            // one export window, unless the reader reports legitimate EOF.
+            // OPEN implies a real audio track was found, so this cannot fire
+            // on NO_AUDIO_TRACK silence; NOT_ATTEMPTED (legacy/custom readers
+            // that never attempted an open) is likewise excluded.
+            if (
+                failOnDecoderOpenFailure &&
+                reader.decoderState == ClipDecoderState.OPEN &&
+                !reader.isAtEndOfStream &&
+                streak >= STARVED_ZERO_BLOCK_LIMIT
+            ) {
+                throw IllegalStateException(
+                    "Audio decoder starved (open but zero frames) for clip ${clip.clipId} " +
+                        "path=${clip.sourcePath} zeroFrameStreak=$streak " +
+                        "limit=$STARVED_ZERO_BLOCK_LIMIT decoderState=${reader.decoderState} " +
+                        "blockStartUs=$blockStartUs",
                 )
             }
             return
@@ -566,6 +607,17 @@ class StreamingMultiTrackMixer(
         const val SAMPLE_RATE_HZ = 48_000
         const val PREROLL_US = 250_000L
         const val MAX_CONCURRENT_AUDIO_CLIPS = 8
+
+        /**
+         * Consecutive zero-frame blocks from an OPEN, non-EOF reader that
+         * fail an offline (fail-loud) render. 8 blocks = ~341 ms of timeline:
+         * far beyond transient codec buffering (the reader's bounded
+         * first-frame wait absorbs cold-start latency inside the first
+         * block, and each later block already retries up to 16 dequeue
+         * rounds), yet well under one 2 s export window (47 blocks) — the
+         * window in which the silent burst export ran.
+         */
+        const val STARVED_ZERO_BLOCK_LIMIT = 8
         private const val RING_BYTES_ESTIMATE = 64 * 1024L
     }
 }
@@ -584,6 +636,14 @@ private const val MEDIA_CLIP_BLOCK_READER_TAG = "KinetixAudioReader"
 class MediaClipBlockReader(
     private val entry: ClipMixEntry,
     private val decoderPool: DecoderPool? = null,
+    /**
+     * Offline/export only: spend one bounded wait (up to
+     * [FIRST_FRAME_WAIT_ITERATIONS] dequeue rounds, ~1-2 s wall) on the first
+     * frame after a seek, so a cold-start hardware codec under export-burst
+     * contention is not misread as starved by the normal 16-round budget.
+     * Preview leaves this false (realtime thread must not block that long).
+     */
+    private val boundedFirstFrameWait: Boolean = false,
 ) : ClipBlockReader {
     private var extractor: android.media.MediaExtractor? = null
     private var codec: android.media.MediaCodec? = null
@@ -592,6 +652,15 @@ class MediaClipBlockReader(
     private var seededSourceRate: Int = 48_000
     private var pendingPosUs: Long = entry.sourceInUs
     private var exhausted = false
+
+    // Persistent across readForward calls (reset only on seek). Previously
+    // inputDone was a per-call local, so after extractor EOF every call
+    // re-queued an EOS buffer into a codec that had already been given EOS.
+    private var inputEosQueued = false
+    private var outputEosSeen = false
+    private var emittedAnyFrame = false
+    private var firstFrameWaitConsumed = false
+    private var starvationLogged = false
     private var reversedCursorUs: Long = entry.sourceOutUs
     private val chunkBuf = FloatArray(DECODED_CHUNK_FLOATS)
 
@@ -603,10 +672,17 @@ class MediaClipBlockReader(
 
     override val decoderFailure: Throwable? get() = decoderFailureInternal
 
+    override val isAtEndOfStream: Boolean get() = exhausted
+
     override fun seekSourceUs(sourceUs: Long) {
         pendingPosUs = sourceUs.coerceAtLeast(0L)
         reversedCursorUs = sourceUs.coerceAtLeast(0L)
         exhausted = false
+        inputEosQueued = false
+        outputEosSeen = false
+        emittedAnyFrame = false
+        firstFrameWaitConsumed = false
+        starvationLogged = false
         // A seek is the one place a cached open failure may be retried (e.g.
         // preview after a pool slot frees). NO_AUDIO_TRACK stays cached: a
         // seek cannot invent an audio track. Between seeks, failures are
@@ -642,10 +718,21 @@ class MediaClipBlockReader(
     ): Int {
         val existing = resampler
         if (existing != null) {
-            val drained = existing.drain(maxFrames)
-            if (drained.isNotEmpty()) {
-                System.arraycopy(drained, 0, out, 0, drained.size)
-                return drained.size / 2
+            // finish() is a terminal latch (StreamingLinearResampler): only
+            // latch it on true output EOS, never on a transient dequeue
+            // timeout. Latching it on an empty timeout drain releases the
+            // ceil-hold early and trims held frames as if the stream had
+            // ended while the codec was merely slow to start.
+            if (outputEosSeen) existing.finish()
+            val drainedExisting = existing.drain(maxFrames)
+            if (drainedExisting.isNotEmpty()) {
+                emittedAnyFrame = true
+                System.arraycopy(drainedExisting, 0, out, 0, drainedExisting.size)
+                return drainedExisting.size / 2
+            }
+            if (outputEosSeen) {
+                exhausted = true
+                return 0
             }
         }
         if (!ensureDecoder()) return 0
@@ -655,30 +742,52 @@ class MediaClipBlockReader(
         val rs = resampler ?: StreamingLinearResampler(entrySourceRate(), 48_000, 2).also { resampler = it }
         var drained = rs.drain(maxFrames)
         if (drained.isNotEmpty()) {
+            emittedAnyFrame = true
             System.arraycopy(drained, 0, out, 0, drained.size)
             return drained.size / 2
         }
         val ex = extractor ?: return 0
         val dec = codec ?: return 0
         val info = android.media.MediaCodec.BufferInfo()
-        var inputDone = false
+        // One bounded extended wait for the first frame after a seek (offline
+        // only): a cold-start HW codec under export-burst contention can
+        // exceed the normal 16-round budget before its first output buffer.
+        val useFirstFrameWait = boundedFirstFrameWait && !emittedAnyFrame && !firstFrameWaitConsumed
+        if (useFirstFrameWait) firstFrameWaitConsumed = true
+        val maxIterations = if (useFirstFrameWait) FIRST_FRAME_WAIT_ITERATIONS else FORWARD_READ_ITERATIONS
         var guard = 0
-        while (guard < 16 && !inputDone) {
+        while (guard < maxIterations && !outputEosSeen) {
             guard++
-            val inIndex = dec.dequeueInputBuffer(10_000L)
-            if (inIndex >= 0) {
-                val buf = dec.getInputBuffer(inIndex)
-                val size = if (buf != null) ex.readSampleData(buf, 0) else -1
-                if (size < 0) {
-                    dec.queueInputBuffer(inIndex, 0, 0, 0L, android.media.MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                    inputDone = true
-                } else {
-                    dec.queueInputBuffer(inIndex, 0, size, ex.sampleTime, 0)
-                    ex.advance()
+            // Persistent inputEosQueued: EOS is queued exactly once. After
+            // that this loop only drains codec outputs (bounded by guard),
+            // instead of re-feeding/re-queuing EOS on every subsequent call
+            // while the codec still holds un-dequeued output buffers — a
+            // sequence that can wedge output delivery on real codecs.
+            if (!inputEosQueued) {
+                val inIndex = dec.dequeueInputBuffer(10_000L)
+                if (inIndex >= 0) {
+                    val buf = dec.getInputBuffer(inIndex)
+                    if (buf != null) {
+                        val size = ex.readSampleData(buf, 0)
+                        if (size < 0) {
+                            dec.queueInputBuffer(
+                                inIndex,
+                                0,
+                                0,
+                                0L,
+                                android.media.MediaCodec.BUFFER_FLAG_END_OF_STREAM,
+                            )
+                            inputEosQueued = true
+                        } else {
+                            dec.queueInputBuffer(inIndex, 0, size, ex.sampleTime, 0)
+                            ex.advance()
+                        }
+                    }
                 }
             }
             val outIndex = dec.dequeueOutputBuffer(info, 10_000L)
             if (outIndex >= 0) {
+                val endOfStream = info.flags and android.media.MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
                 val buffer = dec.getOutputBuffer(outIndex)
                 if (buffer != null && info.size > 0) {
                     val byteCount = (info.size / 2) * 2
@@ -711,23 +820,40 @@ class MediaClipBlockReader(
                     rs.acceptStereo(stereo)
                 }
                 dec.releaseOutputBuffer(outIndex, false)
+                if (endOfStream) outputEosSeen = true
                 drained = rs.drain(maxFrames)
                 if (drained.isNotEmpty()) break
-                if (info.flags and android.media.MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) {
-                    exhausted = true
-                    break
-                }
             } else if (outIndex == android.media.MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                 val fmt = dec.outputFormat
                 runCatching { rs.setSourceSampleRate(fmt.getInteger(android.media.MediaFormat.KEY_SAMPLE_RATE)) }
             }
         }
-        if (drained.isEmpty()) {
+        if (outputEosSeen && drained.isEmpty()) {
+            // True stream end only: now (and only now) release the ceil-hold.
             rs.finish()
             drained = rs.drain(maxFrames)
         }
-        if (drained.isNotEmpty()) System.arraycopy(drained, 0, out, 0, drained.size)
-        return drained.size / 2
+        if (drained.isEmpty() && !emittedAnyFrame && !starvationLogged && (outputEosSeen || useFirstFrameWait)) {
+            // Once per seek: a bounded first-frame wait (or a whole-stream
+            // EOS) produced nothing at all. Diagnostics only; the mixer
+            // fail-loud streak check decides preview-vs-export outcome.
+            starvationLogged = true
+            runCatching {
+                Log.w(
+                    MEDIA_CLIP_BLOCK_READER_TAG,
+                    "audio decoder starved clip=${entry.clipId} path=${entry.sourcePath} " +
+                        "inputEos=$inputEosQueued outputEos=$outputEosSeen " +
+                        "firstFrameWait=$useFirstFrameWait state=$decoderStateInternal",
+                )
+            }
+        }
+        if (drained.isNotEmpty()) {
+            emittedAnyFrame = true
+            System.arraycopy(drained, 0, out, 0, drained.size)
+            return drained.size / 2
+        }
+        if (outputEosSeen) exhausted = true
+        return 0
     }
 
     private fun readReversed(
@@ -869,6 +995,10 @@ class MediaClipBlockReader(
     companion object {
         private const val REVERSED_CHUNK_US = 250_000L
         private const val DECODED_CHUNK_FLOATS = 48_000
+        private const val FORWARD_READ_ITERATIONS = 16
+
+        /** ~100 output-dequeue rounds at 10 ms ≈ 1 s (≤2 s with input waits). */
+        private const val FIRST_FRAME_WAIT_ITERATIONS = 100
     }
 }
 
