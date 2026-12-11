@@ -252,6 +252,41 @@ object AudioCrossfade {
     }
 }
 
+/**
+ * Trims decoder lead-in frames that precede the requested seek point
+ * (SEEK_TO_PREVIOUS_SYNC starts decoding at the prior keyframe). Pure JVM.
+ */
+object SeekLeadInTrimmer {
+    fun framesToSkip(
+        bufferPtsUs: Long,
+        seekToUs: Long,
+        srcSampleRate: Int,
+        decodedFrames: Int,
+    ): Int {
+        if (decodedFrames <= 0 || srcSampleRate <= 0 || bufferPtsUs >= seekToUs) return 0
+        val deltaUs = seekToUs - bufferPtsUs
+        val skip = (deltaUs * srcSampleRate.toLong() + 500_000L) / 1_000_000L
+        return skip.coerceIn(0L, decodedFrames.toLong()).toInt()
+    }
+}
+
+/** Integer microsecond ↔ sample-frame mapping shared by the timeline paths. Pure JVM. */
+object TimelineFrameClock {
+    fun usToFrame(
+        us: Long,
+        sampleRate: Int,
+    ): Long {
+        if (us <= 0L || sampleRate <= 0) return 0L
+        return (us * sampleRate.toLong() + 500_000L) / 1_000_000L
+    }
+
+    fun segmentFrameCount(
+        outputStartUs: Long,
+        outputEndUs: Long,
+        sampleRate: Int,
+    ): Long = (usToFrame(outputEndUs, sampleRate) - usToFrame(outputStartUs, sampleRate)).coerceAtLeast(0L)
+}
+
 /** One original-source audio clip for offline scheduling. */
 data class AudioClipSource(
     val clipId: String,
@@ -396,6 +431,7 @@ class OfflineAudioMixer(
         rangeUs: Long,
         gain: Float,
         sourceInUs: Long = 0L,
+        exactOutputFrames: Long? = null,
         sink: (FloatArray) -> Unit,
     ) {
         // Original-source resolution: audio must not use a proxy.
@@ -412,6 +448,7 @@ class OfflineAudioMixer(
             gain = gain,
             outputSampleRate = outputSampleRate,
             blockFrames = blockFrames,
+            exactOutputFrames = exactOutputFrames,
         ) { raw ->
             pending.write(raw)
             while (pending.sizeFloats >= blockSamples) {
@@ -439,75 +476,32 @@ class OfflineAudioMixer(
         runCatching {
             Log.d(
                 AUDIO_DIAG_TAG,
-                "mix legacy start clips=${clips.map { it.sourcePath }} segments=${plan.size} " +
+                "mix start clips=${clips.map { it.sourcePath }} segments=${plan.size} " +
                     "startUs=$startUs rangeUs=$rangeUs",
             )
         }
-        val combined = ArrayList<Float>()
-        val boundaries = ArrayList<Int>() // interleaved-sample offsets of clip cuts
-        for ((index, segment) in plan.withIndex()) {
-            val segBlocks = ArrayList<FloatArray>()
+        // Bounded streaming assembler: no full-timeline ArrayList<Float>.
+        val assembler = StreamingTimelineAssembler(outputSampleRate, blockFrames, sink)
+        for (segment in plan) {
+            val segStartFrame = TimelineFrameClock.usToFrame(segment.outputStartUs, outputSampleRate)
+            val segEndFrame = TimelineFrameClock.usToFrame(segment.outputEndUs, outputSampleRate)
+            val segFrames = (segEndFrame - segStartFrame).coerceAtLeast(0L)
+            assembler.beginSegment(segStartFrame, segFrames)
             mixClip(
                 sourcePath = segment.sourcePath,
                 rangeUs = segment.outputEndUs - segment.outputStartUs,
                 gain = segment.gain,
                 sourceInUs = segment.sourceStartUs,
-                sink = { block -> segBlocks.add(block) },
-            )
-            runCatching {
-                var segPeak = 0f
-                for (block in segBlocks) {
-                    for (v in block) {
-                        val a = abs(v)
-                        if (a > segPeak) segPeak = a
-                    }
-                }
-                Log.d(
-                    AUDIO_DIAG_TAG,
-                    "mix legacy segment=$index path=${segment.sourcePath} gain=${segment.gain} " +
-                        "frames=${segBlocks.sumOf { it.size / 2 }} peak=$segPeak",
-                )
-            }
-            if (index > 0) boundaries.add(combined.size)
-            combined.addAll(flatten(segBlocks).toList())
+                exactOutputFrames = segFrames,
+            ) { block -> assembler.acceptSegmentBlock(block) }
+            assembler.endSegment()
         }
-        var out = combined.toFloatArray()
-        // 240-sample raised-cosine micro-crossfade at each clip cut boundary.
-        val fade = AudioCrossfade.fadeSamples(outputSampleRate) * OFFLINE_OUTPUT_CHANNELS
-        if (fade > 0) {
-            for (boundary in boundaries) {
-                if (boundary <= 0 || boundary >= out.size) continue
-                out =
-                    AudioCrossfade.applyCutCrossfade(
-                        out,
-                        boundary,
-                        fade / OFFLINE_OUTPUT_CHANNELS,
-                        OFFLINE_OUTPUT_CHANNELS,
-                    )
-            }
-        }
-        // Emit bounded blocks.
-        val blockSamples = blockFrames * OFFLINE_OUTPUT_CHANNELS
-        var pos = 0
-        var emittedFrames = 0L
-        var emittedBlocks = 0L
-        var emittedPeak = 0f
-        while (pos < out.size) {
-            val end = min(pos + blockSamples, out.size)
-            val chunk = out.copyOfRange(pos, end)
-            for (v in chunk) {
-                val a = abs(v)
-                if (a > emittedPeak) emittedPeak = a
-            }
-            emittedFrames += chunk.size / 2
-            emittedBlocks++
-            sink(chunk)
-            pos = end
-        }
+        assembler.finish(TimelineFrameClock.usToFrame(rangeUs, outputSampleRate))
         runCatching {
             Log.d(
                 AUDIO_DIAG_TAG,
-                "mix legacy end emittedFrames=$emittedFrames blocks=$emittedBlocks peak=$emittedPeak",
+                "mix end emittedFrames=${assembler.emittedTimelineFrames} segments=${plan.size} " +
+                    "bufferedBytes=${assembler.peakHeapBytes}",
             )
         }
     }
@@ -560,6 +554,7 @@ class OfflineAudioMixer(
         gain: Float,
         outputSampleRate: Int,
         blockFrames: Int,
+        exactOutputFrames: Long? = null,
         sink: (FloatArray) -> Unit,
     ) {
         val extractor = MediaExtractor()
@@ -610,20 +605,23 @@ class OfflineAudioMixer(
             val pending = FloatRingBuffer(blockSamples * 8)
 
             // Cap emitted frames to the requested range (durationUs > 0); decoding
-            // previously ran seek->EOF regardless of the requested window.
+            // previously ran seek->EOF regardless of the requested window. An exact
+            // frame count (timeline-aligned segment) wins over the µs estimate.
             var emittedFrames = 0L
             val maxOutputFrames =
-                if (durationUs > 0) {
-                    durationUs * outputSampleRate / 1_000_000L
-                } else {
-                    Long.MAX_VALUE
-                }
+                exactOutputFrames
+                    ?: if (durationUs > 0L) {
+                        TimelineFrameClock.usToFrame(durationUs, outputSampleRate)
+                    } else {
+                        Long.MAX_VALUE
+                    }
             val endUs = seekToUs.coerceAtLeast(0L) + durationUs
 
             fun emit(block: FloatArray) {
                 if (emittedFrames >= maxOutputFrames) return
                 val frames = block.size / OFFLINE_OUTPUT_CHANNELS
-                val take = minOf(frames, (maxOutputFrames - emittedFrames).toInt())
+                // Long arithmetic before toInt(): Long.MAX_VALUE.toInt() == -1.
+                val take = minOf(frames.toLong(), maxOutputFrames - emittedFrames).toInt()
                 if (take <= 0) return
                 for (i in 0 until take * OFFLINE_OUTPUT_CHANNELS) {
                     val a = abs(block[i])
@@ -687,8 +685,22 @@ class OfflineAudioMixer(
                         val frames = shorts.size / ch
                         val pcmFloats = FloatArray(shorts.size) { shorts[it] / 32768f }
                         val stereoSource = OfflineAudioResampler.toStereo(pcmFloats, ch, frames)
-                        for (i in stereoSource.indices) stereoSource[i] *= gain
-                        resampler.acceptStereo(stereoSource)
+                        // SEEK_TO_PREVIOUS_SYNC decodes from the prior keyframe: drop
+                        // lead-in frames that precede the requested seek point.
+                        val skipFrames =
+                            SeekLeadInTrimmer.framesToSkip(
+                                bufferPtsUs = info.presentationTimeUs,
+                                seekToUs = seekToUs.coerceAtLeast(0L),
+                                srcSampleRate = srcSampleRate,
+                                decodedFrames = frames,
+                            )
+                        if (skipFrames < frames) {
+                            val from = skipFrames * OFFLINE_OUTPUT_CHANNELS
+                            val kept =
+                                if (from > 0) stereoSource.copyOfRange(from, stereoSource.size) else stereoSource
+                            for (i in kept.indices) kept[i] *= gain
+                            resampler.acceptStereo(kept)
+                        }
                         // Drain bounded output blocks.
                         var block = resampler.drain(blockFrames)
                         while (block.isNotEmpty()) {
@@ -837,97 +849,163 @@ class OfflineAudioMixer(
         return framesWritten
     }
 
-    private fun flatten(blocks: List<FloatArray>): FloatArray {
-        val total = blocks.sumOf { it.size }
-        val out = FloatArray(total)
-        var pos = 0
-        for (b in blocks) {
-            System.arraycopy(b, 0, out, pos, b.size)
-            pos += b.size
-        }
-        return out
-    }
-
     companion object {
         const val BLOCK_FRAMES: Int = OFFLINE_BLOCK_FRAMES
     }
 }
 
 /**
+ * Bounded primitive ring buffer for interleaved stereo source frames with
+ * O(1) append, random access and drop (zero shifting, zero boxing). Named
+ * [ResamplerRingBuffer] because StreamingMultiTrackMixer.kt already declares
+ * a top-level [FloatRingBuffer] in this package.
+ */
+internal class ResamplerRingBuffer(
+    initialCapacitySamples: Int = 8192,
+) {
+    private var buf = FloatArray(nextPowerOfTwo(initialCapacitySamples.coerceAtLeast(4)))
+    private var head = 0
+    private var size = 0
+    private var peakCapacity = buf.size
+
+    val sizeSamples: Int get() = size
+
+    val sizeFrames: Int get() = size / OFFLINE_OUTPUT_CHANNELS
+
+    /** Peak backing-array bytes ever allocated (bounded-heap proofs). */
+    val peakCapacityBytes: Int get() = peakCapacity * 4
+
+    /** Appends [length] samples from [src] starting at [offset]. */
+    fun append(
+        src: FloatArray,
+        offset: Int = 0,
+        length: Int = src.size - offset,
+    ) {
+        val n = length.coerceIn(0, src.size - offset)
+        if (n <= 0) return
+        ensureCapacity(size + n)
+        val mask = buf.size - 1
+        val tail = (head + size) and mask
+        val first = minOf(n, buf.size - tail)
+        System.arraycopy(src, offset, buf, tail, first)
+        if (n > first) System.arraycopy(src, offset + first, buf, 0, n - first)
+        size += n
+    }
+
+    /** O(1) random access into the logical window; [index] must be in `0 until sizeSamples`. */
+    operator fun get(index: Int): Float = buf[(head + index) and (buf.size - 1)]
+
+    /** Drops [count] samples from the head without shifting. */
+    fun drop(count: Int) {
+        val n = count.coerceIn(0, size)
+        if (n <= 0) return
+        head = (head + n) and (buf.size - 1)
+        size -= n
+    }
+
+    fun clear() {
+        head = 0
+        size = 0
+    }
+
+    private fun ensureCapacity(required: Int) {
+        if (required <= buf.size) return
+        var capacity = buf.size
+        while (capacity < required) capacity = capacity shl 1
+        val grown = FloatArray(capacity)
+        val first = minOf(size, buf.size - head)
+        System.arraycopy(buf, head, grown, 0, first)
+        if (size > first) System.arraycopy(buf, 0, grown, first, size - first)
+        buf = grown
+        head = 0
+        peakCapacity = maxOf(peakCapacity, capacity)
+    }
+
+    private fun nextPowerOfTwo(value: Int): Int {
+        var capacity = 4
+        while (capacity < value) capacity = capacity shl 1
+        return capacity
+    }
+}
+
+/**
  * Stateful bounded streaming linear resampler: accepts stereo source-rate
- * frames, emits stereo [outputSampleRate] frames in bounded blocks. Keeps only
- * un-consumed source frames; memory stays bounded.
+ * frames, emits stereo [outputSampleRate] frames in bounded blocks. Uses an
+ * exact integer rational phase accumulator (no cumulative floating-point
+ * drift) and an O(1) [ResamplerRingBuffer] trim (no O(N²) removeAt(0)).
  */
 class StreamingLinearResampler(
     sourceSampleRate: Int,
     outputSampleRate: Int,
     @Suppress("UNUSED_PARAMETER") sourceChannels: Int = OFFLINE_OUTPUT_CHANNELS,
 ) {
-    private var srcRate = sourceSampleRate.coerceAtLeast(1)
-    private val dstRate = outputSampleRate.coerceAtLeast(1)
-    private val pending = ArrayList<Float>() // interleaved stereo source frames
-    private var pendingBaseFrame = 0L
-    private var nextOutputFrame = 0L
+    private var srcRate = sourceSampleRate.coerceAtLeast(1).toLong()
+    private val dstRate = outputSampleRate.coerceAtLeast(1).toLong()
+    private val ring = ResamplerRingBuffer(initialCapacitySamples = 8192)
+    private var ringBaseFrame = 0L
+    private var srcFrameWhole = 0L
+    private var srcFrameNum = 0L // exact numerator in [0, dstRate)
     private var finished = false
 
     fun setSourceSampleRate(rate: Int) {
-        srcRate = rate.coerceAtLeast(1)
+        // Zero phase jump: srcFrameWhole/srcFrameNum are preserved.
+        srcRate = rate.coerceAtLeast(1).toLong()
     }
 
     /** Append interleaved stereo source-rate frames. */
     fun acceptStereo(stereo: FloatArray) {
-        var i = 0
-        while (i + 1 < stereo.size) {
-            pending.add(stereo[i])
-            pending.add(stereo[i + 1])
-            i += 2
-        }
+        ring.append(stereo, 0, (stereo.size / OFFLINE_OUTPUT_CHANNELS) * OFFLINE_OUTPUT_CHANNELS)
     }
 
     /** Emit up to [maxFrames] stereo output frames; empty when no more ready. */
     fun drain(maxFrames: Int): FloatArray {
-        // Cap the preallocation: drainAll() passes Int.MAX_VALUE, whose *2 overflows to -2.
-        val out = ArrayList<Float>(maxFrames.coerceIn(1, 4096) * 2)
-        val rateRatio = srcRate.toDouble() / dstRate.toDouble()
-        while (out.size / 2 < maxFrames) {
-            val outFrame = nextOutputFrame
-            val srcPos = outFrame.toDouble() * rateRatio
-            val srcFloorAbs = floor(srcPos).toLong()
-            val srcCeilAbs = srcFloorAbs + 1L
-
-            val localFloor = (srcFloorAbs - pendingBaseFrame).toInt()
-            val localCeil = (srcCeilAbs - pendingBaseFrame).toInt()
-            val availableFrames = pending.size / 2
-
+        // Loop bound is independent of the bounded initial preallocation:
+        // drain(48_000) must return all 48_000 frames, not stop at 4096.
+        val limitFrames = maxFrames.coerceIn(0, Int.MAX_VALUE / 4)
+        if (limitFrames == 0) return FloatArray(0)
+        var out = FloatArray(minOf(limitFrames, MAX_DRAIN_FRAMES) * OFFLINE_OUTPUT_CHANNELS)
+        var outSamples = 0
+        var produced = 0
+        while (produced < limitFrames) {
+            val availableFrames = ring.sizeFrames
+            val localFloorLong = srcFrameWhole - ringBaseFrame
+            val localFloor =
+                if (localFloorLong > Int.MAX_VALUE.toLong()) Int.MAX_VALUE else localFloorLong.toInt()
+            val localCeil = localFloor + 1
             val haveFloor = localFloor in 0 until availableFrames
             val haveCeil = localCeil in 0 until availableFrames
             if (!haveFloor) break
             if (!haveCeil && !finished) break
 
-            val frac = (srcPos - srcFloorAbs).toFloat()
-            val floorIdx = localFloor.coerceIn(0, availableFrames - 1)
+            val frac = srcFrameNum.toFloat() / dstRate.toFloat()
+            val floorIdx = localFloor
             val ceilIdx = if (haveCeil) localCeil else floorIdx
-            val l0 = pending[floorIdx * 2]
-            val r0 = pending[floorIdx * 2 + 1]
-            val l1 = pending[ceilIdx * 2]
-            val r1 = pending[ceilIdx * 2 + 1]
-            out.add(l0 + (l1 - l0) * frac)
-            out.add(r0 + (r1 - r0) * frac)
-            nextOutputFrame++
+            val l0 = ring[floorIdx * OFFLINE_OUTPUT_CHANNELS]
+            val r0 = ring[floorIdx * OFFLINE_OUTPUT_CHANNELS + 1]
+            val l1 = ring[ceilIdx * OFFLINE_OUTPUT_CHANNELS]
+            val r1 = ring[ceilIdx * OFFLINE_OUTPUT_CHANNELS + 1]
+            if (outSamples + OFFLINE_OUTPUT_CHANNELS > out.size) {
+                val needed = outSamples + OFFLINE_OUTPUT_CHANNELS
+                val doubled = if (out.size > Int.MAX_VALUE / 2) Int.MAX_VALUE else out.size * 2
+                out = out.copyOf(maxOf(doubled, needed))
+            }
+            out[outSamples++] = l0 + (l1 - l0) * frac
+            out[outSamples++] = r0 + (r1 - r0) * frac
+            produced++
 
-            // Free source frames no longer needed.
-            val keepFromAbs = floor(srcPos + rateRatio).toLong()
-            val keepLocal = (keepFromAbs - pendingBaseFrame).toInt().coerceAtLeast(0)
-            trim(keepLocal.coerceAtMost(availableFrames))
+            // Exact rational advance: next = k * srcRate / dstRate without error.
+            val nextNum = srcFrameNum + srcRate
+            srcFrameWhole += nextNum / dstRate
+            srcFrameNum = nextNum % dstRate
+
+            // O(1) trim of consumed source frames (the ring is sample-indexed).
+            val dropFrames = (srcFrameWhole - ringBaseFrame).coerceIn(0L, availableFrames.toLong()).toInt()
+            if (dropFrames > 0) {
+                ring.drop(dropFrames * OFFLINE_OUTPUT_CHANNELS)
+                ringBaseFrame += dropFrames
+            }
         }
-        return out.toFloatArray()
-    }
-
-    private fun trim(framesToDrop: Int) {
-        if (framesToDrop <= 0) return
-        val drop = min(framesToDrop, pending.size / 2)
-        repeat(drop * 2) { pending.removeAt(0) }
-        pendingBaseFrame += drop
+        return if (outSamples == out.size) out else out.copyOf(outSamples)
     }
 
     fun finish() {
@@ -935,12 +1013,173 @@ class StreamingLinearResampler(
     }
 
     fun drainAll(): FloatArray {
-        val out = ArrayList<Float>()
-        var b = drain(Int.MAX_VALUE)
-        while (b.isNotEmpty()) {
-            for (v in b) out.add(v)
-            b = drain(Int.MAX_VALUE)
+        var out = FloatArray(0)
+        var outSamples = 0
+        var chunk = drain(MAX_DRAIN_FRAMES)
+        while (chunk.isNotEmpty()) {
+            if (outSamples + chunk.size > out.size) {
+                out = out.copyOf(maxOf(out.size * 2, outSamples + chunk.size))
+            }
+            System.arraycopy(chunk, 0, out, outSamples, chunk.size)
+            outSamples += chunk.size
+            chunk = drain(MAX_DRAIN_FRAMES)
         }
-        return out.toFloatArray()
+        return if (outSamples == out.size) out else out.copyOf(outSamples)
     }
+
+    /** Peak source-ring bytes (bounded-heap proofs). */
+    fun peakBufferBytes(): Int = ring.peakCapacityBytes
+
+    private companion object {
+        const val MAX_DRAIN_FRAMES = 4096
+    }
+}
+
+/**
+ * Bounded-memory streaming timeline assembler for [OfflineAudioMixer.mix]:
+ * holds back only a half-crossfade tail, applies non-shortening symmetric
+ * raised-cosine micro-fades at adjacent cuts, fills gaps and trailing range
+ * with silence, and never buffers the full timeline. Pure JVM.
+ */
+internal class StreamingTimelineAssembler(
+    private val outputSampleRate: Int,
+    blockFrames: Int,
+    private val sink: (FloatArray) -> Unit,
+) {
+    private val blockFrames = blockFrames.coerceAtLeast(1)
+    private val halfFadeFrames = (AudioCrossfade.fadeSamples(outputSampleRate) / 2).coerceAtLeast(1)
+    private val tailBuffer = FloatArray(halfFadeFrames * OFFLINE_OUTPUT_CHANNELS)
+    private val block = FloatArray(this.blockFrames * OFFLINE_OUTPUT_CHANNELS)
+    private var blockFillFrames = 0
+    private var tailHead = 0
+    private var tailValidFrames = 0
+    private var prevSegFrames = 0L
+    private var fadeInCount = 0
+    private var segmentFrameIndex = 0L
+    private var sawSegment = false
+
+    var emittedTimelineFrames: Long = 0L
+        private set
+
+    /** Bytes retained by the fixed streaming buffers (bounded-heap proof). */
+    val peakHeapBytes: Int get() = tailBuffer.size * 4 + block.size * 4
+
+    /** Starts a segment at [segStartFrame], handling the previous tail first. */
+    fun beginSegment(
+        segStartFrame: Long,
+        segFrames: Long,
+    ) {
+        sawSegment = true
+        val effectiveTailEnd = emittedTimelineFrames + tailValidFrames
+        if (segStartFrame > effectiveTailEnd) {
+            // Gap: flush the held tail unattenuated, then silence up to the cut.
+            flushTail()
+            emitSilence(segStartFrame - emittedTimelineFrames)
+        } else if (tailValidFrames > 0) {
+            // Adjacent cut: fade the outgoing tail out, then flush every held frame.
+            val fadeOutCount =
+                minOf(tailValidFrames.toLong(), halfFadeFrames.toLong(), prevSegFrames / 2L).toInt()
+            if (fadeOutCount > 0) {
+                val fadeStart = tailValidFrames - fadeOutCount
+                for (i in 0 until fadeOutCount) {
+                    val weight = 0.5f * (1f + cos((PI * i / fadeOutCount).toFloat()))
+                    val index = frameIndex(fadeStart + i)
+                    tailBuffer[index] *= weight
+                    tailBuffer[index + 1] *= weight
+                }
+            }
+            flushTail()
+        }
+        fadeInCount = minOf(halfFadeFrames.toLong(), segFrames / 2L).toInt()
+        segmentFrameIndex = 0L
+    }
+
+    /** Feeds one decoded segment block through the fade-in and tail holdback. */
+    fun acceptSegmentBlock(block: FloatArray) {
+        val frames = block.size / OFFLINE_OUTPUT_CHANNELS
+        for (frame in 0 until frames) {
+            val base = frame * OFFLINE_OUTPUT_CHANNELS
+            var left = block[base]
+            var right = block[base + 1]
+            if (segmentFrameIndex < fadeInCount) {
+                val weight = 0.5f * (1f - cos((PI * segmentFrameIndex / fadeInCount).toFloat()))
+                left *= weight
+                right *= weight
+            }
+            segmentFrameIndex++
+            if (tailValidFrames == halfFadeFrames) {
+                emitFrame(
+                    tailBuffer[tailHead * OFFLINE_OUTPUT_CHANNELS],
+                    tailBuffer[tailHead * OFFLINE_OUTPUT_CHANNELS + 1],
+                )
+                tailHead = (tailHead + 1) % halfFadeFrames
+                tailValidFrames--
+            }
+            val write = (tailHead + tailValidFrames) % halfFadeFrames
+            tailBuffer[write * OFFLINE_OUTPUT_CHANNELS] = left
+            tailBuffer[write * OFFLINE_OUTPUT_CHANNELS + 1] = right
+            tailValidFrames++
+        }
+    }
+
+    fun endSegment() {
+        prevSegFrames = segmentFrameIndex
+    }
+
+    fun finish(rangeFrames: Long) {
+        if (!sawSegment) return
+        flushTail()
+        emitSilence(rangeFrames - emittedTimelineFrames)
+        flushBlock()
+    }
+
+    private fun emitFrame(
+        left: Float,
+        right: Float,
+    ) {
+        block[blockFillFrames * OFFLINE_OUTPUT_CHANNELS] = left
+        block[blockFillFrames * OFFLINE_OUTPUT_CHANNELS + 1] = right
+        blockFillFrames++
+        // Count frames as they enter the block (not when it flushes): timeline
+        // math must see the true stream end even with a partial block pending.
+        emittedTimelineFrames++
+        if (blockFillFrames == blockFrames) flushBlock()
+    }
+
+    private fun flushBlock() {
+        if (blockFillFrames <= 0) return
+        val frames = blockFillFrames
+        val out = if (frames == blockFrames) block.copyOf() else block.copyOf(frames * OFFLINE_OUTPUT_CHANNELS)
+        blockFillFrames = 0
+        sink(out)
+    }
+
+    private fun flushTail() {
+        var frame = 0
+        while (frame < tailValidFrames) {
+            val index = frameIndex(frame)
+            emitFrame(tailBuffer[index], tailBuffer[index + 1])
+            frame++
+        }
+        tailHead = 0
+        tailValidFrames = 0
+    }
+
+    private fun emitSilence(frames: Long) {
+        var remaining = frames
+        while (remaining > 0) {
+            if (blockFillFrames == 0 && remaining >= blockFrames) {
+                // Whole silent block without touching the scratch buffer.
+                block.fill(0f)
+                emittedTimelineFrames += blockFrames
+                remaining -= blockFrames
+                sink(block.copyOf())
+            } else {
+                emitFrame(0f, 0f)
+                remaining--
+            }
+        }
+    }
+
+    private fun frameIndex(frame: Int): Int = (tailHead + frame) % halfFadeFrames
 }

@@ -140,6 +140,12 @@ object AacPriming {
         sampleRate: Int = REFERENCE_SAMPLE_RATE,
     ): Long = frameIndex.toLong().coerceAtLeast(0L) * 1_000_000L / sampleRate.coerceAtLeast(1)
 
+    /** 64-bit input PTS for the Nth mixed PCM frame (prevents Int overflow past 12.4 h @ 48 kHz). */
+    fun inputPtsUs(
+        frameIndex: Long,
+        sampleRate: Int = REFERENCE_SAMPLE_RATE,
+    ): Long = frameIndex.coerceAtLeast(0L) * 1_000_000L / sampleRate.coerceAtLeast(1)
+
     /**
      * Drop the first [delayFrames] priming frames from interleaved PCM.
      * [channels] interleaved samples per frame; returns the trimmed array.
