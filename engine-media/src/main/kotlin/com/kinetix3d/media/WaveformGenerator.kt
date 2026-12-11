@@ -28,7 +28,10 @@ object PeaksCacheCodec {
         return buf.array()
     }
 
-    fun decode(bytes: ByteArray, expectedBuckets: Int): FloatArray? {
+    fun decode(
+        bytes: ByteArray,
+        expectedBuckets: Int,
+    ): FloatArray? {
         if (bytes.size < 12) return null
         val buf = ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN)
         val magic = buf.int
@@ -107,10 +110,13 @@ object WaveformGenerator {
                     val byteCount = (info.size / 2) * 2
                     if (buffer != null && byteCount > 0) {
                         val slice =
-                            buffer.duplicate().apply {
-                                position(info.offset)
-                                limit(info.offset + byteCount)
-                            }.slice().order(ByteOrder.nativeOrder())
+                            buffer
+                                .duplicate()
+                                .apply {
+                                    position(info.offset)
+                                    limit(info.offset + byteCount)
+                                }.slice()
+                                .order(ByteOrder.nativeOrder())
                         val samples = ShortArray(byteCount / 2)
                         slice.asShortBuffer().get(samples)
                         val bucket =
@@ -146,7 +152,7 @@ object WaveformGenerator {
     ): FloatArray {
         val count = buckets.coerceAtLeast(1)
         runCatching { cacheDir.mkdirs() }
-        val key = (fastFingerprint?.takeIf { it.isNotBlank() } ?: path.hashCode().toString()) + "_${count}.peaks"
+        val key = (fastFingerprint?.takeIf { it.isNotBlank() } ?: path.hashCode().toString()) + "_$count.peaks"
         val file = File(cacheDir, key)
         if (file.isFile) {
             val decoded = runCatching { PeaksCacheCodec.decode(file.readBytes(), count) }.getOrNull()

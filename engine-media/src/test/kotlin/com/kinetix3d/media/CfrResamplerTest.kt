@@ -37,10 +37,11 @@ class CfrResamplerTest {
         assertTrue(d.ptsUsList.size <= CfrResampler.MAX_DUPLICATE_FRAMES_PER_GAP)
         // next frame after fast-forward should be monotonic
         val d2 = r.evaluate(533_333L, 30)
-        val pts2 = when (d2) {
-            is CfrResampler.Decision.Emit -> d2.ptsUsList
-            is CfrResampler.Decision.Drop -> emptyList()
-        }
+        val pts2 =
+            when (d2) {
+                is CfrResampler.Decision.Emit -> d2.ptsUsList
+                is CfrResampler.Decision.Drop -> emptyList()
+            }
         if (pts2.isNotEmpty()) {
             assertTrue(pts2.first() >= d.ptsUsList.last())
         }
@@ -59,7 +60,10 @@ class CfrResamplerTest {
                         last = p
                     }
                 }
-                is CfrResampler.Decision.Drop -> Unit
+
+                is CfrResampler.Decision.Drop -> {
+                    Unit
+                }
             }
         }
     }
