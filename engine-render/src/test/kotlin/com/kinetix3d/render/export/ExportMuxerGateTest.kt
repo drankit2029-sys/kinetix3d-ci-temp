@@ -84,6 +84,34 @@ class AacPrimingTest {
     }
 
     @Test
+    fun `long input pts survives past twelve point four hours`() {
+        // 2_160_000_000 frames @ 48 kHz = 12.5 h; the Int overload would wrap.
+        assertEquals(45_000_000_000L, AacPriming.inputPtsUs(2_160_000_000L, 48_000))
+        // Default sample rate matches the explicit 48 kHz reference.
+        assertEquals(45_000_000_000L, AacPriming.inputPtsUs(2_160_000_000L))
+        // Negative indices clamp to zero.
+        assertEquals(0L, AacPriming.inputPtsUs(-5L, 48_000))
+    }
+
+    @Test
+    fun `per chunk pts is strictly monotonic across a 2048 frame block`() {
+        val blockFrames = 2_048L
+        val chunkFrames = 512L
+        val pts = ArrayList<Long>()
+        var frame = 0L
+        while (frame <= blockFrames) {
+            pts.add(AacPriming.inputPtsUs(frame, 48_000))
+            frame += chunkFrames
+        }
+        assertEquals(5, pts.size)
+        for (i in 1 until pts.size) {
+            assertTrue(pts[i] > pts[i - 1], "chunk PTS must strictly increase: ${pts[i]} <= ${pts[i - 1]}")
+        }
+        // The final chunk lands exactly on the full-block timestamp.
+        assertEquals(AacPriming.inputPtsUs(blockFrames, 48_000), pts.last())
+    }
+
+    @Test
     fun `trim priming removes whole frames only`() {
         // 3 frames of stereo after 2 priming frames.
         val pcm = floatArrayOf(0f, 0f, 0f, 0f, 1f, 2f, 3f, 4f, 5f, 6f)
