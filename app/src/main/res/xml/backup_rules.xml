@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<full-backup-content>
+    <exclude domain="file" path="proxies/" />
+    <exclude domain="external" path="proxies/" />
+    <exclude domain="file" path="extracted_audio/" />
+    <exclude domain="file" path="render_guard/" />
+    <exclude domain="sharedpref" path="kinetix_perms.xml" />
+</full-backup-content>

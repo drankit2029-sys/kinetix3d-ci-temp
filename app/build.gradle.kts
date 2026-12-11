@@ -5,8 +5,8 @@ plugins {
     alias(libs.plugins.compose.compiler)
 }
 
-// Release signing: environment variables win, then a gitignored keystore.properties.
-// When neither is present (CI), the release build falls back to debug signing.
+// Release signing: environment variables win, then gitignored keystore.properties.
+// Fail-closed by default for release tasks unless -PkinetixAllowDebugSign=true is passed explicitly.
 val keystorePropertiesFile = rootProject.file("keystore.properties")
 val keystoreProperties =
     Properties().apply {
@@ -19,18 +19,37 @@ fun signingValue(
     propertyKey: String,
     envKey: String,
 ): String? =
-    keystoreProperties.getProperty(propertyKey)?.takeIf { it.isNotBlank() }
-        ?: System.getenv(envKey)?.takeIf { it.isNotBlank() }
+    System.getenv(envKey)?.takeIf { it.isNotBlank() }
+        ?: keystoreProperties.getProperty(propertyKey)?.takeIf { it.isNotBlank() }
 
 val releaseKeystorePath = signingValue("storeFile", "KINETIX_KEYSTORE_PATH")
 val releaseKeystorePassword = signingValue("storePassword", "KINETIX_KEYSTORE_PASSWORD")
 val releaseKeyAlias = signingValue("keyAlias", "KINETIX_KEY_ALIAS")
 val releaseKeyPassword = signingValue("keyPassword", "KINETIX_KEY_PASSWORD")
+val releaseKeystoreFile = releaseKeystorePath?.let { file(it) }
 val hasReleaseSigning =
-    releaseKeystorePath != null &&
+    releaseKeystoreFile != null &&
+        releaseKeystoreFile.isFile &&
         releaseKeystorePassword != null &&
         releaseKeyAlias != null &&
         releaseKeyPassword != null
+val allowDebugSignRelease =
+    (findProperty("kinetixAllowDebugSign") as String?)?.equals("true", ignoreCase = true) == true
+val includeX86Abis =
+    (findProperty("includeX86Abis") as String?)?.equals("true", ignoreCase = true) == true
+val isX86_64Host = System.getProperty("os.arch") in setOf("x86_64", "amd64")
+val releaseAbis =
+    buildList {
+        add("arm64-v8a")
+        if (isX86_64Host) {
+            add("armeabi-v7a")
+            if (includeX86Abis) {
+                add("x86_64")
+            }
+        }
+    }
+val resolvedVersionCode = (findProperty("versionCode") as String?)?.toIntOrNull() ?: 1
+val resolvedVersionName = (findProperty("versionName") as String?)?.takeIf { it.isNotBlank() } ?: "1.0.0"
 
 android {
     namespace = "com.kinetix3d.studio"
@@ -43,8 +62,20 @@ android {
         applicationId = "com.kinetix3d.studio"
         minSdk = 26
         targetSdk = 37
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = resolvedVersionCode
+        versionName = resolvedVersionName
+    }
+
+    packaging {
+        jniLibs {
+            useLegacyPackaging = false
+        }
+    }
+
+    bundle {
+        abi { enableSplit = true }
+        density { enableSplit = true }
+        language { enableSplit = true }
     }
 
     signingConfigs {
@@ -60,15 +91,24 @@ android {
 
     buildTypes {
         release {
-            // Phase 6D R8: code + resource shrinking for the v1.0 release gate.
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
             )
+            ndk {
+                if (isX86_64Host) {
+                    debugSymbolLevel = "SYMBOL_TABLE"
+                }
+                abiFilters += releaseAbis
+            }
             signingConfig =
-                if (hasReleaseSigning) signingConfigs.getByName("release") else signingConfigs.getByName("debug")
+                when {
+                    hasReleaseSigning -> signingConfigs.getByName("release")
+                    allowDebugSignRelease -> signingConfigs.getByName("debug")
+                    else -> null
+                }
         }
     }
 
@@ -86,6 +126,24 @@ android {
         abortOnError = true
         checkReleaseBuilds = true
         warningsAsErrors = false
+    }
+}
+
+gradle.taskGraph.whenReady {
+    val releasePackageTasks = setOf(
+        ":app:bundleRelease",
+        ":app:assembleRelease",
+        ":app:packageRelease",
+        ":app:signReleaseBundle",
+    )
+    val requestingReleasePackage = allTasks.any { it.path in releasePackageTasks }
+    if (requestingReleasePackage && !hasReleaseSigning && !allowDebugSignRelease) {
+        throw GradleException(
+            "FAIL-CLOSED RELEASE SIGNING: :app:bundleRelease and :app:assembleRelease require " +
+                "KINETIX_KEYSTORE_PATH (existing file), KINETIX_KEYSTORE_PASSWORD, KINETIX_KEY_ALIAS, " +
+                "and KINETIX_KEY_PASSWORD (env vars or keystore.properties). " +
+                "Pass -PkinetixAllowDebugSign=true ONLY for local non-Play smoke builds.",
+        )
     }
 }
 
