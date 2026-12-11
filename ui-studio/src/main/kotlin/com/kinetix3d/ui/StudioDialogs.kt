@@ -1082,13 +1082,30 @@ internal fun StudioSidePanel(
         modifier.fillMaxSize(),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        ObsidianSegmentedBar(
-            items = tabSpec.tabTitles,
-            selectedIndex = selectedTabIndex,
-            onSelect = { idx -> holder.sidePanelTabState.intValue = tabSpec.tabIds[idx] },
-            minTouchTarget = minTouchTarget.coerceAtLeast(44.dp),
-            modifier = Modifier.fillMaxWidth(),
-        )
+        // 8 deck tabs in a ~280.dp rail overflow a single scrollable row (last tab
+        // clipped at the edge); two equal-weight rows of 4 keep every label visible.
+        val tabRows =
+            if (tabSpec.tabTitles.size > 5) {
+                tabSpec.tabTitles.chunked(4)
+            } else {
+                listOf(tabSpec.tabTitles)
+            }
+        tabRows.forEachIndexed { rowIndex, rowTitles ->
+            val rowStart = rowIndex * 4
+            ObsidianSegmentedBar(
+                items = rowTitles,
+                selectedIndex =
+                    if (selectedTabIndex in rowStart until rowStart + rowTitles.size) {
+                        selectedTabIndex - rowStart
+                    } else {
+                        -1
+                    },
+                onSelect = { idx -> holder.sidePanelTabState.intValue = tabSpec.tabIds[rowStart + idx] },
+                minTouchTarget = minTouchTarget.coerceAtLeast(44.dp),
+                modifier = Modifier.fillMaxWidth(),
+                equalWeight = true,
+            )
+        }
         if (usesOuterSidePanelScroll(effectiveTab)) {
             // .verticalScroll applied inside ONLY tabs 0..3 (FX, Media, Export, Device)
             Column(

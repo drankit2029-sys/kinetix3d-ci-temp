@@ -21,6 +21,7 @@ import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -36,12 +37,17 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -919,39 +925,92 @@ internal fun StudioTopBar(
 ) {
     val timeline = holder.timeline
     val isCompactPortrait = layoutMode == StudioLayoutMode.COMPACT_PORTRAIT
-    // Scrollable top bar on portrait + foldable so 673dp foldable never crushes the Project pill.
-    val scrollableTopBar =
-        layoutMode == StudioLayoutMode.COMPACT_PORTRAIT || layoutMode == StudioLayoutMode.MEDIUM_FOLDABLE
-    Row(
-        modifier =
-            modifier
-                .fillMaxWidth()
-                .padding(horizontal = 10.dp)
-                .then(
-                    if (scrollableTopBar) {
-                        Modifier.horizontalScroll(rememberScrollState())
-                    } else {
-                        Modifier
-                    },
-                ),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
+    val isCompactLandscape = layoutMode == StudioLayoutMode.COMPACT_LANDSCAPE
+    // Bounded, non-scrolling row tiered by the actual available width. The old
+    // horizontalScroll + weight(1f) leading row collapsed the project pill to a
+    // sliver on foldable (weighted child measured in infinite width) and pushed
+    // redo/settings/audio off-screen at 320.dp. Secondary actions move to the
+    // overflow menu instead; the pill keeps a 120.dp floor (text ellipsizes).
+    BoxWithConstraints(modifier = modifier) {
+        val availableWidth = maxWidth
+        val fullTier = availableWidth >= 840.dp
+        // Wordmark yields only on portrait phones (< 600.dp); segmented at >= 660.dp
+        // so wordmark + pill(120.dp) + actions always fit (673.dp foldable included).
+        val showWordmark = availableWidth >= 600.dp
+        val showSegmentedBar = availableWidth >= 660.dp
+        val showSettings = fullTier
+        val showInspector = isCompactPortrait && availableWidth >= 480.dp
+        val showSearch = fullTier
+        val showPresets = fullTier
+        // Audio Mixer stays omitted on COMPACT_LANDSCAPE (32.dp bar; FX drawer Audio tab there).
+        val showAudioMixer = fullTier && !isCompactLandscape
+        val showOverflow =
+            !showSegmentedBar ||
+                !showSettings ||
+                !showSearch ||
+                !showPresets ||
+                (isCompactPortrait && !showInspector) ||
+                (!isCompactLandscape && !showAudioMixer)
+        val ultraCompact = availableWidth < 360.dp
+        // 32.dp here still renders a 36.dp button (20.dp icon + 8.dp padding); never below the 24.dp floor.
+        val iconTouchTarget = if (ultraCompact) 32.dp else minTouchTarget.coerceAtLeast(32.dp)
+        val rowSpacing =
+            when {
+                ultraCompact -> 2.dp
+                fullTier -> 6.dp
+                else -> 4.dp
+            }
+        val horizontalPadding =
+            when {
+                ultraCompact -> 6.dp
+                fullTier -> 10.dp
+                else -> 8.dp
+            }
+        val exportHorizontalPadding = if (availableWidth < 600.dp) 10.dp else 14.dp
+        val visibleIconCount =
+            listOf(showSettings, showInspector, showOverflow, showSearch, showPresets, showAudioMixer)
+                .count { it } + 2 // undo + redo are always visible
+        val childCount =
+            visibleIconCount +
+                (if (showSegmentedBar) 1 else 0) +
+                1 + // Export
+                1 + // project pill
+                1 + // spacer
+                (if (showWordmark) 1 else 0)
+        val iconActualWidth = maxOf(iconTouchTarget, 36.dp)
+        // Reserve room for every always-visible action (76.dp is a generous Export
+        // allowance) so the pill cap never pushes a sibling off the right edge.
+        val reservedWidth =
+            horizontalPadding * 2 +
+                rowSpacing * (childCount - 1) +
+                iconActualWidth * visibleIconCount +
+                76.dp +
+                (if (showSegmentedBar) 200.dp else 0.dp) +
+                (if (showWordmark) 112.dp else 0.dp)
+        val projectPillMaxWidth = (availableWidth - reservedWidth).coerceIn(120.dp, 260.dp)
+        var overflowOpen by remember { mutableStateOf(false) }
         Row(
-            modifier = if (isCompactPortrait) Modifier else Modifier.weight(1f),
+            modifier =
+                Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = horizontalPadding),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            horizontalArrangement = Arrangement.spacedBy(rowSpacing),
         ) {
-            Text(
-                text = "Kinetix3D",
-                color = KinetixCyan,
-                fontSize = 18.sp,
-                fontWeight = androidx.compose.ui.text.font.FontWeight.Bold,
-                maxLines = 1,
-            )
+            if (showWordmark) {
+                Text(
+                    text = "Kinetix3D",
+                    color = KinetixCyan,
+                    fontSize = 18.sp,
+                    fontWeight = androidx.compose.ui.text.font.FontWeight.Bold,
+                    maxLines = 1,
+                    softWrap = false,
+                )
+            }
             Box(
                 modifier =
                     Modifier
+                        .widthIn(min = 120.dp, max = projectPillMaxWidth)
                         .background(ObsidianCard, RoundedCornerShape(999.dp))
                         .border(1.dp, ObsidianHairline, RoundedCornerShape(999.dp))
                         .clickable { holder.showProjectsState.value = true }
@@ -962,105 +1021,203 @@ internal fun StudioTopBar(
                     color = InkPrimary,
                     fontSize = 11.sp,
                     maxLines = 1,
+                    softWrap = false,
                     overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
                 )
             }
-        }
-        ObsidianIconButton(
-            icon = StudioIcons.Undo,
-            contentDescription = "Undo",
-            onClick = { timeline.undo() },
-            minTouchTarget = minTouchTarget,
-            enabled = timeline.canUndo,
-            tint = InkSecondary,
-        )
-        ObsidianIconButton(
-            icon = StudioIcons.Redo,
-            contentDescription = "Redo",
-            onClick = { timeline.redo() },
-            minTouchTarget = minTouchTarget,
-            enabled = timeline.canRedo,
-            tint = InkSecondary,
-        )
-        ObsidianIconButton(
-            icon = StudioIcons.Settings,
-            contentDescription = "Settings",
-            onClick = { holder.showSettingsState.value = true },
-            minTouchTarget = minTouchTarget,
-            tint = InkSecondary,
-        )
-        if (layoutMode == StudioLayoutMode.COMPACT_PORTRAIT) {
+            Spacer(Modifier.weight(1f))
             ObsidianIconButton(
-                icon = StudioIcons.Sliders,
-                contentDescription = "Inspector",
-                onClick = { holder.showPortraitSheetState.value = true },
-                minTouchTarget = minTouchTarget,
+                icon = StudioIcons.Undo,
+                contentDescription = "Undo",
+                onClick = { timeline.undo() },
+                minTouchTarget = iconTouchTarget,
+                enabled = timeline.canUndo,
                 tint = InkSecondary,
             )
-        }
-        // Phase 5D: TIMELINE <-> NODE_STUDIO workspace toggle (clock stays hoisted)
-        // TASK-007I-D portrait crash guard: the segmented bar contains its own
-        // horizontalScroll; inside a scrollable top bar it would otherwise be
-        // measured with infinite width (IllegalStateException on device). A
-        // bounded width keeps its natural ~188.dp size finite. Applies to every
-        // scrollable top bar (compact portrait AND medium foldable 673dp).
-        ObsidianSegmentedBar(
-            modifier = if (scrollableTopBar) Modifier.widthIn(max = 200.dp) else Modifier,
-            items = listOf("Timeline", "Node Studio"),
-            selectedIndex =
-                if (holder.workspaceModeState.value == StudioWorkspaceMode.NODE_STUDIO) {
-                    1
-                } else {
-                    0
-                },
-            onSelect = { idx ->
-                holder.workspaceModeState.value =
-                    if (idx == 1) StudioWorkspaceMode.NODE_STUDIO else StudioWorkspaceMode.TIMELINE
-            },
-            minTouchTarget = minTouchTarget,
-        )
-        ObsidianIconButton(
-            icon = StudioIcons.Search,
-            contentDescription = "Operator search",
-            onClick = { holder.showOperatorSearchState.value = true },
-            minTouchTarget = minTouchTarget,
-            tint = InkSecondary,
-        )
-        ObsidianIconButton(
-            icon = StudioIcons.Sliders,
-            contentDescription = "Presets",
-            onClick = { holder.nodeGraph.showPresetManagerState.value = true },
-            minTouchTarget = minTouchTarget,
-            tint = InkSecondary,
-        )
-        // Audio Mixer entry (omitted on COMPACT_LANDSCAPE: top bar clamped to 32.dp there;
-        // landscape users open it via the FX drawer Audio tab / Tools EQ).
-        if (layoutMode != StudioLayoutMode.COMPACT_LANDSCAPE) {
             ObsidianIconButton(
-                icon = StudioIcons.DetachAudio,
-                contentDescription = "Audio Mixer",
-                onClick = { holder.showEqState.value = true },
-                minTouchTarget = minTouchTarget.coerceAtLeast(44.dp),
+                icon = StudioIcons.Redo,
+                contentDescription = "Redo",
+                onClick = { timeline.redo() },
+                minTouchTarget = iconTouchTarget,
+                enabled = timeline.canRedo,
                 tint = InkSecondary,
             )
-        }
-        Box(
-            modifier =
-                Modifier
-                    .defaultMinSize(minHeight = minTouchTarget)
-                    .background(KinetixCyan, RoundedCornerShape(999.dp))
-                    .clickable {
-                        // Unified Export: opens ExportStudioSheet on all 5 form factors.
-                        holder.export.showExportSheetState.value = true
-                    }.padding(horizontal = 14.dp, vertical = 8.dp),
-            contentAlignment = Alignment.Center,
-        ) {
-            Text(
-                "Export",
-                color = KinetixOnCyan,
-                fontSize = 12.sp,
-                fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold,
-            )
+            if (showSettings) {
+                ObsidianIconButton(
+                    icon = StudioIcons.Settings,
+                    contentDescription = "Settings",
+                    onClick = { holder.showSettingsState.value = true },
+                    minTouchTarget = iconTouchTarget,
+                    tint = InkSecondary,
+                )
+            }
+            if (showInspector) {
+                ObsidianIconButton(
+                    icon = StudioIcons.Sliders,
+                    contentDescription = "Inspector",
+                    onClick = { holder.showPortraitSheetState.value = true },
+                    minTouchTarget = iconTouchTarget,
+                    tint = InkSecondary,
+                )
+            }
+            // Phase 5D: TIMELINE <-> NODE_STUDIO workspace toggle (clock stays hoisted).
+            // Bounded width keeps its natural ~188.dp size finite inside this row.
+            if (showSegmentedBar) {
+                ObsidianSegmentedBar(
+                    modifier = Modifier.widthIn(max = 200.dp),
+                    items = listOf("Timeline", "Node Studio"),
+                    selectedIndex =
+                        if (holder.workspaceModeState.value == StudioWorkspaceMode.NODE_STUDIO) {
+                            1
+                        } else {
+                            0
+                        },
+                    onSelect = { idx ->
+                        holder.workspaceModeState.value =
+                            if (idx == 1) StudioWorkspaceMode.NODE_STUDIO else StudioWorkspaceMode.TIMELINE
+                    },
+                    minTouchTarget = iconTouchTarget,
+                )
+            }
+            if (showSearch) {
+                ObsidianIconButton(
+                    icon = StudioIcons.Search,
+                    contentDescription = "Operator search",
+                    onClick = { holder.showOperatorSearchState.value = true },
+                    minTouchTarget = iconTouchTarget,
+                    tint = InkSecondary,
+                )
+            }
+            if (showPresets) {
+                ObsidianIconButton(
+                    icon = StudioIcons.Sliders,
+                    contentDescription = "Presets",
+                    onClick = { holder.nodeGraph.showPresetManagerState.value = true },
+                    minTouchTarget = iconTouchTarget,
+                    tint = InkSecondary,
+                )
+            }
+            if (showAudioMixer) {
+                ObsidianIconButton(
+                    icon = StudioIcons.DetachAudio,
+                    contentDescription = "Audio Mixer",
+                    onClick = { holder.showEqState.value = true },
+                    minTouchTarget = iconTouchTarget.coerceAtLeast(44.dp),
+                    tint = InkSecondary,
+                )
+            }
+            if (showOverflow) {
+                Box {
+                    ObsidianIconButton(
+                        icon = StudioIcons.MoreVert,
+                        contentDescription = "More actions",
+                        onClick = { overflowOpen = true },
+                        minTouchTarget = iconTouchTarget,
+                        tint = InkSecondary,
+                    )
+                    DropdownMenu(expanded = overflowOpen, onDismissRequest = { overflowOpen = false }) {
+                        if (!showSettings) {
+                            DropdownMenuItem(
+                                text = { Text("Settings", maxLines = 1) },
+                                onClick = {
+                                    overflowOpen = false
+                                    holder.showSettingsState.value = true
+                                },
+                            )
+                        }
+                        if (isCompactPortrait && !showInspector) {
+                            DropdownMenuItem(
+                                text = { Text("Inspector", maxLines = 1) },
+                                onClick = {
+                                    overflowOpen = false
+                                    holder.showPortraitSheetState.value = true
+                                },
+                            )
+                        }
+                        if (!showSegmentedBar) {
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        if (holder.workspaceModeState.value == StudioWorkspaceMode.TIMELINE) {
+                                            "✓ Timeline"
+                                        } else {
+                                            "Timeline"
+                                        },
+                                        maxLines = 1,
+                                    )
+                                },
+                                onClick = {
+                                    overflowOpen = false
+                                    holder.workspaceModeState.value = StudioWorkspaceMode.TIMELINE
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        if (holder.workspaceModeState.value == StudioWorkspaceMode.NODE_STUDIO) {
+                                            "✓ Node Studio"
+                                        } else {
+                                            "Node Studio"
+                                        },
+                                        maxLines = 1,
+                                    )
+                                },
+                                onClick = {
+                                    overflowOpen = false
+                                    holder.workspaceModeState.value = StudioWorkspaceMode.NODE_STUDIO
+                                },
+                            )
+                        }
+                        if (!showSearch) {
+                            DropdownMenuItem(
+                                text = { Text("Operator search", maxLines = 1) },
+                                onClick = {
+                                    overflowOpen = false
+                                    holder.showOperatorSearchState.value = true
+                                },
+                            )
+                        }
+                        if (!showPresets) {
+                            DropdownMenuItem(
+                                text = { Text("Presets", maxLines = 1) },
+                                onClick = {
+                                    overflowOpen = false
+                                    holder.nodeGraph.showPresetManagerState.value = true
+                                },
+                            )
+                        }
+                        if (!isCompactLandscape && !showAudioMixer) {
+                            DropdownMenuItem(
+                                text = { Text("Audio Mixer", maxLines = 1) },
+                                onClick = {
+                                    overflowOpen = false
+                                    holder.showEqState.value = true
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+            Box(
+                modifier =
+                    Modifier
+                        .defaultMinSize(minHeight = iconTouchTarget)
+                        .background(KinetixCyan, RoundedCornerShape(999.dp))
+                        .clickable {
+                            // Unified Export: opens ExportStudioSheet on all 5 form factors.
+                            holder.export.showExportSheetState.value = true
+                        }.padding(horizontal = exportHorizontalPadding, vertical = 8.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    "Export",
+                    color = KinetixOnCyan,
+                    fontSize = 12.sp,
+                    fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold,
+                    maxLines = 1,
+                    softWrap = false,
+                )
+            }
         }
     }
 }
