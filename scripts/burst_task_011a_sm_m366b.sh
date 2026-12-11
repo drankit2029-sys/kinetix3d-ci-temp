@@ -849,8 +849,130 @@ test "$DAG_READY" -eq 1 || { echo "FAIL: Imported fixture did not reach backend=
 
 tap_display0_ui "FX" "bottom"
 tap_display0_ui "+ Add Effect" "any"
-scroll_and_tap_display0 "Warp" "any" "contains"
+# Add Operator sheet determinism (OperatorDeepSearchSheet.kt): results are
+# searchOperators(index, query, categoryFilter) and OperatorSearchIndex
+# returns emptyList() for a blank query, so the sheet opens with NO result
+# rows in any category -- tapping Warp's category chip "Distort" (DISTORT ->
+# "Distort", KinetixOperatorSchema.kt warp category) alone still shows
+# nothing, and scrolling the empty list never reveals Warp. Warp
+# (displayName "Warp") only appears after typing in the search field
+# (content-desc "Operator search field"); its result row shows text "Warp"
+# with subtext "DISTORT". The search-field node (43px) and chip text nodes
+# (39px) fall under find_display0_node's 48px min-height filter, and after
+# typing the EditText itself carries text "Warp" above the results, so tap
+# exact dump bounds per stage and require the result below the field.
+if ! python3 - "$PHONE" "$OUT_DIR/ui_display0.xml" << 'PY'
+import re, subprocess, sys, time
+import xml.etree.ElementTree as ET
+
+
+phone, out_xml = sys.argv[1], sys.argv[2]
+
+
+def fail(stage, detail):
+    print(f"FAIL: Add Operator sheet stage={stage}: {detail}", file=sys.stderr)
+    raise SystemExit(1)
+
+
+def dump_nodes(stage):
+    for _ in range(3):
+        r = subprocess.run(
+            ["adb", "-s", phone, "shell",
+             "uiautomator dump /sdcard/kinetix_ui.xml >/dev/null 2>&1 && cat /sdcard/kinetix_ui.xml"],
+            capture_output=True, text=True,
+        )
+        if "<hierarchy" in r.stdout:
+            open(out_xml, "w", encoding="utf-8").write(r.stdout)
+            return list(ET.fromstring(r.stdout).iter("node"))
+        time.sleep(0.5)
+    fail(stage, "uiautomator dump failed after 3 attempts")
+
+
+def center(node):
+    m = re.match(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", node.attrib.get("bounds", ""))
+    if not m:
+        return None
+    x1, y1, x2, y2 = map(int, m.groups())
+    return ((x1 + x2) // 2, (y1 + y2) // 2, y1, y2)
+
+
+def tap_at(stage, cx, cy):
+    subprocess.run(["adb", "-s", phone, "shell", "input", "-d", "0", "tap", str(cx), str(cy)],
+                   capture_output=True, text=True)
+    time.sleep(1)
+
+
+def tap_exact(stage, attr, value):
+    for node in dump_nodes(stage):
+        if (node.attrib.get(attr) or "").strip() == value:
+            c = center(node)
+            if c:
+                tap_at(stage, c[0], c[1])
+                print(f"ADD_OPERATOR_STAGE_PASS({stage}): tapped {value!r} at {c[0]},{c[1]}")
+                return
+    fail(stage, f"node {attr}={value!r} not found in Add Operator sheet dump")
+
+
+# Stage 1: Warp's category chip (narrows results to DISTORT operators).
+tap_exact("distort_chip", "text", "Distort")
+
+# Stage 2: focus the search field, then type the query that populates results.
+tap_exact("search_field", "content-desc", "Operator search field")
+r = subprocess.run(["adb", "-s", phone, "shell", "input", "text", "Warp"],
+                   capture_output=True, text=True)
+if r.returncode != 0:
+    fail("warp_search_input", f"adb input text Warp failed rc={r.returncode} {r.stderr.strip()}")
+print("ADD_OPERATOR_STAGE_PASS(warp_search_input): typed 'Warp'")
+
+# Stage 3: tap the Warp result row below the search field (never the
+# EditText, which itself carries the typed text "Warp" above the results).
+for _ in range(5):
+    time.sleep(1)
+    nodes = dump_nodes("warp_result")
+    field_bottom = None
+    for node in nodes:
+        if (node.attrib.get("content-desc") or "").strip() == "Operator search field":
+            c = center(node)
+            if c:
+                field_bottom = c[3]
+                break
+    if field_bottom is None:
+        continue
+    candidates = []
+    for node in nodes:
+        if (node.attrib.get("text") or "").strip() != "Warp":
+            continue
+        if node.attrib.get("class") == "android.widget.EditText":
+            continue
+        c = center(node)
+        if c and c[2] >= field_bottom + 20:
+            candidates.append((c[2], c[0], c[1]))
+    if candidates:
+        candidates.sort()
+        _, cx, cy = candidates[0]
+        tap_at("warp_result", cx, cy)
+        print(f"ADD_OPERATOR_STAGE_PASS(warp_result): tapped Warp result at {cx},{cy}")
+        raise SystemExit(0)
+fail("warp_result", "no 'Warp' result row below the search field within 5s of typing 'Warp'")
+PY
+then
+  echo "FAIL: Add Operator Warp navigation failed (stages: distort_chip, search_field, warp_search_input, warp_result) on Display 0" >&2
+  exit 1
+fi
 sleep 1
+WARP_ADDED=0
+for _ in $(seq 1 5); do
+  if find_display0_node "FX Stack (1)" "any" "exact" >/dev/null 2>&1; then
+    WARP_ADDED=1
+    break
+  fi
+  sleep 1
+done
+if [ "$WARP_ADDED" -ne 1 ]; then
+  echo "FAIL: Warp operator not added to FX stack (expected 'FX Stack (1)') after tapping Warp result in Add Operator sheet" >&2
+  exit 1
+fi
+echo "WARP_FX_STACK_PASS: Warp added (FX Stack (1))"
 
 
 # ---- 3. Real Export Flow Verification on Display 0 ----
