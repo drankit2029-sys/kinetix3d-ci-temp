@@ -10,7 +10,9 @@ package com.kinetix3d.studio
 
 import android.app.Application
 import android.content.ComponentCallbacks2
+import android.content.pm.ApplicationInfo
 import android.os.Build
+import android.os.StrictMode
 import android.util.Log
 import com.kinetix3d.media.DecoderPool
 import com.kinetix3d.model.DeviceCapabilityProfile
@@ -54,6 +56,7 @@ class KinetixApplication : Application() {
     /** Process-scoped offscreen export GL session reused across GIF/sequence exports. */
     val offscreenReaderCache: OffscreenReaderCache = OffscreenReaderCache()
 
+    @Volatile
     private var trimRegistration: AutoCloseable? = null
 
     /**
@@ -93,9 +96,20 @@ class KinetixApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        if ((applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+            StrictMode.setThreadPolicy(
+                StrictMode.ThreadPolicy
+                    .Builder()
+                    .detectDiskReads()
+                    .detectDiskWrites()
+                    .penaltyLog()
+                    .build(),
+            )
+        }
         // Context-dependent state is created here: Application property
         // initializers run before attachBaseContext.
-        remoteConfigStore = RemoteConfigStore(File(noBackupFilesDir, "remote_config.json"))
+        remoteConfigStore =
+            RemoteConfigStore(File(File(applicationInfo.dataDir, "no_backup"), "remote_config.json"))
         diagnosticRingBuffer = DiagnosticRingBuffer()
         quirks =
             combine(deviceProfile, remoteConfigStore.config) { profile, killSwitch ->
@@ -107,8 +121,7 @@ class KinetixApplication : Application() {
                 )
             }.stateIn(appScope, SharingStarted.Eagerly, GpuCodecQuirks())
         val profiler = HardwareCapabilityProfiler(this)
-        val cachedProfile = profiler.loadCachedProfile()
-        val initialProfile = cachedProfile ?: DeviceCapabilityProfile.tier2Default(approximate = true)
+        val initialProfile = DeviceCapabilityProfile.tier2Default(approximate = true)
         mutableDeviceProfile.value = initialProfile
         decoderPool.updateCapacity(initialProfile.maxHwDecoders.coerceAtLeast(1))
         val initialApi = PlatformApiProvider.create(this, initialProfile)
@@ -117,14 +130,14 @@ class KinetixApplication : Application() {
 
         appScope.launch {
             inspectRenderGuard()
+            val cachedProfile = withContext(Dispatchers.IO) { profiler.loadCachedProfile() }
+            if (cachedProfile != null && cachedProfile != mutableDeviceProfile.value) {
+                applyResolvedProfile(cachedProfile)
+            }
             if (cachedProfile == null || cachedProfile.approximate) {
                 val probedProfile = profiler.runFirstBootBenchmark()
                 if (probedProfile != mutableDeviceProfile.value) {
-                    mutableDeviceProfile.value = probedProfile
-                    decoderPool.updateCapacity(probedProfile.maxHwDecoders.coerceAtLeast(1))
-                    val newApi = PlatformApiProvider.create(this@KinetixApplication, probedProfile)
-                    platformApiOrNull = newApi
-                    attachThermalListener(newApi)
+                    applyResolvedProfile(probedProfile)
                 }
             }
         }
@@ -146,12 +159,28 @@ class KinetixApplication : Application() {
     private fun currentSocModel(): String =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) Build.SOC_MODEL else Build.HARDWARE
 
+    @Synchronized
+    private fun applyResolvedProfile(profile: DeviceCapabilityProfile) {
+        mutableDeviceProfile.value = profile
+        decoderPool.updateCapacity(profile.maxHwDecoders.coerceAtLeast(1))
+        val newApi = PlatformApiProvider.create(this, profile)
+        platformApiOrNull = newApi
+        attachThermalListener(newApi)
+    }
+
+    @Synchronized
     private fun attachThermalListener(api: PlatformApi) {
         trimRegistration?.close()
         trimRegistration =
             api.thermalAndMemory.registerTrimCallback { reason ->
                 proxyPreemptionController.onTrimReason(reason)
             }
+    }
+
+    @Synchronized
+    private fun detachThermalListener() {
+        trimRegistration?.close()
+        trimRegistration = null
     }
 
     private suspend fun inspectRenderGuard() {
@@ -185,7 +214,7 @@ class KinetixApplication : Application() {
     }
 
     override fun onTerminate() {
-        trimRegistration?.close()
+        detachThermalListener()
         decoderPool.close()
         appScope.cancel()
         super.onTerminate()

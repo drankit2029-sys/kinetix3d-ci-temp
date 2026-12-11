@@ -241,7 +241,6 @@ fun KinetixStudioApp(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val prefs = remember { context.getSharedPreferences("kinetix", Context.MODE_PRIVATE) }
     val configuration = LocalConfiguration.current
     val density = LocalDensity.current
     val holder =
@@ -556,7 +555,6 @@ fun KinetixStudioApp(
     // ---- Coordinator wiring (idempotent; refreshes captured composition values) ----
     SideEffect {
         media.context = context
-        media.prefs = prefs
         media.scope = scope
         media.decoderPool = decoderPool
         media.canStartProxy = canStartProxy
@@ -568,7 +566,15 @@ fun KinetixStudioApp(
         media.playheadUsProvider = { playheadUsState.longValue }
         media.applyEdit = timeline::applyEdit
         media.onPlayheadChange = playback::onPlayheadChange
-        media.saveSourcePath = { prefs.edit().putString("source_path", it).apply() }
+        media.saveSourcePath = { path ->
+            scope.launch(Dispatchers.IO) {
+                context.applicationContext
+                    .getSharedPreferences("kinetix", Context.MODE_PRIVATE)
+                    .edit()
+                    .putString("source_path", path)
+                    .apply()
+            }
+        }
         media.persistSnapshot = { state, message ->
             projectStore?.let { store ->
                 scope.launch {
@@ -659,31 +665,36 @@ fun KinetixStudioApp(
     // TASK-FIX-001: never blindly hand an unvalidated persisted source_path to the
     // renderer on cold launch; validate on IO and fall back to a clean canvas.
     LaunchedEffect(Unit) {
-        withContext(Dispatchers.IO) {
-            val saved = prefs.getString("source_path", null)
-            if (saved != null) {
-                when (val validation = MediaSourcePathValidator.validateLocalPath(saved)) {
-                    is MediaSourceValidation.Valid -> {
+        val appPrefs =
+            withContext(Dispatchers.IO) {
+                val prefs =
+                    context.applicationContext.getSharedPreferences("kinetix", Context.MODE_PRIVATE)
+                val saved = prefs.getString("source_path", null)
+                if (saved != null) {
+                    when (val validation = MediaSourcePathValidator.validateLocalPath(saved)) {
+                        is MediaSourceValidation.Valid -> {
+                            media.activeMediaPathState.value = validation.path
+                        }
+
+                        else -> {
+                            Log.w("KinetixMedia", "Clearing stale/non-local source_path=$saved ($validation)")
+                            prefs.edit().remove("source_path").apply()
+                            media.mediaErrorState.value = null
+                            val fallback =
+                                mediaPath?.let { MediaSourcePathValidator.validateLocalPath(it) }
+                            media.activeMediaPathState.value =
+                                (fallback as? MediaSourceValidation.Valid)?.path
+                        }
+                    }
+                } else if (mediaPath != null) {
+                    val validation = MediaSourcePathValidator.validateLocalPath(mediaPath)
+                    if (validation is MediaSourceValidation.Valid) {
                         media.activeMediaPathState.value = validation.path
                     }
-
-                    else -> {
-                        Log.w("KinetixMedia", "Clearing stale/non-local source_path=$saved ($validation)")
-                        prefs.edit().remove("source_path").apply()
-                        media.mediaErrorState.value = null
-                        val fallback =
-                            mediaPath?.let { MediaSourcePathValidator.validateLocalPath(it) }
-                        media.activeMediaPathState.value =
-                            (fallback as? MediaSourceValidation.Valid)?.path
-                    }
                 }
-            } else if (mediaPath != null) {
-                val validation = MediaSourcePathValidator.validateLocalPath(mediaPath)
-                if (validation is MediaSourceValidation.Valid) {
-                    media.activeMediaPathState.value = validation.path
-                }
+                prefs
             }
-        }
+        media.prefs = appPrefs
     }
     LaunchedEffect(deviceProfile) {
         val profile = deviceProfile ?: return@LaunchedEffect
@@ -804,7 +815,8 @@ fun KinetixStudioApp(
             (fromPool + extras).distinctBy { it.second }
         }
     LaunchedEffect(distinctAssets) {
-        media.generateThumbnailsAndWaveforms(distinctAssets, context.cacheDir)
+        val cacheDir = withContext(Dispatchers.IO) { context.cacheDir }
+        media.generateThumbnailsAndWaveforms(distinctAssets, cacheDir)
     }
     val thumbnails =
         remember(timelineProject, thumbnailsByPath, assetPaths, activeMediaPath) {
