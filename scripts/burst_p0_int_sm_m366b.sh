@@ -1676,17 +1676,128 @@ A7_TOP_Y="${A7_ANCHOR_XY#* }"
 A7_OVERFLOW_XY="$(find_node_bounds "More actions" "any" "0" 2>/dev/null || true)"
 test -n "$A7_OVERFLOW_XY" || { echo "FAIL: A7.2 'More actions' overflow button not found in top bar (anchor y=$A7_TOP_Y)" >&2; exit 1; }
 # shellcheck disable=SC2086
-adb -s "$PHONE" shell input -d 0 tap $A7_OVERFLOW_XY
+adb -s "$PHONE" shell input -d 0 tap $A7_OVERFLOW_XY || { echo "FAIL: A7.2 'More actions' overflow tap (adb input) failed" >&2; exit 1; }
 sleep 1.0
-A7_PRESETS_XY="$(find_node_bounds "Presets" "any" "0" 2>/dev/null || true)"
-test -n "$A7_PRESETS_XY" || { echo "FAIL: A7.2 overflow opened but 'Presets' item not found in overflow menu" >&2; exit 1; }
-# shellcheck disable=SC2086
-adb -s "$PHONE" shell input -d 0 tap $A7_PRESETS_XY
-sleep 1.0
-A7_SHARE_XY="$(find_node_bounds "Share / Import Card" "any" "0")"
+# Overflow-menu "Presets" centre-tap (mirror burst_task_011a §4 pattern from
+# 4697efa): the menu item's text node is ~45px tall on SM-M366B inside its
+# ~135px clickable parent row (§4's global finder rejects such nodes at its
+# 48px minimum; here a one-shot global-finder lookup intermittently misses
+# the item as bounds vary with font scale/menu state and a single dump can
+# land mid-animation, which failed B3 at 963cbce). Locate the exact
+# "Presets" node with local sane bounds (fully on-screen, w>=24px, h>=20px;
+# global finder untouched), polling across dumps,
+# tap its centre (inside the clickable parent), and verify the Preset
+# Manager opened ("Share / Import Card" node appears) before the existing
+# Share-row assert/tap below. One retry re-opens the overflow, mirroring §4.
+A7_SZ="$(get_display0_size)"
+A7_SW="${A7_SZ%x*}"
+A7_SH="${A7_SZ#*x}"
+{ [ -n "$A7_SW" ] && [ -n "$A7_SH" ]; } || { echo "FAIL: A7.2 could not determine Display 0 size for Presets centre-tap (got '$A7_SZ')" >&2; exit 1; }
+A7_PRESETS_TAPPED=0
+for A7_PRESETS_ATTEMPT in 1 2; do
+  if python3 - "$PHONE" "$OUT_DIR/ui_dump.xml" "$A7_SW" "$A7_SH" "$A7_PRESETS_ATTEMPT" << 'PY'
+import re, subprocess, sys, time
+import xml.etree.ElementTree as ET
+
+
+phone, out_xml, sw, sh, attempt_s = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), sys.argv[5]
+stage = f"presets_entry_attempt{attempt_s}"
+
+
+def fail(s, detail):
+    print(f"FAIL: A7.2 center-tap stage={s}: {detail}", file=sys.stderr)
+    raise SystemExit(1)
+
+
+def dump_nodes(s):
+    for _ in range(3):
+        r = subprocess.run(
+            ["adb", "-s", phone, "shell",
+             "uiautomator dump /sdcard/kinetix_ui.xml >/dev/null 2>&1 && cat /sdcard/kinetix_ui.xml"],
+            capture_output=True, text=True,
+        )
+        if "<hierarchy" in r.stdout:
+            open(out_xml, "w", encoding="utf-8").write(r.stdout)
+            return list(ET.fromstring(r.stdout).iter("node"))
+        time.sleep(0.5)
+    fail(s, "uiautomator dump failed after 3 attempts")
+
+
+def parse_bounds(node):
+    m = re.match(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", node.attrib.get("bounds", ""))
+    if not m:
+        return None
+    return tuple(map(int, m.groups()))
+
+
+def exact_candidates(nodes, value):
+    # Local sane-bounds bypass (see shell comment): fully on-screen exact
+    # text/content-desc match, w>=24px (same as global finder), h>=20px,
+    # polled across dumps instead of a one-shot global-finder lookup.
+    candidates = []
+    seen = []
+    for node in nodes:
+        if (node.attrib.get("text") or "").strip() != value and (node.attrib.get("content-desc") or "").strip() != value:
+            continue
+        b = parse_bounds(node)
+        if b is None:
+            continue
+        x1, y1, x2, y2 = b
+        seen.append(node.attrib.get("bounds", ""))
+        if x1 >= 0 and x2 <= sw and y1 >= 0 and y2 <= sh and (x2 - x1) >= 24 and (y2 - y1) >= 20:
+            candidates.append((y1, x1, (x1 + x2) // 2, (y1 + y2) // 2, node.attrib.get("bounds", "")))
+    candidates.sort()
+    return candidates, seen
+
+
+found = None
+seen = []
+for _attempt in range(5):
+    nodes = dump_nodes(stage)
+    candidates, seen = exact_candidates(nodes, "Presets")
+    if candidates:
+        found = candidates[0]
+        break
+    if _attempt + 1 < 5:
+        time.sleep(1)
+if found is None:
+    fail(stage, f"no on-screen exact 'Presets' overflow-menu node (w>=24, h>=20, inside {sw}x{sh}) after 5 attempts; seen bounds={seen}")
+_, _, cx, cy, bounds = found
+subprocess.run(["adb", "-s", phone, "shell", "input", "-d", "0", "tap", str(cx), str(cy)],
+               capture_output=True, text=True)
+time.sleep(1)
+print(f"CENTER_TAP_STAGE_PASS({stage}): tapped 'Presets' center {cx},{cy} bounds={bounds}")
+
+
+seen_verify = []
+for _verify in range(5):
+    time.sleep(1)
+    nodes = dump_nodes(f"{stage}_verify")
+    candidates, seen_verify = exact_candidates(nodes, "Share / Import Card")
+    if candidates:
+        _y1, _x1, scx, scy, sbounds = candidates[0]
+        print(f"CENTER_TAP_STAGE_PASS({stage}_verify): Preset Manager opened, 'Share / Import Card' bounds={sbounds} center=({scx},{scy})")
+        raise SystemExit(0)
+fail(f"{stage}_verify", f"Preset Manager did not open after tapping 'Presets' bounds={bounds}: 'Share / Import Card' node not found within 5s; seen bounds={seen_verify}")
+PY
+  then
+    A7_PRESETS_TAPPED=1
+    break
+  fi
+  echo "INFO: A7.2 Presets overflow centre-tap attempt $A7_PRESETS_ATTEMPT failed (stage FAIL above); re-opening 'More actions' overflow and retrying once" >&2
+  if [ "$A7_PRESETS_ATTEMPT" -eq 1 ]; then
+    A7_OVERFLOW_XY="$(find_node_bounds "More actions" "any" "0" 2>/dev/null || true)"
+    test -n "$A7_OVERFLOW_XY" || { echo "FAIL: A7.2 retry could not re-locate 'More actions' overflow button" >&2; exit 1; }
+    # shellcheck disable=SC2086
+    adb -s "$PHONE" shell input -d 0 tap $A7_OVERFLOW_XY || { echo "FAIL: A7.2 retry 'More actions' overflow tap (adb input) failed" >&2; exit 1; }
+    sleep 1.0
+  fi
+done
+test "$A7_PRESETS_TAPPED" -eq 1 || { echo "FAIL: A7.2 'Presets' overflow item centre-tap failed after 2 attempts (Presets node not tappable or Preset Manager did not open; see stage FAILs above)" >&2; exit 1; }
+A7_SHARE_XY="$(find_node_bounds "Share / Import Card" "any" "0" 2>/dev/null || true)"
 test -n "$A7_SHARE_XY" || { echo "FAIL: A7.2 'Share / Import Card' button not found or clipped in portrait Preset Manager" >&2; exit 1; }
 # shellcheck disable=SC2086
-adb -s "$PHONE" shell input -d 0 tap $A7_SHARE_XY
+adb -s "$PHONE" shell input -d 0 tap $A7_SHARE_XY || { echo "FAIL: A7.2 'Share / Import Card' tap (adb input) failed" >&2; exit 1; }
 sleep 1.0
 A7_FG="$(adb -s "$PHONE" shell "dumpsys activity activities 2>/dev/null | grep -E 'mResumedActivity|topResumedActivity|ResumedActivity'" 2>/dev/null | tr -d '\r' || true)"
 printf '%s\n' "$A7_FG" | grep -q "$PKG" || { echo "FAIL: A7.2 tapping 'Share / Import Card' in portrait triggered system gesture / backgrounded $PKG" >&2; exit 1; }
