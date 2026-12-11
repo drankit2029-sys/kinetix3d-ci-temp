@@ -976,9 +976,149 @@ echo "WARP_FX_STACK_PASS: Warp added (FX Stack (1))"
 
 
 # ---- 3. Real Export Flow Verification on Display 0 ----
-tap_display0_ui "Export" "sheet"
-scroll_and_tap_display0 "Open Export Studio" "any"
-scroll_and_tap_display0 "Start Export" "lower"
+# Export entry determinism (StudioViewportContainer.kt StudioTopBar,
+# ~1221-1240): the top-bar Export pill is a clickable Box
+# (defaultMinSize(iconTouchTarget), onClick sets showExportSheetState=true,
+# opening ExportStudioSheet directly) with NO contentDescription/testTag/
+# semantics merge; its child Text "Export" (12sp, clickable=false) is the
+# only a11y label. The look-alike node the old `tap_display0_ui "Export"
+# "sheet"` relied on is the PortraitSheet tab label (StudioDialogs.kt:431/
+# 435, 5-tab row FX|Media|Export|Device|Audio): observed
+# [489,389][591,428] (h=39px < find_display0_node's 48px minimum, centre
+# x=540 = middle tab cell), which only switches the sheet tab to the panel
+# holding "Open Export Studio". The 48px filter rejected that label and the
+# bare tap died silently under set -e. Deterministic path: dismiss
+# PortraitSheet if open (its ModalBottomSheet title node, StudioDialogs.kt:
+# 736), tap the top-bar Export text centre (inside the pill's clickable
+# parent; observed cold bounds [923,128][1029,196], centre 976,162 on
+# 1080x2340), then require ExportStudioSheet ("Export Studio" title +
+# "Start Export" action) before tapping Start Export.
+if ! python3 - "$PHONE" "$OUT_DIR/ui_display0.xml" << 'PY'
+import re, subprocess, sys, time
+import xml.etree.ElementTree as ET
+
+
+phone, out_xml = sys.argv[1], sys.argv[2]
+
+
+def fail(stage, detail):
+    print(f"FAIL: Export entry stage={stage}: {detail}", file=sys.stderr)
+    raise SystemExit(1)
+
+
+def dump_nodes(stage):
+    for _ in range(3):
+        r = subprocess.run(
+            ["adb", "-s", phone, "shell",
+             "uiautomator dump /sdcard/kinetix_ui.xml >/dev/null 2>&1 && cat /sdcard/kinetix_ui.xml"],
+            capture_output=True, text=True,
+        )
+        if "<hierarchy" in r.stdout:
+            open(out_xml, "w", encoding="utf-8").write(r.stdout)
+            return list(ET.fromstring(r.stdout).iter("node"))
+        time.sleep(0.5)
+    fail(stage, "uiautomator dump failed after 3 attempts")
+
+
+def center(node):
+    m = re.match(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", node.attrib.get("bounds", ""))
+    if not m:
+        return None
+    x1, y1, x2, y2 = map(int, m.groups())
+    return ((x1 + x2) // 2, (y1 + y2) // 2, y1, y2)
+
+
+def tap_at(stage, cx, cy):
+    subprocess.run(["adb", "-s", phone, "shell", "input", "-d", "0", "tap", str(cx), str(cy)],
+                   capture_output=True, text=True)
+    time.sleep(1)
+
+
+def display_size(stage):
+    r = subprocess.run(["adb", "-s", phone, "shell", "wm", "size"], capture_output=True, text=True)
+    m = re.search(r"Physical size:\s*(\d+)x(\d+)", r.stdout)
+    if not m:
+        fail(stage, f"could not parse 'wm size' output: {r.stdout.strip()!r}")
+    sw, sh = int(m.group(1)), int(m.group(2))
+    r = subprocess.run(["adb", "-s", phone, "shell", "settings", "get", "system", "user_rotation"],
+                       capture_output=True, text=True)
+    if r.stdout.strip() in ("1", "3"):
+        sw, sh = sh, sw
+    return sw, sh
+
+
+def portrait_sheet_present(nodes):
+    return any(
+        (node.attrib.get("text") or "").strip().startswith("Inspector / FX / Media / Export")
+        for node in nodes
+    )
+
+
+# Stage 1: PortraitSheet (open after §2 Warp) occludes the top bar -- its
+# tab-label "Export" node is the only Export node in the dump then. Dismiss
+# it (ModalBottomSheet shouldDismissOnBackPress) so the top-bar pill is
+# reachable; on a fresh main screen this stage is a no-op.
+nodes = dump_nodes("portrait_sheet_dismiss")
+if portrait_sheet_present(nodes):
+    subprocess.run(["adb", "-s", phone, "shell", "input", "-d", "0", "keyevent", "KEYCODE_BACK"],
+                   capture_output=True, text=True)
+    time.sleep(1)
+    nodes = dump_nodes("portrait_sheet_dismiss")
+    if portrait_sheet_present(nodes):
+        fail("portrait_sheet_dismiss", "PortraitSheet still present after KEYCODE_BACK; top-bar Export occluded")
+    print("EXPORT_STAGE_PASS(portrait_sheet_dismiss): dismissed PortraitSheet via KEYCODE_BACK")
+else:
+    print("EXPORT_STAGE_PASS(portrait_sheet_dismiss): PortraitSheet absent, top bar reachable")
+
+# Stage 2: tap the top-bar Export pill by its Text centre. The pill is the
+# rightmost top-bar child, so require the top region (cy <= 22% of height,
+# mirroring find_display0_node "top") and right side (cx >= 75% of width);
+# the 39px sheet-tab label (centre x=540 on 1080px) can never match both.
+sw, sh = display_size("top_bar_export")
+nodes = dump_nodes("top_bar_export")
+candidates = []
+export_nodes = []
+for node in nodes:
+    if (node.attrib.get("text") or "").strip() != "Export":
+        continue
+    c = center(node)
+    if not c:
+        continue
+    export_nodes.append((node.attrib.get("bounds", ""), c[0], c[1]))
+    if c[1] <= int(sh * 0.22) and c[0] >= int(sw * 0.75):
+        candidates.append((c[0], c[1], node.attrib.get("bounds", "")))
+if not candidates:
+    fail("top_bar_export",
+         f"no top-bar Export text node (top<=22%H, right>=75%W of {sw}x{sh}); all Export text nodes={export_nodes}")
+candidates.sort(key=lambda item: -item[0])
+cx, cy, bounds = candidates[0]
+tap_at("top_bar_export", cx, cy)
+print(f"EXPORT_STAGE_PASS(top_bar_export): tapped top-bar Export at {cx},{cy} bounds={bounds}")
+
+# Stage 3: ExportStudioSheet must open directly from the pill tap.
+for _ in range(5):
+    time.sleep(1)
+    nodes = dump_nodes("export_studio_sheet_open")
+    has_title = any((n.attrib.get("text") or "").strip() == "Export Studio" for n in nodes)
+    start_bounds = None
+    for node in nodes:
+        if (node.attrib.get("content-desc") or "").strip() == "Start Export" or \
+           (node.attrib.get("text") or "").strip() == "Start Export":
+            start_bounds = node.attrib.get("bounds", "")
+            break
+    if has_title and start_bounds:
+        print(f"EXPORT_STAGE_PASS(export_studio_sheet_open): 'Export Studio' title + 'Start Export' bounds={start_bounds}")
+        raise SystemExit(0)
+fail("export_studio_sheet_open", "ExportStudioSheet did not open after top-bar Export tap (no 'Export Studio' title + 'Start Export' action within 5s)")
+PY
+then
+  echo "FAIL: Export entry navigation failed (stages: portrait_sheet_dismiss, top_bar_export, export_studio_sheet_open) on Display 0" >&2
+  exit 1
+fi
+if ! scroll_and_tap_display0 "Start Export" "lower"; then
+  echo "FAIL: 'Start Export' action not found/tappable in ExportStudioSheet on Display 0" >&2
+  exit 1
+fi
 EXPORT_DONE=0
 for _ in $(seq 1 30); do
   sleep 1
@@ -1004,12 +1144,18 @@ fi
 echo "RELEASE_EXPORT_PASS: $EXPORTED_MP4 (${EXPORTED_BYTES} bytes)"
 
 
-# Dismiss both stacked sheets: ExportStudioSheet ("Done" with KEYCODE_BACK fallback), then PortraitSheet
+# Dismiss ExportStudioSheet ("Done" with KEYCODE_BACK fallback), then
+# PortraitSheet only if still present: the §3 entry above already dismissed
+# it before the top-bar tap, and an unconditional extra BACK on MainActivity
+# would exit to the launcher.
 if ! tap_display0_ui "Done" "lower" 2>/dev/null; then
   adb -s "$PHONE" shell input -d 0 keyevent KEYCODE_BACK
   sleep 1
 fi
-adb -s "$PHONE" shell input -d 0 keyevent KEYCODE_BACK
+if find_display0_node "Inspector / FX / Media / Export / Device / Audio" "any" "exact" >/dev/null 2>&1; then
+  adb -s "$PHONE" shell input -d 0 keyevent KEYCODE_BACK
+  sleep 1
+fi
 sleep 1
 find_display0_node "More actions" "top" >/dev/null \
   || { echo "FAIL: MainActivity top bar ('More actions') not visible after dismissing ExportStudioSheet and PortraitSheet" >&2; exit 1; }
