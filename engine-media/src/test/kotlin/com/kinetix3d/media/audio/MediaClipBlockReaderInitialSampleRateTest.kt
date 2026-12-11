@@ -1,5 +1,8 @@
 package com.kinetix3d.media.audio
 
+import com.kinetix3d.media.ClipDecoderState
+import com.kinetix3d.media.ClipMixEntry
+import com.kinetix3d.media.MediaClipBlockReader
 import com.kinetix3d.media.StreamingLinearResampler
 import com.kinetix3d.media.seedSourceSampleRate
 import kotlin.math.PI
@@ -47,5 +50,35 @@ class MediaClipBlockReaderInitialSampleRateTest {
         }
         val measuredHz = crossings / 2.0 / (frames / 48_000.0)
         assertTrue(abs(measuredHz - 440.0) < 5.0, "pitch continuity lost: measured $measuredHz Hz")
+    }
+
+    @Test
+    fun decoderOpenFailureIsCachedUntilSeek() {
+        val entry =
+            ClipMixEntry(
+                clipId = "bad",
+                trackId = "A1",
+                sourcePath = "/nonexistent/nope.mp4",
+                timelineInUs = 0L,
+                timelineOutUs = 1_000_000L,
+                sourceInUs = 0L,
+                sourceOutUs = 1_000_000L,
+            )
+        val reader = MediaClipBlockReader(entry)
+        val out = FloatArray(16)
+        // Host JVM: the android.media stub throws in MediaExtractor(), so the
+        // open fails. That failure must be cached (same throwable instance on
+        // the next read proves no re-probe / no second leaked codec attempt),
+        // and only a seek may clear it for a retry.
+        assertEquals(0, reader.readStereo48k(out, 8))
+        assertEquals(ClipDecoderState.OPEN_FAILED, reader.decoderState)
+        val failure = reader.decoderFailure
+        assertTrue(failure != null, "open failure records its cause")
+        assertEquals(0, reader.readStereo48k(out, 8))
+        assertTrue(reader.decoderFailure === failure, "second read does not re-probe the decoder")
+        reader.seekSourceUs(0L)
+        assertEquals(ClipDecoderState.NOT_ATTEMPTED, reader.decoderState)
+        assertTrue(reader.decoderFailure == null, "seek clears the cached failure")
+        reader.close()
     }
 }

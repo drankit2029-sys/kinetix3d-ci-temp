@@ -16,6 +16,7 @@ import kotlinx.collections.immutable.persistentMapOf
 import kotlin.math.abs
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 
 class StreamingMultiTrackMixerTest {
@@ -35,6 +36,45 @@ class StreamingMultiTrackMixerTest {
         ): Int {
             for (i in 0 until maxFrames * 2) out[i] = level
             posUs += maxFrames * 1_000_000L / 48_000L
+            return maxFrames
+        }
+
+        override fun close() = Unit
+    }
+
+    /** Reader reporting a fixed decoder state and never yielding frames. */
+    private class ZeroReader(
+        override val decoderState: ClipDecoderState,
+        override val decoderFailure: Throwable? = null,
+    ) : ClipBlockReader {
+        override fun seekSourceUs(sourceUs: Long) = Unit
+
+        override fun readStereo48k(
+            out: FloatArray,
+            maxFrames: Int,
+        ): Int = 0
+
+        override fun close() = Unit
+    }
+
+    /** OPEN reader whose first [zeroReads] reads return 0 (transient buffering). */
+    private class TransientZeroReader(
+        private val zeroReads: Int,
+        private val level: Float,
+    ) : ClipBlockReader {
+        private var reads = 0
+
+        override val decoderState: ClipDecoderState = ClipDecoderState.OPEN
+
+        override fun seekSourceUs(sourceUs: Long) = Unit
+
+        override fun readStereo48k(
+            out: FloatArray,
+            maxFrames: Int,
+        ): Int {
+            reads++
+            if (reads <= zeroReads) return 0
+            for (i in 0 until maxFrames * 2) out[i] = level
             return maxFrames
         }
 
@@ -131,6 +171,97 @@ class StreamingMultiTrackMixerTest {
             )
         val out = renderFirstBlock(plan, mapOf("a1" to 0.5f))
         assertEquals(0f, out[0], 1e-6f)
+    }
+
+    private fun renderBlocks(
+        mixer: StreamingMultiTrackMixer,
+        blocks: Int,
+    ): List<FloatArray> {
+        val stepUs = StreamingMultiTrackMixer.BLOCK_FRAMES * 1_000_000L / StreamingMultiTrackMixer.SAMPLE_RATE_HZ
+        return (0 until blocks).map { index ->
+            FloatArray(StreamingMultiTrackMixer.BLOCK_FRAMES * 2).also { out ->
+                mixer.renderBlock(index * stepUs, out)
+            }
+        }
+    }
+
+    @Test
+    fun `no audio track clip stays silent in fail loud mode`() {
+        val plan =
+            TimelineAudioMixPlan(
+                tracks = listOf(track("A1", listOf(clip("a1", "A1")))),
+                master = MasterDspConfig(),
+            )
+        val mixer =
+            StreamingMultiTrackMixer(
+                plan,
+                readerFactory = { ZeroReader(ClipDecoderState.NO_AUDIO_TRACK) },
+                failOnDecoderOpenFailure = true,
+            )
+        val blocks = renderBlocks(mixer, 3)
+        mixer.close()
+        assertTrue(blocks.all { block -> block.all { it == 0f } }, "no-track silence is legitimate")
+    }
+
+    @Test
+    fun `decoder open failure throws in fail loud mode`() {
+        val plan =
+            TimelineAudioMixPlan(
+                tracks = listOf(track("A1", listOf(clip("a1", "A1")))),
+                master = MasterDspConfig(),
+            )
+        val failure = IllegalStateException("codec boom")
+        val mixer =
+            StreamingMultiTrackMixer(
+                plan,
+                readerFactory = { ZeroReader(ClipDecoderState.OPEN_FAILED, failure) },
+                failOnDecoderOpenFailure = true,
+            )
+        val err =
+            assertFailsWith<IllegalStateException> {
+                mixer.renderBlock(0L, FloatArray(StreamingMultiTrackMixer.BLOCK_FRAMES * 2))
+            }
+        mixer.close()
+        assertTrue(err.message.orEmpty().contains("a1"), "message names clip: ${err.message}")
+        assertTrue(err.message.orEmpty().contains("/tmp/a1.wav"), "message names path: ${err.message}")
+        assertTrue(err.cause === failure, "cause is the decoder failure: ${err.cause}")
+    }
+
+    @Test
+    fun `decoder open failure stays silent in preview mode`() {
+        val plan =
+            TimelineAudioMixPlan(
+                tracks = listOf(track("A1", listOf(clip("a1", "A1")))),
+                master = MasterDspConfig(),
+            )
+        val mixer =
+            StreamingMultiTrackMixer(
+                plan,
+                readerFactory = { ZeroReader(ClipDecoderState.OPEN_FAILED, IllegalStateException("codec boom")) },
+            )
+        val blocks = renderBlocks(mixer, 3)
+        mixer.close()
+        assertTrue(blocks.all { block -> block.all { it == 0f } }, "preview never throws: silent fallback")
+    }
+
+    @Test
+    fun `transient zero reads from open reader do not fail loud`() {
+        val plan =
+            TimelineAudioMixPlan(
+                tracks = listOf(track("A1", listOf(clip("a1", "A1")))),
+                master = MasterDspConfig(),
+            )
+        val mixer =
+            StreamingMultiTrackMixer(
+                plan,
+                readerFactory = { TransientZeroReader(zeroReads = 2, level = 0.4f) },
+                failOnDecoderOpenFailure = true,
+            )
+        val blocks = renderBlocks(mixer, 3)
+        mixer.close()
+        assertEquals(0f, blocks[0][0], 1e-6f)
+        assertEquals(0f, blocks[1][0], 1e-6f)
+        assertTrue(blocks[2][0] > 0.05f, "signal arrives after transient zeros: ${blocks[2][0]}")
     }
 
     @Test

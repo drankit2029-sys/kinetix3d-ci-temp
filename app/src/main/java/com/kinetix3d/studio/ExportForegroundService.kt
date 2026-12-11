@@ -209,8 +209,31 @@ class ExportForegroundService : Service() {
                         HardwareCapabilityProfiler(this@ExportForegroundService).loadCachedProfile()
                             ?: DeviceCapabilityProfile.tier2Default()
                     kinetix?.proxyPreemptionController?.beginExportPreemption()
-                    val project = decodeSnapshotProject(request) ?: loadProjectState(request.projectId)
+                    val snapshotProject = decodeSnapshotProject(request)
+                    val project = snapshotProject ?: loadProjectState(request.projectId)
+                    val projectSource =
+                        when {
+                            snapshotProject != null -> "snapshot"
+                            project != null -> "store"
+                            else -> "null"
+                        }
                     val audioClips = audioClipsFor(request, project)
+                    val mixPlanForLog =
+                        if (request.includeAudio && project != null) {
+                            TimelineAudioMixPlan.fromProjectState(project)
+                        } else {
+                            null
+                        }
+                    android.util.Log.d(
+                        "KinetixExport",
+                        "project loaded projectPresent=${project != null} source=$projectSource " +
+                            "audioClips=${audioClips.map { it.sourcePath }} " +
+                            "mixPlanTracks=${mixPlanForLog?.tracks?.size ?: 0} " +
+                            "mixPlanClips=${mixPlanForLog?.tracks?.sumOf { it.clips.size } ?: 0} " +
+                            "mixPlanClipPaths=${mixPlanForLog?.tracks?.flatMap { t ->
+                                t.clips.map { it.sourcePath }
+                            }.orEmpty()}",
+                    )
                     val output =
                         File(cacheDir, "kinetix-export-${System.currentTimeMillis()}.${request.format.extension()}")
                     outputRef = output
@@ -368,7 +391,14 @@ class ExportForegroundService : Service() {
                         bitRate = choice.bitrate,
                         decoderPool = kinetix?.decoderPool,
                         audioClips = audioClips,
-                        audioMixer = if (audioClips.isNotEmpty()) OfflineAudioMixer() else null,
+                        audioMixer =
+                            if (audioClips.isNotEmpty()) {
+                                OfflineAudioMixer(
+                                    decoderPool = kinetix?.decoderPool,
+                                )
+                            } else {
+                                null
+                            },
                         rateControl = rateControl,
                         projectState = project,
                         mixPlan =
@@ -404,7 +434,7 @@ class ExportForegroundService : Service() {
         project: ProjectState?,
     ): Int =
         withContext(Dispatchers.IO) {
-            val mixer = OfflineAudioMixer()
+            val mixer = OfflineAudioMixer(decoderPool = (application as? KinetixApplication)?.decoderPool)
             var writtenFrames = 0
             WavStemWriter(output, sampleRate = 48_000, channels = 2, bitsPerSample = 16).use { writer ->
                 val plan = project?.let { TimelineAudioMixPlan.fromProjectState(it) }

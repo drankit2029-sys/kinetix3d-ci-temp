@@ -8,6 +8,7 @@
 
 package com.kinetix3d.media
 
+import android.util.Log
 import com.kinetix3d.model.AudioBusSpec
 import com.kinetix3d.model.ProjectState
 import com.kinetix3d.model.TimeRemapSpec
@@ -205,6 +206,27 @@ data class TimelineAudioMixPlan(
     }
 }
 
+/**
+ * Decoder-open outcome for one clip, reported by [ClipBlockReader] so the mixer
+ * can distinguish legitimate silence (no audio track / end-of-stream) from a
+ * decoder that failed to open. [OPEN_FAILED] is a sticky terminal state for the
+ * current seek: the real reader caches it until the next seek, instead of
+ * re-probing (and leaking a fresh extractor/codec) on every block.
+ */
+enum class ClipDecoderState {
+    /** Decoder not attempted yet, or a reader that does not report state. */
+    NOT_ATTEMPTED,
+
+    /** Decoder opened successfully; zero reads are transient buffering or EOF. */
+    OPEN,
+
+    /** Source has no audio track; silence is legitimate and cached. */
+    NO_AUDIO_TRACK,
+
+    /** A track was found but extractor/codec/pool-lease open failed. */
+    OPEN_FAILED,
+}
+
 /** Pull-based 48 kHz stereo block source for one clip. */
 interface ClipBlockReader : AutoCloseable {
     /** Position the reader at a source time (µs). */
@@ -215,6 +237,14 @@ interface ClipBlockReader : AutoCloseable {
         out: FloatArray,
         maxFrames: Int,
     ): Int
+
+    /** Decoder-open outcome; defaults keep custom/preview readers source-compatible. */
+    val decoderState: ClipDecoderState
+        get() = ClipDecoderState.NOT_ATTEMPTED
+
+    /** Cause of an [ClipDecoderState.OPEN_FAILED] outcome, when known. */
+    val decoderFailure: Throwable?
+        get() = null
 }
 
 /** Live VU snapshot (lock-free reads for the Audio Mixer UI). */
@@ -247,6 +277,13 @@ class StreamingMultiTrackMixer(
     private val readerFactory: (ClipMixEntry) -> ClipBlockReader?,
     var masterDsp: MasterDspConfig = plan.master,
     val blockFrames: Int = BLOCK_FRAMES,
+    /**
+     * Offline/export only: throw when a clip whose decoder failed to open
+     * ([ClipDecoderState.OPEN_FAILED]) yields zero frames, instead of silently
+     * substituting digital silence for the whole clip window. Defaults to false
+     * so live preview (same mixer class) keeps its never-throw behavior.
+     */
+    private val failOnDecoderOpenFailure: Boolean = false,
 ) {
     val mixScratch = FloatArray(blockFrames * 2)
     val trackScratch = FloatArray(blockFrames * 2)
@@ -259,6 +296,7 @@ class StreamingMultiTrackMixer(
     private val trackEqStates = HashMap<String, FloatArray>()
     private val readers = HashMap<String, ClipBlockReader>()
     private val readerRing = HashMap<String, FloatRingBuffer>()
+    private val zeroFrameStreaks = HashMap<String, Int>()
     private val trackPeaks = FloatArray(plan.tracks.size.coerceAtLeast(1))
 
     @Volatile
@@ -288,6 +326,7 @@ class StreamingMultiTrackMixer(
         compState.fill(0f)
         trackEqStates.values.forEach { it.fill(0f) }
         readerRing.values.forEach { it.clear() }
+        zeroFrameStreaks.clear()
         trackPeaks.fill(0f)
         masterPeak = 0f
         masterRms = 0f
@@ -312,6 +351,7 @@ class StreamingMultiTrackMixer(
         readers.values.forEach { runCatching { it.close() } }
         readers.clear()
         readerRing.clear()
+        zeroFrameStreaks.clear()
     }
 
     /**
@@ -426,7 +466,16 @@ class StreamingMultiTrackMixer(
         var reader = readers[clip.clipId]
         if (reader == null && needsReader) {
             if (readers.size >= MAX_CONCURRENT_AUDIO_CLIPS) return
-            reader = readerFactory(clip) ?: return
+            val created = readerFactory(clip)
+            if (created == null) {
+                if (failOnDecoderOpenFailure) {
+                    throw IllegalStateException(
+                        "Audio reader factory returned null for clip ${clip.clipId} path=${clip.sourcePath}",
+                    )
+                }
+                return
+            }
+            reader = created
             readers[clip.clipId] = reader
             readerRing.getOrPut(clip.clipId) { FloatRingBuffer() }
             runCatching { reader.seekSourceUs(sourcePosUsAt(clip, maxOf(blockStartUs, clip.timelineInUs))) }
@@ -436,13 +485,32 @@ class StreamingMultiTrackMixer(
             runCatching { reader.close() }
             readers.remove(clip.clipId)
             readerRing.remove(clip.clipId)
+            zeroFrameStreaks.remove(clip.clipId)
             return
         }
         val wantFrames = frames
         val ring = readerRing.getOrPut(clip.clipId) { FloatRingBuffer() }
         readClipFrames(clip, reader, ring, wantFrames)
         val got = ring.read(clipScratch, 0, wantFrames * 2) / 2
-        if (got <= 0) return
+        if (got > 0) {
+            zeroFrameStreaks.remove(clip.clipId)
+        } else {
+            val streak = (zeroFrameStreaks[clip.clipId] ?: 0) + 1
+            zeroFrameStreaks[clip.clipId] = streak
+            // Fail loud only on a known decoder-open failure. OPEN_FAILED is a
+            // sticky cached state in MediaClipBlockReader (cleared on seek), so a
+            // streak threshold of 1 cannot false-fail on transient short reads
+            // or EOF from an OPEN reader, nor on legitimate NO_AUDIO_TRACK
+            // silence. Preview (failOnDecoderOpenFailure=false) never throws.
+            if (failOnDecoderOpenFailure && reader.decoderState == ClipDecoderState.OPEN_FAILED) {
+                throw IllegalStateException(
+                    "Audio decoder open failed for clip ${clip.clipId} path=${clip.sourcePath} " +
+                        "zeroFrameStreak=$streak",
+                    reader.decoderFailure,
+                )
+            }
+            return
+        }
         val clipGain = TimelineAudioMixPlan.dbToGain(clip.volumeDb)
         val (panL, panR) = TimelineAudioMixPlan.panGains(clip.pan)
         val fadeIn = clip.fadeInUs.coerceAtMost(clip.durationUs)
@@ -510,12 +578,16 @@ private val ClipMixEntry.durationUs: Long get() = timelineOutUs - timelineInUs
  */
 internal fun seedSourceSampleRate(extractorFormatRate: Int?): Int = extractorFormatRate?.takeIf { it > 0 } ?: 48_000
 
+private const val MEDIA_CLIP_BLOCK_READER_TAG = "KinetixAudioReader"
+
 /** Android [ClipBlockReader]: MediaExtractor/MediaCodec forward streaming, or bounded reversed chunks. */
 class MediaClipBlockReader(
     private val entry: ClipMixEntry,
+    private val decoderPool: DecoderPool? = null,
 ) : ClipBlockReader {
     private var extractor: android.media.MediaExtractor? = null
     private var codec: android.media.MediaCodec? = null
+    private var lease: DecoderPool.Lease? = null
     private var resampler: StreamingLinearResampler? = null
     private var seededSourceRate: Int = 48_000
     private var pendingPosUs: Long = entry.sourceInUs
@@ -523,10 +595,26 @@ class MediaClipBlockReader(
     private var reversedCursorUs: Long = entry.sourceOutUs
     private val chunkBuf = FloatArray(DECODED_CHUNK_FLOATS)
 
+    private var decoderStateInternal: ClipDecoderState = ClipDecoderState.NOT_ATTEMPTED
+
+    private var decoderFailureInternal: Throwable? = null
+
+    override val decoderState: ClipDecoderState get() = decoderStateInternal
+
+    override val decoderFailure: Throwable? get() = decoderFailureInternal
+
     override fun seekSourceUs(sourceUs: Long) {
         pendingPosUs = sourceUs.coerceAtLeast(0L)
         reversedCursorUs = sourceUs.coerceAtLeast(0L)
         exhausted = false
+        // A seek is the one place a cached open failure may be retried (e.g.
+        // preview after a pool slot frees). NO_AUDIO_TRACK stays cached: a
+        // seek cannot invent an audio track. Between seeks, failures are
+        // terminal so blocks never re-probe and leak another codec per retry.
+        if (decoderStateInternal == ClipDecoderState.OPEN_FAILED) {
+            decoderStateInternal = ClipDecoderState.NOT_ATTEMPTED
+            decoderFailureInternal = null
+        }
         resampler?.let {
             // Fresh resampler state on seek (bounded, no allocation growth).
             resampler = StreamingLinearResampler(entrySourceRate(), 48_000, 2)
@@ -673,13 +761,26 @@ class MediaClipBlockReader(
 
     private fun ensureDecoder(): Boolean {
         if (codec != null && extractor != null) return true
-        return runCatching {
-            val ex = android.media.MediaExtractor()
-            ex.setDataSource(entry.sourcePath)
+        // Cached terminal outcomes: never re-probe per block. NO_AUDIO_TRACK is
+        // legitimate silence; OPEN_FAILED is retried only after a seek.
+        if (
+            decoderStateInternal == ClipDecoderState.NO_AUDIO_TRACK ||
+            decoderStateInternal == ClipDecoderState.OPEN_FAILED
+        ) {
+            return false
+        }
+        var ex: android.media.MediaExtractor? = null
+        var dec: android.media.MediaCodec? = null
+        var acquiredLease: DecoderPool.Lease? = null
+        var adopted = false
+        return try {
+            val newEx = android.media.MediaExtractor()
+            ex = newEx
+            newEx.setDataSource(entry.sourcePath)
             var trackIdx = -1
             var format: android.media.MediaFormat? = null
-            for (i in 0 until ex.trackCount) {
-                val c = ex.getTrackFormat(i)
+            for (i in 0 until newEx.trackCount) {
+                val c = newEx.getTrackFormat(i)
                 if (c.getString(android.media.MediaFormat.KEY_MIME).orEmpty().startsWith("audio/")) {
                     trackIdx = i
                     format = c
@@ -687,23 +788,62 @@ class MediaClipBlockReader(
                 }
             }
             if (trackIdx < 0 || format == null) {
-                ex.release()
-                return@runCatching false
+                decoderStateInternal = ClipDecoderState.NO_AUDIO_TRACK
+                // Logging is best-effort so a host-JVM stub can never mask the outcome.
+                runCatching {
+                    Log.d(MEDIA_CLIP_BLOCK_READER_TAG, "no audio track clip=${entry.clipId} path=${entry.sourcePath}")
+                }
+                return false
             }
-            ex.selectTrack(trackIdx)
+            newEx.selectTrack(trackIdx)
             seededSourceRate =
                 seedSourceSampleRate(
                     runCatching { format.getInteger(android.media.MediaFormat.KEY_SAMPLE_RATE) }.getOrNull(),
                 )
-            val mime = format.getString(android.media.MediaFormat.KEY_MIME) ?: return@runCatching false
-            val dec = android.media.MediaCodec.createDecoderByType(mime)
-            dec.configure(format, null, null, 0)
-            dec.start()
-            extractor = ex
-            codec = dec
-            ex.seekTo(pendingPosUs, android.media.MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+            val mime =
+                format.getString(android.media.MediaFormat.KEY_MIME)
+                    ?: throw IllegalStateException("audio track has no mime for ${entry.sourcePath}")
+            // Lease-or-fail before creating the codec, mirroring
+            // SynchronousVideoSource, so audio cannot race video decoders past
+            // the shared DecoderPool ceiling at export start.
+            if (decoderPool != null) {
+                acquiredLease =
+                    decoderPool.acquire(entry.sourcePath)
+                        ?: throw IllegalStateException("DecoderPool exhausted for ${entry.sourcePath}")
+            }
+            val newDec = android.media.MediaCodec.createDecoderByType(mime)
+            dec = newDec
+            newDec.configure(format, null, null, 0)
+            newDec.start()
+            newEx.seekTo(pendingPosUs, android.media.MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+            // Only adopt the locals once every fallible step above succeeded.
+            extractor = newEx
+            codec = newDec
+            lease = acquiredLease
+            acquiredLease = null
+            adopted = true
+            decoderStateInternal = ClipDecoderState.OPEN
+            decoderFailureInternal = null
             true
-        }.getOrDefault(false)
+        } catch (throwable: Throwable) {
+            decoderStateInternal = ClipDecoderState.OPEN_FAILED
+            decoderFailureInternal = throwable
+            runCatching {
+                Log.w(
+                    MEDIA_CLIP_BLOCK_READER_TAG,
+                    "audio decoder open failed clip=${entry.clipId} path=${entry.sourcePath}",
+                    throwable,
+                )
+            }
+            false
+        } finally {
+            if (!adopted) {
+                runCatching { dec?.stop() }
+                runCatching { dec?.release() }
+                runCatching { ex?.release() }
+                acquiredLease?.let { decoderPool?.release(it) }
+            }
+        }
     }
 
     private fun safeRestartDecoder(dec: android.media.MediaCodec) {
@@ -719,6 +859,10 @@ class MediaClipBlockReader(
         runCatching { extractor?.release() }
         codec = null
         extractor = null
+        lease?.let { held ->
+            lease = null
+            decoderPool?.release(held)
+        }
         exhausted = true
     }
 
@@ -813,7 +957,10 @@ fun decodeRangeToStereo48k(
         }
         val stereo = collected.toFloatArray()
         if (srcRate == 48_000) stereo else OfflineAudioResampler.resample(stereo, srcRate, 2, 48_000)
-    } catch (_: Throwable) {
+    } catch (throwable: Throwable) {
+        runCatching {
+            Log.w(MEDIA_CLIP_BLOCK_READER_TAG, "decodeRange failed path=$sourcePath startUs=$startUs", throwable)
+        }
         null
     } finally {
         runCatching { decoder?.stop() }

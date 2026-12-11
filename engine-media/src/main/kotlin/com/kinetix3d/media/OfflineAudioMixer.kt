@@ -366,7 +366,18 @@ class OfflineAudioMixer(
     private val compressorReleaseSeconds: Float = 0.1f,
     private val outputLimit: Float = 0.98f,
     private val blockFrames: Int = OFFLINE_BLOCK_FRAMES,
+    decoderPool: DecoderPool? = null,
 ) {
+    /**
+     * Shared decoder pool gating every audio decoder this mixer creates
+     * (lease-or-fail, released on reader close / decode finish). Null means
+     * ungated legacy behavior (tests, non-Kinetix hosts). An export session may
+     * set this before calling [mix]/[mixToPcmConsumer] when it owns the pool;
+     * it must not be changed while a mix is running on this instance.
+     */
+    @Volatile
+    var decoderPool: DecoderPool? = decoderPool
+
     /** Per-clip native DSP state (EQ 12 floats + compressor 1 float). */
     class NativeDspState {
         val eqState = FloatArray(12)
@@ -516,6 +527,7 @@ class OfflineAudioMixer(
     ) {
         val extractor = MediaExtractor()
         var decoder: MediaCodec? = null
+        var lease: DecoderPool.Lease? = null
         try {
             extractor.setDataSource(sourcePath)
             val track =
@@ -533,6 +545,13 @@ class OfflineAudioMixer(
             var srcSampleRate = inputFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE).coerceAtLeast(1)
             var srcChannels = inputFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceAtLeast(1)
 
+            // Lease-or-fail before creating the codec (mirrors the streaming
+            // reader); released in finally on every exit, including early returns.
+            decoderPool?.let { pool ->
+                lease =
+                    pool.acquire(sourcePath)
+                        ?: throw IllegalStateException("DecoderPool exhausted for $sourcePath")
+            }
             val codec = MediaCodec.createDecoderByType(mime)
             decoder = codec
             codec.configure(inputFormat, null, null, 0)
@@ -674,6 +693,10 @@ class OfflineAudioMixer(
             runCatching { decoder?.stop() }
             runCatching { decoder?.release() }
             runCatching { extractor.release() }
+            lease?.let { held ->
+                lease = null
+                decoderPool?.release(held)
+            }
         }
     }
 
@@ -690,7 +713,14 @@ class OfflineAudioMixer(
         onBlockPcm16: (bytes: ByteArray, offset: Int, length: Int) -> Unit,
         isCancelled: () -> Boolean = { false },
     ): Long {
-        val mixer = StreamingMultiTrackMixer(plan, readerFactory = { entry -> MediaClipBlockReader(entry) })
+        // Offline/export path: pooled readers + fail loud on decoder-open
+        // failure (preview constructs its mixer with the default false).
+        val mixer =
+            StreamingMultiTrackMixer(
+                plan,
+                readerFactory = { entry -> MediaClipBlockReader(entry, decoderPool) },
+                failOnDecoderOpenFailure = true,
+            )
         var framesWritten = 0L
         try {
             var blockStartUs = startUs.coerceAtLeast(0L)

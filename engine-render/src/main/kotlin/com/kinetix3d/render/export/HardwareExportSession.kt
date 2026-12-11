@@ -795,6 +795,15 @@ class HardwareExportSession(
         isCancelled: () -> Boolean,
     ): AudioEncodeTask {
         val mixer = requireNotNull(audioMixer)
+        // Gate audio decoders by the same shared pool as the video sources.
+        // Set before the audio threads start, so no mix is running yet on this
+        // per-export mixer instance; a null session pool leaves the caller's
+        // mixer configuration untouched.
+        if (decoderPool != null) mixer.decoderPool = decoderPool
+        Log.d(
+            TAG,
+            "audio encode start clips=${audioClips.size} pool=${decoderPool != null} hasMixPlan=${mixPlan != null}",
+        )
         val format =
             MediaFormat.createAudioFormat(audioMimeType, audioSampleRate, audioChannels).apply {
                 setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
