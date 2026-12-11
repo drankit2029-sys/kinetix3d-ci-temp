@@ -9,9 +9,38 @@ package com.kinetix3d.render
 import android.opengl.GLES20
 import android.util.Log
 
-class ReferenceCountedFboPool(
+class ReferenceCountedFboPool internal constructor(
     private val budgetBytes: Long,
+    private val glOps: FboGlOps,
 ) : AutoCloseable {
+    constructor(budgetBytes: Long) : this(budgetBytes, Gles20FboOps)
+
+    /** GL seam so pure-JVM unit tests can inject a fake without Robolectric. */
+    internal interface FboGlOps {
+        fun createColor(
+            width: Int,
+            height: Int,
+            bytes: Long,
+        ): Handle?
+
+        fun createDepth(
+            width: Int,
+            height: Int,
+            bytes: Long,
+        ): DepthFboHandle?
+
+        fun createWboit(
+            width: Int,
+            height: Int,
+            bytes: Long,
+        ): WboitMrtHandle?
+
+        fun deleteResources(
+            fb: Int,
+            vararg textures: Int,
+        )
+    }
+
     data class Handle(
         val framebufferId: Int,
         val textureId: Int,
@@ -63,7 +92,7 @@ class ReferenceCountedFboPool(
             trim()
             if (allocatedBytes + bytes > budgetBytes) return null
         }
-        val handle = create(width, height, bytes) ?: return null
+        val handle = glOps.createColor(width, height, bytes) ?: return null
         allocatedBytes += bytes
         inUse.add(handle)
         return handle
@@ -75,11 +104,12 @@ class ReferenceCountedFboPool(
     }
 
     fun trim() {
-        free.forEach { handle ->
-            delete(handle)
-            allocatedBytes -= handle.bytes
-        }
+        free.forEach { delete(it) }
         free.clear()
+        depthFree.forEach { deleteDepth(it) }
+        depthFree.clear()
+        wboitFree.forEach { deleteWboit(it) }
+        wboitFree.clear()
     }
 
     override fun close() {
@@ -89,14 +119,143 @@ class ReferenceCountedFboPool(
         inUse.forEach { delete(it) }
         free.clear()
         inUse.clear()
+        depthFree.forEach { deleteDepth(it) }
+        depthInUse.forEach { deleteDepth(it) }
+        depthFree.clear()
+        depthInUse.clear()
+        wboitFree.forEach { deleteWboit(it) }
+        wboitInUse.forEach { deleteWboit(it) }
+        wboitFree.clear()
+        wboitInUse.clear()
         allocatedBytes = 0L
     }
 
-    private fun create(
+    private fun delete(handle: Handle) {
+        glOps.deleteResources(handle.framebufferId, handle.textureId)
+        allocatedBytes = (allocatedBytes - handle.bytes).coerceAtLeast(0L)
+    }
+
+    private fun deleteDepth(handle: DepthFboHandle) {
+        glOps.deleteResources(handle.framebufferId, handle.colorTextureId, handle.depthTextureId)
+        allocatedBytes = (allocatedBytes - handle.bytes).coerceAtLeast(0L)
+    }
+
+    private fun deleteWboit(handle: WboitMrtHandle) {
+        glOps.deleteResources(
+            handle.framebufferId,
+            handle.accumTextureId,
+            handle.revealageTextureId,
+            handle.depthTextureId,
+        )
+        allocatedBytes = (allocatedBytes - handle.bytes).coerceAtLeast(0L)
+    }
+
+    // ---- Phase 6B depth + WBOIT MRT handles ----
+
+    private val depthFree = mutableListOf<DepthFboHandle>()
+    private val depthInUse = mutableSetOf<DepthFboHandle>()
+    private val wboitFree = mutableListOf<WboitMrtHandle>()
+    private val wboitInUse = mutableSetOf<WboitMrtHandle>()
+
+    /** Acquire an RGBA8 + DEPTH16 FBO. GL_FRAMEBUFFER_COMPLETE guard. */
+    fun acquireDepth(
+        width: Int,
+        height: Int,
+    ): DepthFboHandle? {
+        if (closed || width <= 0 || height <= 0) return null
+        val bytes = width.toLong() * height.toLong() * DEPTH_FBO_BYTES_PER_PIXEL
+        depthFree.firstOrNull { it.width == width && it.height == height }?.let { h ->
+            depthFree.remove(h)
+            depthInUse.add(h)
+            return h
+        }
+        if (allocatedBytes + bytes > budgetBytes) {
+            trim()
+            if (allocatedBytes + bytes > budgetBytes) return null
+        }
+        val handle = glOps.createDepth(width, height, bytes) ?: return null
+        allocatedBytes += bytes
+        depthInUse.add(handle)
+        return handle
+    }
+
+    fun release(handle: DepthFboHandle) {
+        if (closed) return
+        if (depthInUse.remove(handle)) depthFree.add(handle)
+    }
+
+    /** Acquire a WBOIT MRT (accum + revealage + DEPTH16). GL_FRAMEBUFFER_COMPLETE guard. */
+    fun acquireWboitMrt(
+        width: Int,
+        height: Int,
+    ): WboitMrtHandle? {
+        if (closed || width <= 0 || height <= 0) return null
+        val bytes = width.toLong() * height.toLong() * WBOIT_MRT_BYTES_PER_PIXEL
+        wboitFree.firstOrNull { it.width == width && it.height == height }?.let { h ->
+            wboitFree.remove(h)
+            wboitInUse.add(h)
+            return h
+        }
+        if (allocatedBytes + bytes > budgetBytes) {
+            trim()
+            if (allocatedBytes + bytes > budgetBytes) return null
+        }
+        val handle = glOps.createWboit(width, height, bytes) ?: return null
+        allocatedBytes += bytes
+        wboitInUse.add(handle)
+        return handle
+    }
+
+    fun release(handle: WboitMrtHandle) {
+        if (closed) return
+        if (wboitInUse.remove(handle)) wboitFree.add(handle)
+    }
+
+    /** Current allocated VRAM bytes (all handle types). */
+    val allocatedVramBytes: Long get() = allocatedBytes
+
+    /** Tier-3 VRAM budget in bytes (18 MB). */
+    val tier3VramBudgetBytes: Long get() = TIER3_VRAM_BUDGET_MB.toLong() * 1024L * 1024L
+
+    companion object {
+        private const val TAG = "KinetixFboPool"
+        private const val BYTES_PER_PIXEL = 4L
+
+        /** DEPTH16 = 2 bytes/px. */
+        private const val DEPTH_BYTES_PER_PIXEL = 2L
+
+        /** color RGBA8(4) + depth DEPTH16(2). */
+        private const val DEPTH_FBO_BYTES_PER_PIXEL = 4L + DEPTH_BYTES_PER_PIXEL
+
+        /** accum RGBA16F(8) + revealage R8/R16F(<=2) + depth DEPTH16(2) = 12 Bpp. */
+        private const val WBOIT_MRT_BYTES_PER_PIXEL = 8L + 2L + DEPTH_BYTES_PER_PIXEL
+
+        /** GL_DEPTH_COMPONENT16 (GLES30; literal for minSdk safety). */
+        private const val GL_DEPTH_COMPONENT16: Int = 0x81A5
+
+        /** GL_COLOR_ATTACHMENT1 (GLES30; literal for minSdk safety). */
+        private const val GL_COLOR_ATTACHMENT1: Int = 0x8CE1
+
+        /** Tier-3 VRAM budget (MB). */
+        const val TIER3_VRAM_BUDGET_MB: Int = 18
+
+        /** Tier-3 VRAM budget (bytes). */
+        const val TIER3_VRAM_BUDGET_BYTES: Long = TIER3_VRAM_BUDGET_MB.toLong() * 1024L * 1024L
+    }
+}
+
+internal typealias FboGlOps = ReferenceCountedFboPool.FboGlOps
+
+private object Gles20FboOps : FboGlOps {
+    private const val TAG = "KinetixFboPool"
+    private const val GL_DEPTH_COMPONENT16: Int = 0x81A5
+    private const val GL_COLOR_ATTACHMENT1: Int = 0x8CE1
+
+    override fun createColor(
         width: Int,
         height: Int,
         bytes: Long,
-    ): Handle? {
+    ): ReferenceCountedFboPool.Handle? {
         val textures = IntArray(1)
         val framebuffers = IntArray(1)
         GLES20.glGenTextures(1, textures, 0)
@@ -139,7 +298,7 @@ class ReferenceCountedFboPool(
             GLES20.glDeleteTextures(1, textures, 0)
             return null
         }
-        return Handle(
+        return ReferenceCountedFboPool.Handle(
             framebufferId = framebuffers[0],
             textureId = textures[0],
             width = width,
@@ -148,84 +307,11 @@ class ReferenceCountedFboPool(
         )
     }
 
-    private fun delete(handle: Handle) {
-        GLES20.glDeleteFramebuffers(1, intArrayOf(handle.framebufferId), 0)
-        GLES20.glDeleteTextures(1, intArrayOf(handle.textureId), 0)
-        allocatedBytes -= handle.bytes
-    }
-
-    // ---- Phase 6B depth + WBOIT MRT handles ----
-
-    private val depthFree = mutableListOf<DepthFboHandle>()
-    private val depthInUse = mutableSetOf<DepthFboHandle>()
-    private val wboitFree = mutableListOf<WboitMrtHandle>()
-    private val wboitInUse = mutableSetOf<WboitMrtHandle>()
-
-    /** Acquire an RGBA8 + DEPTH16 FBO. GL_FRAMEBUFFER_COMPLETE guard. */
-    fun acquireDepth(
-        width: Int,
-        height: Int,
-    ): DepthFboHandle? {
-        if (closed || width <= 0 || height <= 0) return null
-        val bytes = width.toLong() * height.toLong() * DEPTH_FBO_BYTES_PER_PIXEL
-        depthFree.firstOrNull { it.width == width && it.height == height }?.let { h ->
-            depthFree.remove(h)
-            depthInUse.add(h)
-            return h
-        }
-        if (allocatedBytes + bytes > budgetBytes) {
-            trim()
-            if (allocatedBytes + bytes > budgetBytes) return null
-        }
-        val handle = createDepth(width, height, bytes) ?: return null
-        allocatedBytes += bytes
-        depthInUse.add(handle)
-        return handle
-    }
-
-    fun release(handle: DepthFboHandle) {
-        if (closed) return
-        if (depthInUse.remove(handle)) depthFree.add(handle)
-    }
-
-    /** Acquire a WBOIT MRT (accum + revealage + DEPTH16). GL_FRAMEBUFFER_COMPLETE guard. */
-    fun acquireWboitMrt(
-        width: Int,
-        height: Int,
-    ): WboitMrtHandle? {
-        if (closed || width <= 0 || height <= 0) return null
-        val bytes = width.toLong() * height.toLong() * WBOIT_MRT_BYTES_PER_PIXEL
-        wboitFree.firstOrNull { it.width == width && it.height == height }?.let { h ->
-            wboitFree.remove(h)
-            wboitInUse.add(h)
-            return h
-        }
-        if (allocatedBytes + bytes > budgetBytes) {
-            trim()
-            if (allocatedBytes + bytes > budgetBytes) return null
-        }
-        val handle = createWboitMrt(width, height, bytes) ?: return null
-        allocatedBytes += bytes
-        wboitInUse.add(handle)
-        return handle
-    }
-
-    fun release(handle: WboitMrtHandle) {
-        if (closed) return
-        if (wboitInUse.remove(handle)) wboitFree.add(handle)
-    }
-
-    /** Current allocated VRAM bytes (all handle types). */
-    val allocatedVramBytes: Long get() = allocatedBytes
-
-    /** Tier-3 VRAM budget in bytes (18 MB). */
-    val tier3VramBudgetBytes: Long get() = TIER3_VRAM_BUDGET_MB.toLong() * 1024L * 1024L
-
-    private fun createDepth(
+    override fun createDepth(
         width: Int,
         height: Int,
         bytes: Long,
-    ): DepthFboHandle? {
+    ): ReferenceCountedFboPool.DepthFboHandle? {
         val framebuffers = IntArray(1)
         val color = IntArray(1)
         val depth = IntArray(1)
@@ -279,14 +365,14 @@ class ReferenceCountedFboPool(
             cleanup(fb, ct, dt)
             return null
         }
-        return DepthFboHandle(fb, ct, dt, width, height, bytes)
+        return ReferenceCountedFboPool.DepthFboHandle(fb, ct, dt, width, height, bytes)
     }
 
-    private fun createWboitMrt(
+    override fun createWboit(
         width: Int,
         height: Int,
         bytes: Long,
-    ): WboitMrtHandle? {
+    ): ReferenceCountedFboPool.WboitMrtHandle? {
         val framebuffers = IntArray(1)
         val accum = IntArray(1)
         val revealage = IntArray(1)
@@ -367,7 +453,7 @@ class ReferenceCountedFboPool(
             cleanup(fb, at, rt, dt)
             return null
         }
-        return WboitMrtHandle(fb, at, rt, dt, width, height, bytes)
+        return ReferenceCountedFboPool.WboitMrtHandle(fb, at, rt, dt, width, height, bytes)
     }
 
     private fun texParamsLinear() {
@@ -386,29 +472,10 @@ class ReferenceCountedFboPool(
         if (ids.isNotEmpty()) GLES20.glDeleteTextures(ids.size, ids, 0)
     }
 
-    companion object {
-        private const val TAG = "KinetixFboPool"
-        private const val BYTES_PER_PIXEL = 4L
-
-        /** DEPTH16 = 2 bytes/px. */
-        private const val DEPTH_BYTES_PER_PIXEL = 2L
-
-        /** color RGBA8(4) + depth DEPTH16(2). */
-        private const val DEPTH_FBO_BYTES_PER_PIXEL = 4L + DEPTH_BYTES_PER_PIXEL
-
-        /** accum RGBA16F(8) + revealage R8/R16F(<=2) + depth DEPTH16(2) = 12 Bpp. */
-        private const val WBOIT_MRT_BYTES_PER_PIXEL = 8L + 2L + DEPTH_BYTES_PER_PIXEL
-
-        /** GL_DEPTH_COMPONENT16 (GLES30; literal for minSdk safety). */
-        private const val GL_DEPTH_COMPONENT16: Int = 0x81A5
-
-        /** GL_COLOR_ATTACHMENT1 (GLES30; literal for minSdk safety). */
-        private const val GL_COLOR_ATTACHMENT1: Int = 0x8CE1
-
-        /** Tier-3 VRAM budget (MB). */
-        const val TIER3_VRAM_BUDGET_MB: Int = 18
-
-        /** Tier-3 VRAM budget (bytes). */
-        const val TIER3_VRAM_BUDGET_BYTES: Long = TIER3_VRAM_BUDGET_MB.toLong() * 1024L * 1024L
+    override fun deleteResources(
+        fb: Int,
+        vararg textures: Int,
+    ) {
+        cleanup(fb, *textures)
     }
 }

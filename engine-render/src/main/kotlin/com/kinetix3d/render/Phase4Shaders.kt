@@ -160,6 +160,8 @@ void main() {
 """
 
     const val CURVE_DEFORM_VERT = """#version 300 es
+precision highp float;
+precision highp sampler2D;
 layout(location = 0) in vec2 aPos;
 layout(location = 1) in vec2 aUv;
 uniform sampler2D uArcLut;
@@ -184,7 +186,7 @@ void main() {
   vUv = aUv;
   float t = clamp(aUv.x, 0.0, 1.0);
   vec4 p = lutLerp(t, 0); // pos.xy
-  vec4 tan = lutLerp(t, 1); // tangent.xy
+  vec4 tangent = lutLerp(t, 1); // tangent.xy
   vec4 nrm = lutLerp(t, 2); // normal.xy
   // aPos.y is the across-path offset in normalized units; aPos.x is along-path (0..1)
   vec2 flatPos = aPos;
