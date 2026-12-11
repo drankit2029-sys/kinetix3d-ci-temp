@@ -62,6 +62,7 @@ import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -355,6 +356,8 @@ internal fun StudioViewportContainer(
                             .defaultMinSize(minWidth = 44.dp, minHeight = 44.dp)
                             .clip(RoundedCornerShape(999.dp))
                             .background(KinetixCyan, RoundedCornerShape(999.dp))
+                            .semantics { contentDescription = "Import Media" }
+                            .testTag("empty_import_media_button")
                             .clickable(role = Role.Button) { onRelinkMedia() }
                             .padding(horizontal = 16.dp, vertical = 8.dp),
                     contentAlignment = Alignment.Center,
