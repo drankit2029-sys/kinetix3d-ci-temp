@@ -701,15 +701,17 @@ class MediaImportCoordinator(
         return scope.launch {
             // TASK-008E P0-1: end-to-end guard so no import vector can crash the app.
             try {
-                val mime = context.contentResolver.getType(uri).orEmpty()
-                val displayName =
-                    context.contentResolver
-                        .query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
-                        ?.use { cursor -> if (cursor.moveToFirst()) cursor.getString(0) else null }
-                        ?.takeIf { it.isNotBlank() }
-                val extension = resolveImportExtension(displayName, mime)
+                var mime = ""
+                var displayName: String? = null
                 val target =
                     withContext(Dispatchers.IO) {
+                        mime = context.contentResolver.getType(uri).orEmpty()
+                        displayName =
+                            context.contentResolver
+                                .query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+                                ?.use { cursor -> if (cursor.moveToFirst()) cursor.getString(0) else null }
+                                ?.takeIf { it.isNotBlank() }
+                        val extension = resolveImportExtension(displayName, mime)
                         val dir = resolveWritableDir(context)
                         val requiredBytes = queryOpenableSize(uri)
                         if (requiredBytes > 0L &&
