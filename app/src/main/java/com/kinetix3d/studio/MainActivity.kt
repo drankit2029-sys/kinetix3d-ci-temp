@@ -15,6 +15,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.DocumentsContract
 import android.provider.Settings
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
@@ -37,9 +38,17 @@ import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import com.kinetix3d.model.NodeGraph
+import com.kinetix3d.model.NodeInput
+import com.kinetix3d.model.ProjectState
 import com.kinetix3d.platform.ops.DiagnosticReportBuilder
+import com.kinetix3d.platform.project.ArchiveStreamSource
+import com.kinetix3d.platform.project.FileArchiveStreamSource
+import com.kinetix3d.platform.project.ImportArchiveResult
+import com.kinetix3d.platform.project.PortableProjectArchive
 import com.kinetix3d.platform.project.ProjectCatalog
 import com.kinetix3d.platform.project.ProjectStore
+import com.kinetix3d.platform.project.UriArchiveStreamSource
 import com.kinetix3d.platform.wal.AndroidWalJournal
 import com.kinetix3d.ui.DebugAutomationConfig
 import com.kinetix3d.ui.ExportRequest
@@ -56,7 +65,10 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.Closeable
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 class MainActivity : ComponentActivity() {
     private val debugAutomationState = MutableStateFlow<DebugAutomationConfig?>(null)
@@ -126,6 +138,7 @@ class MainActivity : ComponentActivity() {
             val deviceProfile by kinetix.deviceProfile.collectAsState()
             val renderGuard by kinetix.renderGuard.collectAsState()
             val quirks by kinetix.quirks.collectAsState()
+            val platformApi by kinetix.platformApiFlow.collectAsState()
             LaunchedEffect(quirks) {
                 kinetix.proxyPreemptionController.setQuirks(quirks)
             }
@@ -180,6 +193,90 @@ class MainActivity : ComponentActivity() {
             }
             val permissionSnapshotState = remember { mutableStateOf(readPermissionSnapshot(context)) }
             val permissionGuideState = remember { mutableStateOf(PermissionGuideState.Hidden) }
+            val archiveTransferStatusState = remember { mutableStateOf<String?>(null) }
+            val archiveErrorMessageState = remember { mutableStateOf<String?>(null) }
+            val missingArchiveMediaIdsState = remember { mutableStateOf<List<String>>(emptyList()) }
+            val archiveCloseableRef = remember { AtomicReference<Closeable?>(null) }
+            val archiveCancelRequested = remember { AtomicBoolean(false) }
+            var archiveStateProvider by remember { mutableStateOf<(() -> ProjectState)?>(null) }
+            var importedArchiveHandler by remember { mutableStateOf<((ImportArchiveResult) -> Unit)?>(null) }
+            val exportArchiveLauncher =
+                rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
+                    if (uri == null) return@rememberLauncherForActivityResult
+                    archiveCancelRequested.set(false)
+                    archiveTransferStatusState.value = "Exporting project archive\u2026"
+                    ioScope.launch {
+                        try {
+                            val state =
+                                archiveStateProvider?.invoke()
+                                    ?: withContext(Dispatchers.IO) { projectStore.load() }
+                                    ?: emptyProjectState(projectId = activeProjectId)
+                            withContext(Dispatchers.IO) {
+                                PortableProjectArchive.exportArchiveToUri(
+                                    context = context.applicationContext,
+                                    projectState = state,
+                                    outputUri = uri,
+                                    includeMedia = true,
+                                    isCancelled = { archiveCancelRequested.get() },
+                                    onOpenCloseable = { archiveCloseableRef.set(it) },
+                                    mediaSourcesByAssetId = archiveMediaSources(context, state),
+                                    customAssetSources = archiveCustomAssetSources(context, state),
+                                )
+                            }
+                            archiveTransferStatusState.value = null
+                        } catch (ce: kotlinx.coroutines.CancellationException) {
+                            runCatching {
+                                DocumentsContract.deleteDocument(context.contentResolver, uri)
+                            }
+                            archiveTransferStatusState.value = null
+                            throw ce
+                        } catch (t: Throwable) {
+                            runCatching {
+                                DocumentsContract.deleteDocument(context.contentResolver, uri)
+                            }
+                            archiveErrorMessageState.value = t.message ?: "Archive export failed"
+                            archiveTransferStatusState.value = null
+                        }
+                    }
+                }
+            val importArchiveLauncher =
+                rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+                    if (uri == null) return@rememberLauncherForActivityResult
+                    archiveCancelRequested.set(false)
+                    archiveTransferStatusState.value = "Importing project archive\u2026"
+                    ioScope.launch {
+                        try {
+                            val targetDir =
+                                withContext(Dispatchers.IO) {
+                                    File(
+                                        File(context.applicationInfo.dataDir, "files"),
+                                        "projects/imported-${System.currentTimeMillis()}",
+                                    ).apply { mkdirs() }
+                                }
+                            val result =
+                                withContext(Dispatchers.IO) {
+                                    PortableProjectArchive.importArchiveFromUri(
+                                        context = context.applicationContext,
+                                        inputUri = uri,
+                                        targetProjectDir = targetDir,
+                                        isCancelled = { archiveCancelRequested.get() },
+                                        onOpenCloseable = { archiveCloseableRef.set(it) },
+                                    )
+                                }
+                            withContext(Dispatchers.Main) {
+                                importedArchiveHandler?.invoke(result)
+                            }
+                            missingArchiveMediaIdsState.value = result.missingMediaAssetIds
+                            archiveTransferStatusState.value = null
+                        } catch (ce: kotlinx.coroutines.CancellationException) {
+                            archiveTransferStatusState.value = null
+                            throw ce
+                        } catch (t: Throwable) {
+                            archiveErrorMessageState.value = t.message ?: "Archive import failed"
+                            archiveTransferStatusState.value = null
+                        }
+                    }
+                }
             var pendingPermissionKind by remember { mutableStateOf<PermissionKind?>(null) }
             var pendingExportRequest by remember { mutableStateOf<ExportRequest?>(null) }
             val permissionLauncher =
@@ -251,7 +348,7 @@ class MainActivity : ComponentActivity() {
                 deviceProfile = deviceProfile,
                 renderGuard = renderGuard,
                 projectStore = projectStore,
-                platformApi = kinetix.platformApi,
+                platformApi = platformApi,
                 mediaPath = demoMediaPath(context),
                 exportStateFlow = ExportForegroundService.state,
                 onExport = { request ->
@@ -401,6 +498,23 @@ class MainActivity : ComponentActivity() {
                 quirks = quirks,
                 pendingDeepLinkUri = pendingDeepLinkUri,
                 onConsumePendingDeepLink = ::consumePendingDeepLink,
+                archiveTransferStatusState = archiveTransferStatusState,
+                archiveErrorMessageState = archiveErrorMessageState,
+                missingArchiveMediaIdsState = missingArchiveMediaIdsState,
+                onCancelArchiveTransfer = {
+                    archiveCancelRequested.set(true)
+                    runCatching { archiveCloseableRef.get()?.close() }
+                    archiveTransferStatusState.value = null
+                },
+                onDismissArchiveError = { archiveErrorMessageState.value = null },
+                onDismissMissingArchiveMedia = { missingArchiveMediaIdsState.value = emptyList() },
+                onOpenMediaPoolForRelink = { missingArchiveMediaIdsState.value = emptyList() },
+                onExportProjectArchive = { exportArchiveLauncher.launch("kinetix-project.kproj.zip") },
+                onImportProjectArchive = {
+                    importArchiveLauncher.launch(arrayOf("application/zip", "application/octet-stream"))
+                },
+                onRegisterArchiveStateProvider = { provider -> archiveStateProvider = provider },
+                onRegisterImportedArchiveHandler = { handler -> importedArchiveHandler = handler },
             )
         }
     }
@@ -433,6 +547,15 @@ class MainActivity : ComponentActivity() {
         val importUri = intent.getStringExtra("kinetix_import_uri")
         // TASK-009A §3.4: "append" imports a second V1 clip instead of rebinding.
         val importMode = intent.getStringExtra("kinetix_import_mode")
+        val openProjects = intent.getBooleanExtra("kinetix_open_projects", false)
+        val openSettings = intent.getBooleanExtra("kinetix_open_settings", false)
+        val detectBeats = intent.getBooleanExtra("kinetix_detect_beats", false)
+        val simulateThermalLevel = intent.getStringExtra("kinetix_simulate_thermal")
+        val sidePanelTab =
+            intent
+                .takeIf { it.hasExtra("kinetix_side_panel_tab") }
+                ?.getIntExtra("kinetix_side_panel_tab", -1)
+                ?.takeIf { it >= 0 }
         val hasAny =
             importPath != null ||
                 autoPlay ||
@@ -454,7 +577,12 @@ class MainActivity : ComponentActivity() {
                 debugFx != null ||
                 seekUs >= 0L ||
                 importUri != null ||
-                importMode != null
+                importMode != null ||
+                openProjects ||
+                openSettings ||
+                detectBeats ||
+                simulateThermalLevel != null ||
+                sidePanelTab != null
         if (!hasAny) return null
         return DebugAutomationConfig(
             importPath = importPath,
@@ -478,6 +606,11 @@ class MainActivity : ComponentActivity() {
             seekUs = seekUs,
             importUri = importUri,
             importMode = importMode,
+            openProjects = openProjects,
+            openSettings = openSettings,
+            detectBeats = detectBeats,
+            simulateThermalLevel = simulateThermalLevel,
+            sidePanelTab = sidePanelTab,
             nonce = System.nanoTime(),
         )
     }
@@ -524,4 +657,53 @@ private fun openAppSettings(context: Context) {
             Uri.fromParts("package", context.packageName, null),
         ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
     context.startActivity(intent)
+}
+
+private fun archiveSourceFor(
+    context: Context,
+    uriString: String,
+): ArchiveStreamSource =
+    if (uriString.startsWith("content://")) {
+        UriArchiveStreamSource(context.applicationContext, Uri.parse(uriString))
+    } else {
+        FileArchiveStreamSource(File(uriString.removePrefix("file://")))
+    }
+
+private fun archiveMediaSources(
+    context: Context,
+    state: ProjectState,
+): Map<String, ArchiveStreamSource> =
+    state.mediaPool.values.associate { asset ->
+        asset.assetId to archiveSourceFor(context, asset.uri)
+    }
+
+private fun archiveCustomAssetSources(
+    context: Context,
+    state: ProjectState,
+): Map<String, ArchiveStreamSource> {
+    val sources = mutableMapOf<String, ArchiveStreamSource>()
+
+    fun scanGraph(
+        compId: String,
+        ownerId: String,
+        graph: NodeGraph,
+    ) {
+        graph.nodes.forEach { (nodeId, node) ->
+            node.inputs.forEach { (inputKey, input) ->
+                val literal = (input as? NodeInput.Literal)?.value ?: return@forEach
+                val lower = literal.lowercase()
+                if (lower.endsWith(".glb") || lower.endsWith(".cube")) {
+                    val key = PortableProjectArchive.customAssetKey(compId, ownerId, nodeId, inputKey)
+                    sources[key] = archiveSourceFor(context, literal)
+                }
+            }
+        }
+    }
+    state.compositions.forEach { (compId, comp) ->
+        comp.clips.values.forEach { clip -> scanGraph(compId, clip.clipId, clip.nodeGraph) }
+        comp.transitions.forEach { transition ->
+            scanGraph(compId, transition.transitionId, transition.nodeGraph)
+        }
+    }
+    return sources
 }

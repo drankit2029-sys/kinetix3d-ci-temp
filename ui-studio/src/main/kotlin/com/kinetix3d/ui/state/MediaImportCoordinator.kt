@@ -7,6 +7,7 @@
 
 package com.kinetix3d.ui.state
 
+import android.app.ActivityManager
 import android.content.Context
 import android.content.SharedPreferences
 import android.graphics.BitmapFactory
@@ -20,11 +21,14 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import com.kinetix3d.media.AllIntraProxyWorker
 import com.kinetix3d.media.DecoderPool
+import com.kinetix3d.media.DetailedCacheStats
 import com.kinetix3d.media.MediaImportProbe
+import com.kinetix3d.media.ProxyCacheManager
 import com.kinetix3d.media.ProxyDecisionPolicy
 import com.kinetix3d.media.WaveformGenerator
 import com.kinetix3d.model.AssetKind
 import com.kinetix3d.model.DeviceCapabilityProfile
+import com.kinetix3d.model.HardwareTier
 import com.kinetix3d.model.MediaAssetDescriptor
 import com.kinetix3d.model.ProjectState
 import com.kinetix3d.model.VideoMime
@@ -32,6 +36,7 @@ import com.kinetix3d.platform.project.ProjectStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -68,6 +73,8 @@ class MediaImportCoordinator(
     val mediaErrorState = mutableStateOf<String?>(null)
     val importedGlbUriState = mutableStateOf<String?>(null)
     private val importSeq = AtomicLong(0L)
+
+    @Volatile private var cacheManagerInstance: ProxyCacheManager? = null
 
     // ---- Injected by the composition (Android glue only; never touched by JVM tests) ----
     lateinit var context: Context
@@ -395,7 +402,7 @@ class MediaImportCoordinator(
         }
 
     /** Decide + start the all-intra proxy worker for [asset] (shared by both import paths). */
-    fun startProxyPipeline(
+    suspend fun startProxyPipeline(
         asset: MediaAssetDescriptor,
         persistOnComplete: Boolean = false,
     ) {
@@ -442,9 +449,16 @@ class MediaImportCoordinator(
                 profile.largeMemoryClassMb,
             )
         val key = ProxyDecisionPolicy.cacheKey(asset.fastFingerprint ?: asset.assetId, h, proxyFps)
-        val cacheDir = resolveWritableDir(context, "proxies")
-        val out = File(cacheDir, "$key.mp4")
-        if (out.isFile) {
+        val cacheMgr = proxyCacheManager()
+        syncActivePinnedKeys(cacheMgr)
+        cacheMgr.pin(asset.fastFingerprint ?: asset.assetId)
+        cacheMgr.pin(asset.assetId)
+        val out =
+            withContext(Dispatchers.IO) {
+                File(resolveWritableDir(context, "proxies"), "$key.mp4")
+            }
+        val outExists = withContext(Dispatchers.IO) { out.isFile }
+        if (outExists) {
             proxyBySourceState.value = proxyBySourceState.value + (asset.uri to out.absolutePath)
             Log.d("KinetixProxy", "reuse cached proxy path=${out.absolutePath}")
             importStatusState.value = "proxy ready"
@@ -467,6 +481,7 @@ class MediaImportCoordinator(
                 outputPath = out.absolutePath,
                 decoderPool = decoderPool,
                 canRun = canStartProxy,
+                cacheManager = cacheMgr,
                 onComplete = { path ->
                     proxyBySourceState.value = proxyBySourceState.value + (asset.uri to path)
                     val latest = projectStateProvider()
@@ -515,6 +530,98 @@ class MediaImportCoordinator(
         worker.start()
     }
 
+    private fun resolvedPrefs(): SharedPreferences =
+        if (::prefs.isInitialized) {
+            prefs
+        } else {
+            context.applicationContext.getSharedPreferences("kinetix", Context.MODE_PRIVATE)
+        }
+
+    private fun syncActivePinnedKeys(cacheMgr: ProxyCacheManager) {
+        val keys = mutableSetOf<String>()
+        projectStateProvider().mediaPool.values.forEach { asset ->
+            keys.add(asset.fastFingerprint ?: asset.assetId)
+            keys.add(asset.assetId)
+        }
+        if (keys.isNotEmpty()) cacheMgr.setPinnedKeys(keys)
+    }
+
+    /** Lazy StrictMode-safe unified cache manager; resolution strictly on Dispatchers.IO. */
+    suspend fun proxyCacheManager(): ProxyCacheManager =
+        withContext(Dispatchers.IO) {
+            cacheManagerInstance ?: run {
+                val savedCap = resolvedPrefs().getLong("proxy_cache_cap_bytes", -1L)
+                val activityManager =
+                    context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+                val memInfo = ActivityManager.MemoryInfo()
+                activityManager?.getMemoryInfo(memInfo)
+                val totalMem = memInfo.totalMem
+                val isBudgetRam =
+                    if (totalMem > 0L) {
+                        totalMem in 1L..(8L * 1024L * 1024L * 1024L)
+                    } else {
+                        deviceProfileProvider()?.tier == HardwareTier.TIER_3
+                    }
+                val cap =
+                    if (savedCap > 0L) savedCap else ProxyCacheManager.defaultCapBytesFor(isBudgetRam)
+                val manager =
+                    ProxyCacheManager(
+                        cacheDir = resolveWritableDir(context, "proxies"),
+                        maxBytes = cap,
+                        extraManagedDirs = listOf(File(context.cacheDir, "peaks")),
+                    )
+                syncActivePinnedKeys(manager)
+                cacheManagerInstance = manager
+                manager
+            }
+        }
+
+    suspend fun cacheStats(): DetailedCacheStats =
+        withContext(Dispatchers.IO) {
+            val manager = proxyCacheManager()
+            syncActivePinnedKeys(manager)
+            manager.detailedStats()
+        }
+
+    suspend fun updateCacheCapBytes(bytes: Long): DetailedCacheStats =
+        withContext(Dispatchers.IO) {
+            val manager = proxyCacheManager()
+            syncActivePinnedKeys(manager)
+            resolvedPrefs().edit().putLong("proxy_cache_cap_bytes", bytes).apply()
+            manager.setMaxBytes(bytes)
+            manager.detailedStats()
+        }
+
+    suspend fun clearUnpinnedCache(): Pair<Int, DetailedCacheStats> {
+        val result =
+            withContext(Dispatchers.IO) {
+                val manager = proxyCacheManager()
+                syncActivePinnedKeys(manager)
+                manager.clearUnpinned() to manager.detailedStats()
+            }
+        verifyProxies()
+        waveformsByPathState.value =
+            waveformsByPathState.value.filterKeys { path ->
+                path.startsWith("content://") || File(path).isFile
+            }
+        return result
+    }
+
+    suspend fun clearAllCache(): Pair<Int, DetailedCacheStats> {
+        val result =
+            withContext(Dispatchers.IO) {
+                val manager = proxyCacheManager()
+                syncActivePinnedKeys(manager)
+                manager.clearAll() to manager.detailedStats()
+            }
+        verifyProxies()
+        waveformsByPathState.value =
+            waveformsByPathState.value.filterKeys { path ->
+                path.startsWith("content://") || File(path).isFile
+            }
+        return result
+    }
+
     /** Drop proxy entries whose files disappeared. */
     suspend fun verifyProxies() {
         verifiedProxyBySourceState.value =
@@ -531,6 +638,8 @@ class MediaImportCoordinator(
         val peaksDir = File(cacheDir, "peaks")
         val thumbUpdates = mutableMapOf<String, ImageBitmap>()
         val waveUpdates = mutableMapOf<String, FloatArray>()
+        val cacheMgr = proxyCacheManager()
+        syncActivePinnedKeys(cacheMgr)
         withContext(Dispatchers.IO) {
             peaksDir.mkdirs()
             for ((assetKey, uri, fastFingerprint) in distinctAssets) {
@@ -539,7 +648,15 @@ class MediaImportCoordinator(
                 }
                 if (!waveformsByPathState.value.containsKey(uri)) {
                     val fp = fastFingerprint ?: assetKey
-                    waveUpdates[uri] = WaveformGenerator.generateOrLoadCached(uri, fp, peaksDir, 256)
+                    waveUpdates[uri] =
+                        WaveformGenerator.generateOrLoadCached(
+                            path = uri,
+                            fastFingerprint = fp,
+                            cacheDir = peaksDir,
+                            buckets = 256,
+                            context = context,
+                            cacheManager = cacheMgr,
+                        )
                 }
             }
         }
@@ -574,25 +691,27 @@ class MediaImportCoordinator(
     fun handleImportUri(
         uri: android.net.Uri,
         appendToV1: Boolean = true,
-    ) {
+    ): Job {
         proxyWorkerState.value?.let {
             it.cancel()
             onUnregisterProxyWorker(it)
         }
         proxyWorkerState.value = null
         proxyBuildingState.value = false
-        scope.launch {
+        return scope.launch {
             // TASK-008E P0-1: end-to-end guard so no import vector can crash the app.
             try {
-                val mime = context.contentResolver.getType(uri).orEmpty()
-                val displayName =
-                    context.contentResolver
-                        .query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
-                        ?.use { cursor -> if (cursor.moveToFirst()) cursor.getString(0) else null }
-                        ?.takeIf { it.isNotBlank() }
-                val extension = resolveImportExtension(displayName, mime)
+                var mime = ""
+                var displayName: String? = null
                 val target =
                     withContext(Dispatchers.IO) {
+                        mime = context.contentResolver.getType(uri).orEmpty()
+                        displayName =
+                            context.contentResolver
+                                .query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+                                ?.use { cursor -> if (cursor.moveToFirst()) cursor.getString(0) else null }
+                                ?.takeIf { it.isNotBlank() }
+                        val extension = resolveImportExtension(displayName, mime)
                         val dir = resolveWritableDir(context)
                         val requiredBytes = queryOpenableSize(uri)
                         if (requiredBytes > 0L &&

@@ -33,10 +33,12 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -49,8 +51,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -58,6 +63,9 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.kinetix3d.media.ThermalLevel
+import com.kinetix3d.media.ThermalThrottlePolicy
+import com.kinetix3d.platform.api.ThermalStatus
 import com.kinetix3d.ui.theme.InkMuted
 import com.kinetix3d.ui.theme.InkPrimary
 import com.kinetix3d.ui.theme.InkSecondary
@@ -73,6 +81,7 @@ import com.kinetix3d.ui.theme.ObsidianPanel
 import com.kinetix3d.ui.theme.ObsidianPillBadge
 import com.kinetix3d.ui.theme.ObsidianSegmentedBar
 import com.kinetix3d.ui.theme.StudioIcons
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
@@ -106,6 +115,8 @@ fun ExportStudioSheet(
     outPointUs: Long = 0L,
     aspectPreset: CanvasAspectPreset = CanvasAspectPreset.RATIO_16_9,
     availableBytes: Long = Long.MAX_VALUE,
+    thermalStatusFlow: StateFlow<ThermalStatus>? = null,
+    thermalOverrideForDebugState: State<String?>? = null,
 ) {
     val touchTarget = Stage3DViewportMath.touchTarget(layoutMode, 0)
     val primaryTarget = maxOf(touchTarget, 48.dp)
@@ -236,6 +247,11 @@ fun ExportStudioSheet(
             modifier = Modifier.fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
+            ThermalWarningBanner(
+                exportStateFlow = exportStateFlow,
+                thermalStatusFlow = thermalStatusFlow,
+                thermalOverrideForDebugState = thermalOverrideForDebugState,
+            )
             ObsidianCard {
                 SectionHeader("FORMAT")
                 ObsidianSegmentedBar(
@@ -391,7 +407,6 @@ fun ExportStudioSheet(
                             ObsidianPillBadge(text = "TIER-3 RISK", statusColor = KinetixAmber)
                         }
                     }
-                    ThermalWarningBanner(exportStateFlow = exportStateFlow)
                 }
             } else {
                 ObsidianCard {
@@ -401,7 +416,6 @@ fun ExportStudioSheet(
                             statusColor = KinetixCyan,
                         )
                     }
-                    ThermalWarningBanner(exportStateFlow = exportStateFlow)
                 }
             }
 
@@ -657,17 +671,35 @@ private fun ObsidianValueSlider(
 }
 
 @Composable
-private fun ThermalWarningBanner(exportStateFlow: StateFlow<ExportState>) {
+private fun ThermalWarningBanner(
+    exportStateFlow: StateFlow<ExportState>,
+    thermalStatusFlow: StateFlow<ThermalStatus>? = null,
+    thermalOverrideForDebugState: State<String?>? = null,
+) {
     val state by exportStateFlow.collectAsState()
-    val running = state as? ExportState.Running ?: return
-    if (!running.thermalWarning) return
+    val fallbackFlow = remember { MutableStateFlow(ThermalStatus.NONE) }
+    val effectiveFlow = thermalStatusFlow ?: fallbackFlow
+    val liveThermalStatus by effectiveFlow.collectAsState()
+    val overrideLevel = thermalOverrideForDebugState?.value
+    val effectiveThermalLevel =
+        overrideLevel?.let { ThermalThrottlePolicy.fromStatusName(it) }
+            ?: ThermalThrottlePolicy.fromStatusName(liveThermalStatus.name)
+    val showBanner =
+        ((state as? ExportState.Running)?.thermalWarning == true) ||
+            effectiveThermalLevel.ordinal >= ThermalLevel.MODERATE.ordinal
+    var dismissed by remember(effectiveThermalLevel, (state as? ExportState.Running) != null) {
+        mutableStateOf(false)
+    }
+    if (!showBanner || dismissed) return
     Row(
         modifier =
             Modifier
                 .fillMaxWidth()
                 .background(Color(0x33F59E0B), RoundedCornerShape(8.dp))
                 .border(1.dp, KinetixAmber, RoundedCornerShape(8.dp))
-                .padding(horizontal = 8.dp, vertical = 6.dp),
+                .padding(horizontal = 8.dp, vertical = 6.dp)
+                .semantics { liveRegion = LiveRegionMode.Polite }
+                .testTag("export_thermal_warning_banner"),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
@@ -678,12 +710,28 @@ private fun ThermalWarningBanner(exportStateFlow: StateFlow<ExportState>) {
             modifier = Modifier.size(16.dp),
         )
         Text(
-            text = running.thermalNotice ?: "Device is throttling · export may slow down",
+            text = (state as? ExportState.Running)?.thermalNotice ?: "Device is throttling \u00b7 export may slow down",
             color = KinetixAmber,
             fontSize = 10.sp,
-            maxLines = 1,
+            maxLines = 2,
             overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
         )
+        IconButton(
+            onClick = { dismissed = true },
+            modifier =
+                Modifier
+                    .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                    .semantics(mergeDescendants = true) { contentDescription = "Dismiss thermal warning" }
+                    .testTag("export_thermal_banner_dismiss"),
+        ) {
+            Icon(
+                imageVector = StudioIcons.Close,
+                contentDescription = "Dismiss thermal warning",
+                tint = KinetixAmber,
+                modifier = Modifier.size(18.dp),
+            )
+        }
     }
 }
 

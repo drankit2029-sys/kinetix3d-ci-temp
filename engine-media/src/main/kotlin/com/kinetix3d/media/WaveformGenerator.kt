@@ -6,14 +6,16 @@
 
 package com.kinetix3d.media
 
+import android.content.Context
 import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
+import android.net.Uri
 import android.util.Log
 import java.io.File
+import java.io.FileDescriptor
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import kotlin.math.abs
 
 object PeaksCacheCodec {
     private const val MAGIC = 0x4B504B31 // "KPK1"
@@ -46,18 +48,131 @@ object PeaksCacheCodec {
 }
 
 object WaveformGenerator {
+    /**
+     * SAF-safe data source: `content://`/`file://` go through [Context]
+     * (falling back to an asset file descriptor); local paths are checked
+     * with [File.isFile] first. Throws when a URI source has no context;
+     * callers catch and degrade to silent peaks.
+     */
+    internal fun configureExtractorSource(
+        extractor: MediaExtractor,
+        path: String,
+        context: Context?,
+    ) {
+        if (path.startsWith("content://") || path.startsWith("file://")) {
+            val ctx = requireNotNull(context) { "context required for URI source: $path" }
+            val uri = Uri.parse(path)
+            try {
+                extractor.setDataSource(ctx, uri, null)
+            } catch (failure: Exception) {
+                val afd =
+                    ctx.contentResolver.openAssetFileDescriptor(uri, "r")
+                        ?: throw failure
+                afd.use { extractor.setDataSource(it.fileDescriptor) }
+            }
+        } else {
+            val file = File(path)
+            require(file.isFile) { "audio file not found: $path" }
+            extractor.setDataSource(path)
+        }
+    }
+
     fun generate(
         path: String,
-        buckets: Int,
-    ): FloatArray {
-        val count = buckets.coerceAtLeast(1)
-        val peaks = FloatArray(count)
+        buckets: Int = 256,
+        context: Context? = null,
+    ): FloatArray = generatePyramid(path, context).toPeakArray(buckets.coerceAtLeast(1))
+
+    fun generatePyramid(
+        path: String,
+        context: Context? = null,
+        fineBuckets: Int = WaveformPyramidCodec.FINE_BUCKETS,
+    ): WaveformPyramid {
+        val fineCount = fineBuckets.coerceAtLeast(1)
+        return decodePyramid(fineCount, label = path) { extractor ->
+            configureExtractorSource(extractor, path, context)
+        }
+    }
+
+    fun generatePyramid(
+        fileDescriptor: FileDescriptor,
+        offset: Long = 0L,
+        length: Long = Long.MAX_VALUE,
+        fineBuckets: Int = WaveformPyramidCodec.FINE_BUCKETS,
+    ): WaveformPyramid {
+        val fineCount = fineBuckets.coerceAtLeast(1)
+        return decodePyramid(fineCount, label = "fd:$fileDescriptor") { extractor ->
+            if (offset == 0L && length == Long.MAX_VALUE) {
+                extractor.setDataSource(fileDescriptor)
+            } else {
+                extractor.setDataSource(fileDescriptor, offset, length)
+            }
+        }
+    }
+
+    fun generateOrLoadCached(
+        path: String,
+        fastFingerprint: String?,
+        cacheDir: File,
+        buckets: Int = 256,
+        context: Context? = null,
+        cacheManager: ProxyCacheManager? = null,
+    ): FloatArray =
+        generateOrLoadPyramidCached(
+            path = path,
+            fastFingerprint = fastFingerprint,
+            cacheDir = cacheDir,
+            context = context,
+            cacheManager = cacheManager,
+        ).toPeakArray(buckets.coerceAtLeast(1))
+
+    fun generateOrLoadPyramidCached(
+        path: String,
+        fastFingerprint: String?,
+        cacheDir: File,
+        context: Context? = null,
+        cacheManager: ProxyCacheManager? = null,
+    ): WaveformPyramid {
+        runCatching { cacheDir.mkdirs() }
+        val key = fastFingerprint?.takeIf { it.isNotBlank() } ?: path.hashCode().toString()
+        val file = File(cacheDir, "$key.wf")
+        if (file.isFile) {
+            val decoded = runCatching { WaveformPyramidCodec.decode(file.readBytes()) }.getOrNull()
+            if (decoded != null) {
+                cacheManager?.touch(key)
+                return decoded
+            }
+        }
+        val pyramid = generatePyramid(path, context)
+        runCatching {
+            val tmp = File(cacheDir, "$key.wf.tmp")
+            tmp.writeBytes(WaveformPyramidCodec.encode(pyramid))
+            if (file.exists()) file.delete()
+            if (!tmp.renameTo(file)) {
+                file.writeBytes(WaveformPyramidCodec.encode(pyramid))
+                tmp.delete()
+            }
+            cacheManager?.touch(key)
+            cacheManager?.evictIfNeeded()
+        }
+        return pyramid
+    }
+
+    private fun decodePyramid(
+        fineCount: Int,
+        label: String,
+        configure: (MediaExtractor) -> Unit,
+    ): WaveformPyramid {
+        val fineMin = FloatArray(fineCount)
+        val fineMax = FloatArray(fineCount)
+        val hasSample = BooleanArray(fineCount)
+        var durationUs = 1L
         var extractor: MediaExtractor? = null
         var codec: MediaCodec? = null
         try {
             val mediaExtractor = MediaExtractor()
             extractor = mediaExtractor
-            mediaExtractor.setDataSource(path)
+            configure(mediaExtractor)
             var trackIndex = -1
             var format: MediaFormat? = null
             for (index in 0 until mediaExtractor.trackCount) {
@@ -68,21 +183,39 @@ object WaveformGenerator {
                     break
                 }
             }
-            if (trackIndex < 0 || format == null) return peaks
+            if (trackIndex < 0 || format == null) {
+                return WaveformPyramidCodec.buildFromFineMinMax(durationUs, fineMin, fineMax)
+            }
             mediaExtractor.selectTrack(trackIndex)
-            val durationUs =
+            durationUs =
                 if (format.containsKey(MediaFormat.KEY_DURATION)) {
                     format.getLong(MediaFormat.KEY_DURATION).coerceAtLeast(1L)
                 } else {
                     1L
                 }
-            val mime = format.getString(MediaFormat.KEY_MIME) ?: return peaks
+            var sampleRate =
+                if (format.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                    format.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                } else {
+                    0
+                }
+            var channelCount =
+                if (format.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                    format.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceAtLeast(1)
+                } else {
+                    1
+                }
+            val mime =
+                format.getString(MediaFormat.KEY_MIME)
+                    ?: return WaveformPyramidCodec.buildFromFineMinMax(durationUs, fineMin, fineMax)
             val decoder = MediaCodec.createDecoderByType(mime)
             codec = decoder
             decoder.configure(format, null, null, 0)
             decoder.start()
             val info = MediaCodec.BufferInfo()
             var inputDone = false
+            var globalShortIndex = 0L
+            val scratch = ShortArray(4096)
             while (true) {
                 if (!inputDone) {
                     val inputIndex = decoder.dequeueInputBuffer(DEQUEUE_TIMEOUT_US)
@@ -105,7 +238,22 @@ object WaveformGenerator {
                     }
                 }
                 val outputIndex = decoder.dequeueOutputBuffer(info, DEQUEUE_TIMEOUT_US)
-                if (outputIndex >= 0) {
+                if (outputIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    val outputFormat = runCatching { decoder.outputFormat }.getOrNull()
+                    if (outputFormat != null) {
+                        if (outputFormat.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                            sampleRate = outputFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                        }
+                        if (outputFormat.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                            channelCount =
+                                outputFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceAtLeast(1)
+                        }
+                        if (outputFormat.containsKey(MediaFormat.KEY_DURATION)) {
+                            durationUs =
+                                outputFormat.getLong(MediaFormat.KEY_DURATION).coerceAtLeast(1L)
+                        }
+                    }
+                } else if (outputIndex >= 0) {
                     val buffer = decoder.getOutputBuffer(outputIndex)
                     val byteCount = (info.size / 2) * 2
                     if (buffer != null && byteCount > 0) {
@@ -117,58 +265,55 @@ object WaveformGenerator {
                                     limit(info.offset + byteCount)
                                 }.slice()
                                 .order(ByteOrder.nativeOrder())
-                        val samples = ShortArray(byteCount / 2)
-                        slice.asShortBuffer().get(samples)
-                        val bucket =
-                            ((info.presentationTimeUs.toDouble() / durationUs) * count)
-                                .toInt()
-                                .coerceIn(0, count - 1)
-                        var peak = peaks[bucket]
-                        for (sample in samples) {
-                            val value = abs(sample.toInt()) / 32768f
-                            if (value > peak) peak = value
+                        val shortBuffer = slice.asShortBuffer()
+                        while (shortBuffer.hasRemaining()) {
+                            val chunkCount = minOf(shortBuffer.remaining(), scratch.size)
+                            shortBuffer.get(scratch, 0, chunkCount)
+                            for (i in 0 until chunkCount) {
+                                val value = (scratch[i].toInt() / 32768f).coerceIn(-1f, 1f)
+                                val frameIndex = globalShortIndex / channelCount
+                                val ptsUs =
+                                    when {
+                                        sampleRate > 0 -> {
+                                            frameIndex * 1_000_000L / sampleRate
+                                        }
+
+                                        else -> {
+                                            info.presentationTimeUs.coerceAtLeast(0L)
+                                        }
+                                    }
+                                val bucket =
+                                    if (durationUs > 1L) {
+                                        ((ptsUs.toDouble() / durationUs.toDouble()) * fineCount)
+                                            .toInt()
+                                            .coerceIn(0, fineCount - 1)
+                                    } else {
+                                        (frameIndex % fineCount).toInt()
+                                    }
+                                if (!hasSample[bucket]) {
+                                    hasSample[bucket] = true
+                                    fineMin[bucket] = value
+                                    fineMax[bucket] = value
+                                } else {
+                                    if (value < fineMin[bucket]) fineMin[bucket] = value
+                                    if (value > fineMax[bucket]) fineMax[bucket] = value
+                                }
+                                globalShortIndex++
+                            }
                         }
-                        peaks[bucket] = peak
                     }
                     decoder.releaseOutputBuffer(outputIndex, false)
                     if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) break
                 }
             }
         } catch (throwable: Throwable) {
-            Log.w(TAG, "waveform generation failed for $path", throwable)
+            Log.w(TAG, "waveform generation failed for $label", throwable)
         } finally {
             runCatching { codec?.stop() }
             runCatching { codec?.release() }
             runCatching { extractor?.release() }
         }
-        return peaks
-    }
-
-    fun generateOrLoadCached(
-        path: String,
-        fastFingerprint: String?,
-        cacheDir: File,
-        buckets: Int,
-    ): FloatArray {
-        val count = buckets.coerceAtLeast(1)
-        runCatching { cacheDir.mkdirs() }
-        val key = (fastFingerprint?.takeIf { it.isNotBlank() } ?: path.hashCode().toString()) + "_$count.peaks"
-        val file = File(cacheDir, key)
-        if (file.isFile) {
-            val decoded = runCatching { PeaksCacheCodec.decode(file.readBytes(), count) }.getOrNull()
-            if (decoded != null) return decoded
-        }
-        val peaks = generate(path, count)
-        runCatching {
-            val tmp = File(cacheDir, "$key.tmp")
-            tmp.writeBytes(PeaksCacheCodec.encode(peaks))
-            if (file.exists()) file.delete()
-            if (!tmp.renameTo(file)) {
-                file.writeBytes(PeaksCacheCodec.encode(peaks))
-                tmp.delete()
-            }
-        }
-        return peaks
+        return WaveformPyramidCodec.buildFromFineMinMax(durationUs, fineMin, fineMax)
     }
 
     private const val TAG = "KinetixWaveform"

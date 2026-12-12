@@ -94,6 +94,11 @@ class KinetixApplication : Application() {
     lateinit var quirks: StateFlow<GpuCodecQuirks>
         private set
 
+    private lateinit var mutablePlatformApiFlow: MutableStateFlow<PlatformApi>
+
+    lateinit var platformApiFlow: StateFlow<PlatformApi>
+        private set
+
     override fun onCreate() {
         super.onCreate()
         if ((applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
@@ -127,6 +132,8 @@ class KinetixApplication : Application() {
         decoderPool.updateCapacity(initialProfile.maxHwDecoders.coerceAtLeast(1))
         val initialApi = PlatformApiProvider.create(this, initialProfile)
         platformApiOrNull = initialApi
+        mutablePlatformApiFlow = MutableStateFlow(initialApi)
+        platformApiFlow = mutablePlatformApiFlow.asStateFlow()
         attachThermalListener(initialApi)
 
         appScope.launch {
@@ -167,6 +174,7 @@ class KinetixApplication : Application() {
         val newApi = PlatformApiProvider.create(this, profile)
         platformApiOrNull = newApi
         attachThermalListener(newApi)
+        mutablePlatformApiFlow.value = newApi
     }
 
     @Synchronized
