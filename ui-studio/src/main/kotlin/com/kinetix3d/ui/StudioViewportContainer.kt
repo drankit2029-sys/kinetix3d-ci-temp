@@ -40,9 +40,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -67,6 +69,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
@@ -76,12 +79,14 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.zIndex
 import com.kinetix3d.media.DecoderPool
+import com.kinetix3d.media.ThermalThrottlePolicy
 import com.kinetix3d.model.DeviceCapabilityProfile
 import com.kinetix3d.model.NodeGraph
 import com.kinetix3d.model.Stage3DAndSimSchemas
 import com.kinetix3d.model.TransformBlock
 import com.kinetix3d.model.TransientOverrideMap
 import com.kinetix3d.model.displayName
+import com.kinetix3d.platform.api.ThermalStatus
 import com.kinetix3d.render.KinetixRenderView
 import com.kinetix3d.render.LoupeSpec
 import com.kinetix3d.render.OnionSkinConfig
@@ -92,6 +97,7 @@ import com.kinetix3d.render.computeLetterboxViewport
 import com.kinetix3d.ui.state.StudioStateHolder
 import com.kinetix3d.ui.theme.InkPrimary
 import com.kinetix3d.ui.theme.InkSecondary
+import com.kinetix3d.ui.theme.KinetixAmber
 import com.kinetix3d.ui.theme.KinetixCyan
 import com.kinetix3d.ui.theme.KinetixOnCyan
 import com.kinetix3d.ui.theme.ObsidianCanvas
@@ -105,6 +111,8 @@ import com.kinetix3d.ui.theme.ObsidianSegmentedBar
 import com.kinetix3d.ui.theme.PreviewTelemetryPill
 import com.kinetix3d.ui.theme.StudioIcons
 import com.kinetix3d.ui.theme.sanitizeTelemetryDisplayName
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import java.io.File
 import java.util.Locale
@@ -942,6 +950,7 @@ internal fun StudioTopBar(
     holder: StudioStateHolder,
     layoutMode: StudioLayoutMode,
     minTouchTarget: Dp,
+    thermalStatusFlow: StateFlow<ThermalStatus>? = null,
 ) {
     val timeline = holder.timeline
     val isCompactPortrait = layoutMode == StudioLayoutMode.COMPACT_PORTRAIT
@@ -953,10 +962,34 @@ internal fun StudioTopBar(
     // overflow menu instead; the pill keeps a 120.dp floor (text ellipsizes).
     BoxWithConstraints(modifier = modifier) {
         val availableWidth = maxWidth
+        val topBarMaxHeight = maxHeight
+        val fallbackThermalFlow = remember { MutableStateFlow(ThermalStatus.NONE) }
+        val effectiveThermalFlow = thermalStatusFlow ?: fallbackThermalFlow
+        val liveThermalStatus by effectiveThermalFlow.collectAsState()
+        val thermalOverrideLevel = holder.thermalOverrideForDebugState.value
+        val thermalLevel =
+            thermalOverrideLevel?.let { ThermalThrottlePolicy.fromStatusName(it) }
+                ?: ThermalThrottlePolicy.fromStatusName(liveThermalStatus.name)
+        val thermalPreviewProfile = ThermalThrottlePolicy.previewProfileFor(thermalLevel)
+        val showThermalBadge = thermalPreviewProfile.showAmberBadge
+        val compactThermalBadge =
+            availableWidth < 960.dp ||
+                isCompactPortrait ||
+                isCompactLandscape ||
+                layoutMode == StudioLayoutMode.MEDIUM_FOLDABLE
+        val thermalBadgeWidth =
+            if (!showThermalBadge) {
+                0.dp
+            } else if (compactThermalBadge) {
+                48.dp
+            } else {
+                108.dp
+            }
         val fullTier = availableWidth >= 840.dp
         // Wordmark yields only on portrait phones (< 600.dp); segmented at >= 660.dp
         // so wordmark + pill(120.dp) + actions always fit (673.dp foldable included).
-        val showWordmark = availableWidth >= 600.dp
+        // The amber thermal badge yields the wordmark below 860.dp when active.
+        val showWordmark = availableWidth >= 600.dp && !(showThermalBadge && availableWidth < 860.dp)
         val showSegmentedBar = availableWidth >= 660.dp
         val showSettings = fullTier
         val showInspector = isCompactPortrait && availableWidth >= 480.dp
@@ -993,6 +1026,7 @@ internal fun StudioTopBar(
         val childCount =
             visibleIconCount +
                 (if (showSegmentedBar) 1 else 0) +
+                (if (showThermalBadge) 1 else 0) +
                 1 + // Export
                 1 + // project pill
                 1 + // spacer
@@ -1006,8 +1040,15 @@ internal fun StudioTopBar(
                 iconActualWidth * visibleIconCount +
                 76.dp +
                 (if (showSegmentedBar) 200.dp else 0.dp) +
-                (if (showWordmark) 112.dp else 0.dp)
-        val projectPillMaxWidth = (availableWidth - reservedWidth).coerceIn(120.dp, 260.dp)
+                (if (showWordmark) 112.dp else 0.dp) +
+                thermalBadgeWidth
+        val pillMinWidth =
+            if (showThermalBadge) {
+                (availableWidth - reservedWidth).coerceIn(48.dp, 120.dp)
+            } else {
+                120.dp
+            }
+        val projectPillMaxWidth = (availableWidth - reservedWidth).coerceIn(pillMinWidth, 260.dp)
         var overflowOpen by remember { mutableStateOf(false) }
         Row(
             modifier =
@@ -1030,7 +1071,7 @@ internal fun StudioTopBar(
             Box(
                 modifier =
                     Modifier
-                        .widthIn(min = 120.dp, max = projectPillMaxWidth)
+                        .widthIn(min = pillMinWidth, max = projectPillMaxWidth)
                         .background(ObsidianCard, RoundedCornerShape(999.dp))
                         .border(1.dp, ObsidianHairline, RoundedCornerShape(999.dp))
                         .clickable { holder.showProjectsState.value = true }
@@ -1044,6 +1085,50 @@ internal fun StudioTopBar(
                     softWrap = false,
                     overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
                 )
+            }
+            if (showThermalBadge) {
+                Box(
+                    modifier =
+                        Modifier
+                            .defaultMinSize(
+                                minWidth = 48.dp,
+                                minHeight = minTouchTarget.coerceAtMost(topBarMaxHeight),
+                            ).widthIn(max = thermalBadgeWidth)
+                            .background(Color(0x33F59E0B), RoundedCornerShape(999.dp))
+                            .border(1.dp, KinetixAmber, RoundedCornerShape(999.dp))
+                            .clickable {
+                                holder.postStatusBanner(
+                                    "Thermal throttling active: ${thermalPreviewProfile.badgeLabel ?: "Thermal"}",
+                                )
+                            }.semantics(mergeDescendants = true) {
+                                contentDescription =
+                                    "Thermal throttling active: ${thermalPreviewProfile.badgeLabel ?: "Thermal"}"
+                            }.testTag("studio_top_bar_thermal_badge")
+                            .padding(horizontal = 8.dp, vertical = 6.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (compactThermalBadge) {
+                        Icon(
+                            imageVector = StudioIcons.Warning,
+                            contentDescription = null,
+                            tint = KinetixAmber,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    } else {
+                        Text(
+                            text = thermalPreviewProfile.badgeLabel ?: "Thermal",
+                            color = KinetixAmber,
+                            fontSize = 10.sp,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                            style =
+                                MaterialTheme.typography.labelSmall.copy(
+                                    fontFeatureSettings = "tnum",
+                                ),
+                        )
+                    }
+                }
             }
             Spacer(Modifier.weight(1f))
             ObsidianIconButton(
@@ -1539,10 +1624,9 @@ internal fun StudioRenderViewEffects(
         renderView?.setSelectedClipId(holder.selectedClipIdState.value)
     }
     // Phase 5D: Node Studio edits flow into the same render graph; workspace swaps never reset it.
-    LaunchedEffect(renderView, holder.timeline.demoState, effectiveNodeGraph, previewScale) {
+    LaunchedEffect(renderView, holder.timeline.demoState, effectiveNodeGraph) {
         val view = renderView ?: return@LaunchedEffect
         view.setProjectState(holder.timeline.demoState, effectiveNodeGraph)
-        view.setPreviewScale(previewScale)
     }
     // Phase 5D A/B viewer split: imperative forward, KinetixRecomp stays 0.
     LaunchedEffect(renderView, holder.viewerSplitEnabled, activeCompareNodeId, effectiveNodeGraph) {

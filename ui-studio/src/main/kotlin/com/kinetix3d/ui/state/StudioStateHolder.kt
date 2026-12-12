@@ -10,6 +10,7 @@
 
 package com.kinetix3d.ui.state
 
+import android.content.Context
 import androidx.compose.runtime.MutableFloatState
 import androidx.compose.runtime.MutableLongState
 import androidx.compose.runtime.MutableState
@@ -22,6 +23,8 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.unit.IntRect
+import com.kinetix3d.media.StreamingBeatAnalyzer
+import com.kinetix3d.model.AudioClipPayload
 import com.kinetix3d.model.CopiedCurve
 import com.kinetix3d.model.CopiedFxStack
 import com.kinetix3d.model.ProjectState
@@ -35,6 +38,15 @@ import com.kinetix3d.ui.StudioFocusMode
 import com.kinetix3d.ui.StudioWorkspaceMode
 import com.kinetix3d.ui.ViewportOverlayMode
 import com.kinetix3d.ui.emptyProjectState
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /** TASK-009A §2.2: strictly monotonic transient banner event (repeats always re-trigger). */
 data class StatusBannerEvent(
@@ -98,6 +110,13 @@ class StudioStateHolder(
     val outPointUsState = mutableLongStateOf(0L)
     val beatMarkersUsState = mutableStateOf<List<Long>>(emptyList())
     val beatSnapEnabledState = mutableStateOf(true)
+    val beatSensitivityState = mutableFloatStateOf(0.5f)
+    val isDetectingBeatsState = mutableStateOf(false)
+    val detectedBpmState = mutableStateOf(0f)
+    val showBeatMarkersState = mutableStateOf(true)
+    val beatDetectStatusMessageState = mutableStateOf("")
+    val thermalOverrideForDebugState = mutableStateOf<String?>(null)
+    var beatDetectJob: Job? = null
     val rippleModeState = mutableStateOf(false)
     val syncLockState = mutableStateOf(false)
 
@@ -152,6 +171,79 @@ class StudioStateHolder(
     val viewerSplitEnabled: Boolean get() = viewportOverlayModeState.value == ViewportOverlayMode.VIEWER_SPLIT
     val polygonPenEnabled: Boolean get() = viewportOverlayModeState.value == ViewportOverlayMode.POLYGON_PEN
     val stage3DCameraMode: Boolean get() = viewportOverlayModeState.value == ViewportOverlayMode.STAGE_3D_CAMERA
+
+    fun cancelBeatDetection() {
+        beatDetectJob?.cancel()
+        beatDetectJob = null
+        isDetectingBeatsState.value = false
+    }
+
+    fun launchBeatDetection(
+        scope: CoroutineScope,
+        context: Context,
+    ) {
+        if (isDetectingBeatsState.value) return
+        val comp = timeline.demoState.activeComposition()
+        val selectedUri =
+            selectedClipIdState.value?.let { comp.clips[it]?.assetId }?.let { timeline.demoState.mediaPool[it]?.uri }
+        val firstAudioUri =
+            comp.clips.values
+                .firstOrNull { it.payload is AudioClipPayload }
+                ?.assetId
+                ?.let { timeline.demoState.mediaPool[it]?.uri }
+        val sourcePath = selectedUri ?: firstAudioUri ?: mediaImport.activeMediaPathState.value
+        if (sourcePath.isNullOrBlank()) {
+            beatDetectStatusMessageState.value = "Import a video or audio clip first"
+            return
+        }
+        lateinit var currentJob: Job
+        currentJob =
+            scope.launch(start = CoroutineStart.LAZY, context = Dispatchers.Main) {
+                val launchContext = currentCoroutineContext()
+                isDetectingBeatsState.value = true
+                beatDetectStatusMessageState.value = "Detecting beats\u2026"
+                try {
+                    val sensitivity = beatSensitivityState.floatValue
+                    val result =
+                        withContext(Dispatchers.IO) {
+                            StreamingBeatAnalyzer.analyze(
+                                path = sourcePath,
+                                context = context.applicationContext,
+                                sensitivity = sensitivity,
+                                isCancelled = { !launchContext.isActive },
+                            )
+                        }
+                    runCatching {
+                        android.util.Log.i(
+                            "KinetixWorkflow",
+                            "event=beat_detect count=${result.beatPtsUs.size} bpm=${result.bpm}",
+                        )
+                    }
+                    if (!result.hasAudioTrack) {
+                        beatDetectStatusMessageState.value = "No audio track found"
+                    } else {
+                        beatMarkersUsState.value = result.beatPtsUs
+                        detectedBpmState.value = result.bpm
+                        beatDetectStatusMessageState.value =
+                            if (result.beatPtsUs.isEmpty()) {
+                                "No beats detected"
+                            } else {
+                                "Detected ${result.bpm.toInt()} BPM \u00b7 ${result.beatPtsUs.size} beats"
+                            }
+                    }
+                } catch (ce: CancellationException) {
+                    beatDetectStatusMessageState.value = "Beat detection cancelled"
+                    throw ce
+                } finally {
+                    if (beatDetectJob === currentJob) {
+                        isDetectingBeatsState.value = false
+                        beatDetectJob = null
+                    }
+                }
+            }
+        beatDetectJob = currentJob
+        currentJob.start()
+    }
 
     // ---- Composition-injected shell callbacks ----
     var canExport4k: Boolean = true

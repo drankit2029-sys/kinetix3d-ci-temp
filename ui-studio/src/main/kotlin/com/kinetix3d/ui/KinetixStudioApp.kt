@@ -51,6 +51,7 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -87,6 +88,7 @@ import com.kinetix3d.media.MasterDspConfig
 import com.kinetix3d.media.MediaSourcePathValidator
 import com.kinetix3d.media.MediaSourceValidation
 import com.kinetix3d.media.ScheduledClip
+import com.kinetix3d.media.ThermalThrottlePolicy
 import com.kinetix3d.media.TimelineAudioMixPlan
 import com.kinetix3d.model.AudioClipPayload
 import com.kinetix3d.model.ClipNode
@@ -105,6 +107,8 @@ import com.kinetix3d.model.VideoClipPayload
 import com.kinetix3d.model.VideoMime
 import com.kinetix3d.model.displayName
 import com.kinetix3d.platform.api.PlatformApi
+import com.kinetix3d.platform.api.ThermalStatus
+import com.kinetix3d.platform.project.ImportArchiveResult
 import com.kinetix3d.platform.project.LoadResult
 import com.kinetix3d.platform.project.ProjectStore
 import com.kinetix3d.platform.project.ProjectSummary
@@ -126,7 +130,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -172,6 +178,11 @@ data class DebugAutomationConfig(
     val importUri: String? = null,
     // TASK-009A §3.4: "append" appends a new V1 clip instead of rebinding V1.
     val importMode: String? = null,
+    val openProjects: Boolean = false,
+    val openSettings: Boolean = false,
+    val detectBeats: Boolean = false,
+    val simulateThermalLevel: String? = null,
+    val sidePanelTab: Int? = null,
     val nonce: Long = System.nanoTime(),
 )
 
@@ -238,9 +249,25 @@ fun KinetixStudioApp(
     onRequestPermission: (PermissionKind) -> Unit = {},
     pendingDeepLinkUri: StateFlow<String?> = EmptyDeepLinkFlow,
     onConsumePendingDeepLink: () -> Unit = {},
+    archiveTransferStatusState: State<String?>? = null,
+    archiveErrorMessageState: State<String?>? = null,
+    missingArchiveMediaIdsState: State<List<String>>? = null,
+    onCancelArchiveTransfer: () -> Unit = {},
+    onDismissArchiveError: () -> Unit = {},
+    onDismissMissingArchiveMedia: () -> Unit = {},
+    onOpenMediaPoolForRelink: () -> Unit = {},
+    onExportProjectArchive: () -> Unit = {},
+    onImportProjectArchive: () -> Unit = {},
+    onRegisterArchiveStateProvider: ((() -> ProjectState)?) -> Unit = {},
+    onRegisterImportedArchiveHandler: (((ImportArchiveResult) -> Unit)?) -> Unit = {},
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val thermalStatusFlow =
+        remember(platformApi) {
+            platformApi?.thermalAndMemory?.thermalStatus ?: MutableStateFlow(ThermalStatus.NONE)
+        }
+    var debugImportCompletedNonce by remember { mutableLongStateOf(0L) }
     val configuration = LocalConfiguration.current
     val density = LocalDensity.current
     val holder =
@@ -659,6 +686,11 @@ fun KinetixStudioApp(
         holder.canExport4k = deviceProfile?.supportsEncode(VideoMime.H264, 3840, 2160) ?: true
         holder.onOpenProject = onOpenProject
         holder.onNewProject = onNewProject
+        onRegisterArchiveStateProvider { holder.timeline.demoState }
+        onRegisterImportedArchiveHandler { result ->
+            holder.timeline.applyEdit(result.projectState)
+            scope.launch { media.verifyProxies() }
+        }
     }
 
     // ---- Effects ----
@@ -727,6 +759,7 @@ fun KinetixStudioApp(
     }
     DisposableEffect(Unit) {
         onDispose {
+            holder.cancelBeatDetection()
             renderView?.let { view ->
                 onUnregisterRenderView(view)
                 view.release()
@@ -839,6 +872,7 @@ fun KinetixStudioApp(
                 }.toMap()
         }
     LaunchedEffect(projectStore) {
+        holder.cancelBeatDetection()
         val store = projectStore ?: return@LaunchedEffect
         persistenceStatus = export.restoreProject(store, timeline, media)
     }
@@ -951,11 +985,31 @@ fun KinetixStudioApp(
     // exact contentResolver.openInputStream + OpenableColumns.DISPLAY_NAME + describeFile
     // + MediaCodecSource pipeline (never the synthetic kinetix_import_path bypass).
     LaunchedEffect(debugAutomation) {
-        val importUri = debugAutomation?.importUri ?: return@LaunchedEffect
-        media.handleImportUri(
-            Uri.parse(importUri),
-            appendToV1 = debugAutomation.importMode != "replace",
-        )
+        val cfg = debugAutomation ?: return@LaunchedEffect
+        cfg.sidePanelTab?.let { holder.sidePanelTabState.intValue = it.coerceIn(0, AUDIO_TAB) }
+        val importUri = cfg.importUri ?: return@LaunchedEffect
+        media
+            .handleImportUri(
+                Uri.parse(importUri),
+                appendToV1 = cfg.importMode != "replace",
+            ).join()
+        debugImportCompletedNonce = cfg.nonce
+    }
+
+    // Zero-recomposition thermal preview scale: pushes setPreviewScale from a
+    // leaf effect without recomposing the studio root.
+    LaunchedEffect(renderView, thermalStatusFlow, settings.height) {
+        val baseScale = if (settings.height >= 2160) 0.25f else 0.5f
+        combine(
+            thermalStatusFlow,
+            snapshotFlow { holder.thermalOverrideForDebugState.value }.distinctUntilChanged(),
+        ) { status, override ->
+            override?.let { ThermalThrottlePolicy.fromStatusName(it) }
+                ?: ThermalThrottlePolicy.fromStatusName(status.name)
+        }.collect { level ->
+            val multiplier = ThermalThrottlePolicy.previewProfileFor(level).previewScaleMultiplier
+            renderView?.setPreviewScale((baseScale * multiplier).coerceIn(0.05f, 1f))
+        }
     }
 
     StudioDebugAutomationEffect(
@@ -964,6 +1018,7 @@ fun KinetixStudioApp(
         effectiveNodeGraph = effectiveNodeGraph,
         overlayClipProvider = overlayClipProvider,
         overlaySourcePathProvider = overlaySourcePathProvider,
+        debugImportCompletedNonce = debugImportCompletedNonce,
     )
 
     KinetixTheme {
@@ -999,6 +1054,11 @@ fun KinetixStudioApp(
                                 permissionGuideVisible = { permissionGuide.value.isVisible },
                                 onExtractAudio = { clipId ->
                                     launchAudioExtraction(holder, context, scope, clipId)
+                                },
+                                archiveModalVisible = {
+                                    !archiveTransferStatusState?.value.isNullOrBlank() ||
+                                        !archiveErrorMessageState?.value.isNullOrBlank() ||
+                                        !missingArchiveMediaIdsState?.value.isNullOrEmpty()
                                 },
                             ),
                 ) {
@@ -1087,7 +1147,15 @@ fun KinetixStudioApp(
                                 )
                             }
                         },
-                        topBarSlot = { mod -> StudioTopBar(mod, holder, studioLayoutMode, minTouchTarget) },
+                        topBarSlot = { mod ->
+                            StudioTopBar(
+                                mod,
+                                holder,
+                                studioLayoutMode,
+                                minTouchTarget,
+                                thermalStatusFlow = thermalStatusFlow,
+                            )
+                        },
                         sidePanelSlot = { mod ->
                             StudioSidePanel(
                                 modifier = mod,
@@ -1113,6 +1181,7 @@ fun KinetixStudioApp(
                                 onOpenAppSettings = onOpenAppSettings,
                                 onDismissPermissionGuide = onDismissPermissionGuide,
                                 onRequestPermission = onRequestPermission,
+                                beatDetectionScope = scope,
                             )
                         },
                         telemetrySlot = { mod ->
@@ -1476,6 +1545,19 @@ fun KinetixStudioApp(
                     onOpenAppSettings = onOpenAppSettings,
                     onDismissPermissionGuide = onDismissPermissionGuide,
                     onRequestPermission = onRequestPermission,
+                    thermalStatusFlow = thermalStatusFlow,
+                    archiveTransferStatusState = archiveTransferStatusState,
+                    archiveErrorMessageState = archiveErrorMessageState,
+                    missingArchiveMediaIdsState = missingArchiveMediaIdsState,
+                    onCancelArchiveTransfer = onCancelArchiveTransfer,
+                    onDismissArchiveError = onDismissArchiveError,
+                    onDismissMissingArchiveMedia = onDismissMissingArchiveMedia,
+                    onOpenMediaPoolForRelink = {
+                        holder.showMediaState.value = true
+                        onOpenMediaPoolForRelink()
+                    },
+                    onExportProjectArchive = onExportProjectArchive,
+                    onImportProjectArchive = onImportProjectArchive,
                 )
 
                 // TASK-007I-E §1: zero-recomposition leaf starter sheet.

@@ -393,7 +393,7 @@ object PortableProjectArchive {
      * outside `[A-Za-z0-9_-]` replaced by `_`. [ownerId] is the clipId for
      * clip graphs and the transitionId for transition graphs.
      */
-    internal fun customAssetKey(
+    fun customAssetKey(
         compId: String,
         ownerId: String,
         nodeId: String,

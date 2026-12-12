@@ -328,6 +328,7 @@ fun TimelinePanel(
     focusMode: StudioFocusMode = StudioFocusMode.BALANCED,
     onToggleFocusMode: () -> Unit = {},
     beatMarkersUs: List<Long> = emptyList(),
+    showBeatMarkers: Boolean = true,
     beatSnapEnabled: Boolean = false,
     /** TASK-008A §3: contextual deck openers for the selected clip (null = hidden). */
     onOpenTransform: (() -> Unit)? = null,
@@ -1724,11 +1725,13 @@ fun TimelinePanel(
                                     }.horizontalScroll(horizontalScrollState)
                                     .verticalScroll(trackVerticalScrollState),
                         ) {
-                            BeatMarkersOverlay(
-                                beatsUs = beatMarkersUs,
-                                durationUs = durationUs,
-                                modifier = Modifier.width(timelineWidth).height(trackHeight * project.tracks.size),
-                            )
+                            if (showBeatMarkers && beatMarkersUs.isNotEmpty()) {
+                                BeatMarkersOverlay(
+                                    beatsUs = beatMarkersUs,
+                                    durationUs = durationUs,
+                                    modifier = Modifier.width(timelineWidth).height(trackHeight * project.tracks.size),
+                                )
+                            }
                             TimelineStaticTracksLayer(
                                 project = project,
                                 playheadUsProvider = playheadUsProvider,
