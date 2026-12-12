@@ -816,11 +816,20 @@ fun KinetixStudioApp(
     // AudioPlayback path is retired here.
     // TASK-007I-C §1.2: snapshotFlow collector (zero root-body state reads).
     LaunchedEffect(Unit) {
+        var lastAppliedPlan: TimelineAudioMixPlan? = null
         try {
             snapshotFlow { demoState }.distinctUntilChanged().collect { state ->
                 val timelineAudio =
                     playback.timelineAudioState.value ?: playback.openTimelineAudio(state)
-                timelineAudio.updateMixPlan(TimelineAudioMixPlan.fromProjectState(state))
+                val newPlan = TimelineAudioMixPlan.fromProjectState(state)
+                // Node-graph-only commits (e.g. audio presets) recompute an
+                // equal plan; pushing it would churn mixer readers/codecs.
+                // TimelineAudioMixPlan is a data class with deep equals, so
+                // only apply when the audio plan actually changed.
+                if (newPlan != lastAppliedPlan) {
+                    timelineAudio.updateMixPlan(newPlan)
+                    lastAppliedPlan = newPlan
+                }
                 timelineAudio.updateMasterDsp(MasterDspConfig.fromBus(state.activeComposition().masterAudio))
             }
         } finally {
