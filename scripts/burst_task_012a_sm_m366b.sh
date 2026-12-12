@@ -1271,6 +1271,11 @@ adb -s "$PHONE" exec-out screencap -p > "$SHOT_DIR/03_d0_motion_track.png"
 verify_png "$SHOT_DIR/03_d0_motion_track.png" 1080 2340 8.0
 
 
+# Isolate app state before the subject import: kinetix_import_uri APPENDS a clip,
+# so a stale playhead can key the previous beat clip instead of the subject.
+adb -s "$PHONE" shell am force-stop "$PKG" >/dev/null 2>&1 || true
+adb -s "$PHONE" shell "run-as $PKG rm -rf files/projects shared_prefs 2>/dev/null || true" >/dev/null 2>&1 || true
+adb -s "$PHONE" shell "rm -f /sdcard/Android/data/$PKG/files/kinetix-import-*.mp4" >/dev/null 2>&1 || true
 adb -s "$PHONE" shell am start -W -n "$ACTIVITY" --grant-read-uri-permission -d "$SUBJECT_URI" -t "video/mp4" --es kinetix_import_uri "$SUBJECT_URI" --ez kinetix_autoplay true >/dev/null
 wait_for_v1_imported_display0 30
 adb -s "$PHONE" shell am start -W -n "$ACTIVITY" --ez kinetix_auto_cutout true >/dev/null
