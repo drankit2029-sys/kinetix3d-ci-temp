@@ -1132,7 +1132,7 @@ adb -s "$PHONE" logcat -c
 adb -s "$PHONE" shell am start -W -n "$ACTIVITY" \
   --grant-read-uri-permission -d "$HDR10_URI" -t "video/mp4" \
   --es kinetix_import_uri "$HDR10_URI" --es kinetix_import_mode replace --ez kinetix_autoplay false >/dev/null
-wait_for_latched_frames 25 >/dev/null
+wait_for_latched_frames_retry "d0_export" 2 >/dev/null
 sleep 3
 
 
