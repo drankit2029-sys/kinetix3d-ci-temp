@@ -19,11 +19,22 @@ import android.os.HandlerThread
 import android.os.PowerManager
 import androidx.annotation.RequiresApi
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 interface ThermalAndMemoryApiManager {
     fun currentThermalStatus(): ThermalStatus
+
+    /**
+     * Reactive thermal status. The default implementation snapshots
+     * [currentThermalStatus]; [AndroidThermalAndMemoryApiManager] overrides
+     * it with a live-backed flow driven by the platform listener / poller.
+     */
+    val thermalStatus: StateFlow<ThermalStatus>
+        get() = MutableStateFlow(currentThermalStatus())
 
     fun registerTrimCallback(cb: (TrimReason) -> Unit): AutoCloseable
 
@@ -63,10 +74,53 @@ enum class TrimReason {
     UNKNOWN,
 }
 
+internal fun ThermalStatus.isAtLeastModerate(): Boolean =
+    when (this) {
+        ThermalStatus.MODERATE,
+        ThermalStatus.SEVERE,
+        ThermalStatus.CRITICAL,
+        ThermalStatus.EMERGENCY,
+        ThermalStatus.SHUTDOWN,
+        -> true
+
+        ThermalStatus.NONE,
+        ThermalStatus.LIGHT,
+        ThermalStatus.UNKNOWN,
+        -> false
+    }
+
+/**
+ * Pure-JVM [StateFlow] tracker for [ThermalStatus] transitions.
+ *
+ * [update] emits both rising and cooling transitions so collectors can step
+ * preview/export policy back up as the device cools, while invoking
+ * `onPressure` only when the new status is at least MODERATE (the legacy
+ * rising-edge trim contract).
+ */
+class ThermalStatusTracker(
+    initial: ThermalStatus = ThermalStatus.NONE,
+) {
+    private val mutableThermalStatus = MutableStateFlow(initial)
+
+    val thermalStatus: StateFlow<ThermalStatus> = mutableThermalStatus.asStateFlow()
+
+    fun update(
+        next: ThermalStatus,
+        onPressure: () -> Unit,
+    ) {
+        mutableThermalStatus.value = next
+        if (next.isAtLeastModerate()) onPressure()
+    }
+}
+
 class AndroidThermalAndMemoryApiManager(
     context: Context,
 ) : ThermalAndMemoryApiManager {
     private val appContext = context.applicationContext
+
+    private val thermalStatusTracker = ThermalStatusTracker(currentThermalStatus())
+
+    override val thermalStatus: StateFlow<ThermalStatus> = thermalStatusTracker.thermalStatus
 
     /** EMA-15 state; `-1` means "no frame sampled yet". RenderThread-only writer. */
     private val frameTimeEmaNanos = AtomicLong(NO_FRAME_SAMPLE)
@@ -163,11 +217,15 @@ class AndroidThermalAndMemoryApiManager(
         val powerManager = appContext.getSystemService(PowerManager::class.java) ?: return null
         val listener =
             PowerManager.OnThermalStatusChangedListener { status ->
-                // Only rising thermal pressure trims; cooling back to NONE/LIGHT
-                // must not masquerade as a thermal emergency.
-                if (thermalStatusFromPlatform(status).isAtLeastModerate()) onThermalPressure()
+                // Emit rising and cooling transitions through the tracker; it
+                // gates onThermalPressure to >= MODERATE so cooling back to
+                // NONE/LIGHT must not masquerade as a thermal emergency.
+                runCatching {
+                    thermalStatusTracker.update(thermalStatusFromPlatform(status), onThermalPressure)
+                }
             }
-        powerManager.addThermalStatusListener(listener)
+        runCatching { powerManager.addThermalStatusListener(listener) }
+            .getOrElse { return null }
         return listener
     }
 
@@ -192,7 +250,7 @@ class AndroidThermalAndMemoryApiManager(
                     val status = thermalStatusFromBatteryTemperature(readBatteryTemperatureTenths())
                     if (status != lastStatus) {
                         lastStatus = status
-                        if (status.isAtLeastModerate()) onThermalChange()
+                        thermalStatusTracker.update(status, onThermalChange)
                     }
                     handler.postDelayed(this, LEGACY_POLL_INTERVAL_MS)
                 }
@@ -226,21 +284,6 @@ class AndroidThermalAndMemoryApiManager(
             else -> ThermalStatus.SHUTDOWN
         }
     }
-
-    private fun ThermalStatus.isAtLeastModerate(): Boolean =
-        when (this) {
-            ThermalStatus.MODERATE,
-            ThermalStatus.SEVERE,
-            ThermalStatus.CRITICAL,
-            ThermalStatus.EMERGENCY,
-            ThermalStatus.SHUTDOWN,
-            -> true
-
-            ThermalStatus.NONE,
-            ThermalStatus.LIGHT,
-            ThermalStatus.UNKNOWN,
-            -> false
-        }
 
     @Suppress("DEPRECATION")
     private fun trimReasonOf(level: Int): TrimReason =
