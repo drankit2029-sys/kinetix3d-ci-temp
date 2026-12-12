@@ -685,17 +685,17 @@ wait_for_latched_frames_retry() {
   while [ "$attempt" -le "$max_attempts" ]; do
     if frames="$(wait_for_latched_frames 25)"; then
       if [ "$attempt" -gt 1 ]; then
-        log_assert "VD_LATCH_RECOVERED name=$name attempt=$attempt/$max_attempts"
+        log_assert "VD_LATCH_RECOVERED name=$name attempt=$attempt/$max_attempts" >&2
       fi
       echo "$frames"
       return 0
     fi
     if [ "$attempt" -ge "$max_attempts" ]; then
-      log_assert "VD_LATCH_FAIL name=$name after $max_attempts attempts"
+      log_assert "VD_LATCH_FAIL name=$name after $max_attempts attempts" >&2
       return 1
     fi
     attempt=$((attempt + 1))
-    log_assert "VD_LATCH_RETRY name=$name attempt=$attempt/$max_attempts"
+    log_assert "VD_LATCH_RETRY name=$name attempt=$attempt/$max_attempts" >&2
     if [ -n "$disp_id" ] && [ "$disp_id" != "0" ]; then
       adb -s "$PHONE" shell am start -W --display "$disp_id" -n "$ACTIVITY" --el kinetix_seek_us 1000000 >/dev/null
     else
@@ -1092,9 +1092,9 @@ for _ in $(seq 1 45); do
   sleep 1
 done
 log_assert "PROXY_SETTLE settled=${PROXY_SETTLED:-timeout_45s}"
-adb -s "$PHONE" logcat -c
-adb -s "$PHONE" shell am start -W -n "$ACTIVITY" --el kinetix_seek_us 0 >/dev/null
+adb -s "$PHONE" shell am start -W -n "$ACTIVITY" --grant-read-uri-permission -d "$BEAT_URI" -t "video/mp4" --es kinetix_import_uri "$BEAT_URI" --ez kinetix_autoplay true >/dev/null
 sleep 1
+adb -s "$PHONE" logcat -c
 F0="$(wait_for_latched_frames_retry "d0_portrait" 2)"
 check_steady_playback "d0_portrait_10s" 10 "$F0"
 
