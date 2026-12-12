@@ -1093,6 +1093,8 @@ for _ in $(seq 1 45); do
 done
 log_assert "PROXY_SETTLE settled=${PROXY_SETTLED:-timeout_45s}"
 adb -s "$PHONE" logcat -c
+adb -s "$PHONE" shell am start -W -n "$ACTIVITY" --el kinetix_seek_us 0 >/dev/null
+sleep 1
 F0="$(wait_for_latched_frames_retry "d0_portrait" 2)"
 check_steady_playback "d0_portrait_10s" 10 "$F0"
 
