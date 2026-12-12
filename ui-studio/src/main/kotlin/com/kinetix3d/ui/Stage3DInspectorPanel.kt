@@ -16,6 +16,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
@@ -39,8 +41,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
@@ -55,6 +63,7 @@ import com.kinetix3d.ui.theme.ObsidianElevated
 import com.kinetix3d.ui.theme.ObsidianHairline
 import com.kinetix3d.ui.theme.ObsidianPillBadge
 import com.kinetix3d.ui.theme.StudioIcons
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /** Hoisted inspector values for the 3D stage. */
@@ -79,6 +88,7 @@ data class Stage3DInspectorState(
  * @param onImportGlb .glb import trigger callback
  * @param isTier3 Tier-3 device: WBOIT unavailable, depth-sort fallback shown
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun Stage3DInspectorPanel(
     modifier: Modifier = Modifier,
@@ -91,6 +101,8 @@ fun Stage3DInspectorPanel(
     onResetCamera: () -> Unit = {},
     onRemoveGlb: (() -> Unit)? = null,
     glbError: String? = null,
+    loadedModelName: String? = null,
+    onDismissGlbError: () -> Unit = {},
 ) {
     val screenHeightDp = androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp
     val touchTarget = Stage3DViewportMath.touchTarget(layoutMode, screenHeightDp)
@@ -132,85 +144,141 @@ fun Stage3DInspectorPanel(
                     statusColor = if (isTier3) KinetixAmber else KinetixCyan,
                 )
             }
-            Row(
-                modifier =
-                    Modifier
-                        .fillMaxWidth()
-                        .defaultMinSize(minHeight = touchTarget)
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(ObsidianElevated)
-                        .border(1.dp, ObsidianHairline, RoundedCornerShape(8.dp))
-                        .clickable(role = Role.Button, onClick = onImportGlb)
-                        .padding(horizontal = 10.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Icon(
-                    imageVector = StudioIcons.Add,
-                    contentDescription = null,
-                    tint = KinetixCyan,
-                    modifier = Modifier.size(16.dp),
-                )
-                Text(
-                    text = "Import .glb",
-                    color = InkPrimary,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold,
-                )
-                Spacer(Modifier.weight(1f))
-                ObsidianPillBadge(text = "GLTF 2.0")
-            }
-            if (glbError != null) {
-                Text(
-                    text = "Invalid GLB file: $glbError",
-                    color = KinetixAmber,
-                    fontSize = 11.sp,
-                    maxLines = 1,
-                    softWrap = false,
-                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
-                )
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Box(
-                    modifier =
-                        Modifier
-                            .weight(1f)
-                            .defaultMinSize(minHeight = touchTarget)
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(ObsidianElevated)
-                            .border(1.dp, ObsidianHairline, RoundedCornerShape(8.dp))
-                            .clickable(role = Role.Button) {
-                                val defaults = Stage3DInspectorState()
-                                update(defaults)
-                                currentOnStateCommit(defaults)
-                                onResetCamera()
-                            }.padding(horizontal = 10.dp, vertical = 8.dp),
-                    contentAlignment = Alignment.Center,
+            if (loadedModelName != null) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.fillMaxWidth(),
                 ) {
                     Text(
-                        text = "Reset Camera",
+                        text = loadedModelName,
                         color = InkPrimary,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
-                        softWrap = false,
-                    )
-                }
-                if (onRemoveGlb != null) {
-                    Box(
+                        overflow = TextOverflow.Ellipsis,
                         modifier =
                             Modifier
-                                .weight(1f)
-                                .defaultMinSize(minHeight = touchTarget)
                                 .clip(RoundedCornerShape(8.dp))
                                 .background(ObsidianElevated)
                                 .border(1.dp, ObsidianHairline, RoundedCornerShape(8.dp))
-                                .clickable(role = Role.Button, onClick = onRemoveGlb)
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                    )
+                    Box(
+                        modifier =
+                            Modifier
+                                .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                                .semantics(mergeDescendants = true) {
+                                    contentDescription = "Replace GLB 3D model"
+                                }.testTag("stage3d_replace_glb")
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(ObsidianElevated)
+                                .border(1.dp, ObsidianHairline, RoundedCornerShape(8.dp))
+                                .clickable(role = Role.Button, onClick = onImportGlb)
                                 .padding(horizontal = 10.dp, vertical = 8.dp),
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
-                            text = "Remove GLB",
+                            text = "Replace .glb",
+                            color = InkPrimary,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
+                    if (loadedModelName != null && onRemoveGlb != null) {
+                        Box(
+                            modifier =
+                                Modifier
+                                    .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                                    .semantics(mergeDescendants = true) {
+                                        contentDescription = "Clear GLB 3D model"
+                                    }.testTag("stage3d_clear_glb")
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(ObsidianElevated)
+                                    .border(1.dp, ObsidianHairline, RoundedCornerShape(8.dp))
+                                    .clickable(role = Role.Button, onClick = onRemoveGlb)
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = "Clear",
+                                color = InkPrimary,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
+                    }
+                }
+            } else {
+                Row(
+                    modifier =
+                        Modifier
+                            .fillMaxWidth()
+                            .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                            .semantics(mergeDescendants = true) {
+                                contentDescription = "Import GLB 3D model"
+                            }.testTag("stage3d_import_glb")
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(ObsidianElevated)
+                            .border(1.dp, ObsidianHairline, RoundedCornerShape(8.dp))
+                            .clickable(role = Role.Button, onClick = onImportGlb)
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(
+                        imageVector = StudioIcons.Add,
+                        contentDescription = null,
+                        tint = KinetixCyan,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Text(
+                        text = "Import .glb",
+                        color = InkPrimary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Spacer(Modifier.weight(1f))
+                    ObsidianPillBadge(text = "GLTF 2.0")
+                }
+            }
+            if (glbError != null) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = "Invalid GLB file: $glbError",
+                        color = KinetixAmber,
+                        fontSize = 11.sp,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier =
+                            Modifier
+                                .weight(1f)
+                                .semantics { liveRegion = LiveRegionMode.Polite },
+                    )
+                    Box(
+                        modifier =
+                            Modifier
+                                .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                                .semantics(mergeDescendants = true) {
+                                    contentDescription = "Dismiss 3D model error"
+                                }.testTag("stage3d_dismiss_glb_error")
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(ObsidianElevated)
+                                .border(1.dp, ObsidianHairline, RoundedCornerShape(8.dp))
+                                .clickable(role = Role.Button, onClick = onDismissGlbError)
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = "Dismiss",
                             color = InkPrimary,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,
@@ -219,6 +287,34 @@ fun Stage3DInspectorPanel(
                         )
                     }
                 }
+            }
+            Box(
+                modifier =
+                    Modifier
+                        .fillMaxWidth()
+                        .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                        .semantics(mergeDescendants = true) {
+                            contentDescription = "Reset 3D stage camera"
+                        }.testTag("stage3d_reset_camera")
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(ObsidianElevated)
+                        .border(1.dp, ObsidianHairline, RoundedCornerShape(8.dp))
+                        .clickable(role = Role.Button) {
+                            val defaults = Stage3DInspectorState()
+                            update(defaults)
+                            currentOnStateCommit(defaults)
+                            onResetCamera()
+                        }.padding(horizontal = 10.dp, vertical = 8.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = "Reset Camera",
+                    color = InkPrimary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    softWrap = false,
+                )
             }
         }
 
@@ -459,28 +555,69 @@ private fun InspectorSlider(
                     awaitEachGesture {
                         if (size.width <= 0) return@awaitEachGesture
                         val widthPx = size.width.toFloat()
+                        var enteredDrag = false
                         try {
-                            val down = awaitFirstDown(requireUnconsumed = false)
-                            // FIX-005: block external `initial` sync for the whole gesture.
-                            currentOnDragStateChanged(true)
+                            val down = awaitFirstDown(requireUnconsumed = true)
+                            if (down.isConsumed) return@awaitEachGesture
 
                             fun emit(x: Float) {
                                 val raw = valueRange.start + (x / widthPx).coerceIn(0f, 1f) * span
                                 currentOnValueChange(raw.coerceIn(valueRange.start, valueRange.endInclusive))
                             }
-                            emit(down.position.x)
-                            down.consume()
+                            var isHorizontalDrag = false
+                            var finished = false
+                            val touchSlopPx = viewConfiguration.touchSlop
                             while (true) {
                                 val event = awaitPointerEvent()
-                                val change = event.changes.firstOrNull() ?: break
-                                if (!change.pressed) break
-                                emit(change.position.x)
-                                change.consume()
+                                val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                val dx = change.position.x - down.position.x
+                                val dy = change.position.y - down.position.y
+                                if (!isHorizontalDrag) {
+                                    // Vertical intent wins: exit without consuming,
+                                    // emitting, or entering drag state so the parent
+                                    // verticalScroll is never trapped.
+                                    if (abs(dy) > abs(dx) && abs(dy) > touchSlopPx) {
+                                        break
+                                    }
+                                    if (abs(dx) >= abs(dy) && abs(dx) > touchSlopPx) {
+                                        if (change.isConsumed) break
+                                        isHorizontalDrag = true
+                                        enteredDrag = true
+                                        // FIX-005: block external `initial` sync for the gesture.
+                                        currentOnDragStateChanged(true)
+                                        down.consume()
+                                        change.consume()
+                                        emit(change.position.x)
+                                        continue
+                                    }
+                                    if (!change.pressed) {
+                                        // Clean tap release within touchSlop.
+                                        if (change.isConsumed) break
+                                        enteredDrag = true
+                                        currentOnDragStateChanged(true)
+                                        down.consume()
+                                        change.consume()
+                                        emit(down.position.x)
+                                        currentOnValueChangeFinished()
+                                        finished = true
+                                        break
+                                    }
+                                    // Gesture intent not yet disambiguated: keep awaiting.
+                                } else {
+                                    if (!change.pressed) break
+                                    if (change.isConsumed) break
+                                    change.consume()
+                                    emit(change.position.x)
+                                }
                             }
-                            // Pointer release (or gesture end): commit once with latest.
-                            currentOnValueChangeFinished()
+                            // Horizontal drag release: commit once with latest.
+                            if (isHorizontalDrag && !finished) {
+                                currentOnValueChangeFinished()
+                            }
                         } finally {
-                            currentOnDragStateChanged(false)
+                            if (enteredDrag) {
+                                currentOnDragStateChanged(false)
+                            }
                         }
                     }
                 },

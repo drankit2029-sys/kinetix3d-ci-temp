@@ -556,6 +556,12 @@ class MainActivity : ComponentActivity() {
                 .takeIf { it.hasExtra("kinetix_side_panel_tab") }
                 ?.getIntExtra("kinetix_side_panel_tab", -1)
                 ?.takeIf { it >= 0 }
+        // TASK-012A: 5 isDebuggable-gated extras (glb/audio/track/matte/fx-sheet).
+        val importGlbPath = intent.getStringExtra("kinetix_import_glb")
+        val applyAudioReactivePreset = intent.getStringExtra("kinetix_audio_preset")
+        val runMotionTrack = intent.getStringExtra("kinetix_track_motion")
+        val runSubjectMatte = intent.getBooleanExtra("kinetix_auto_cutout", false)
+        val openFxSheet = intent.getBooleanExtra("kinetix_open_fx_sheet", false)
         val hasAny =
             importPath != null ||
                 autoPlay ||
@@ -582,7 +588,12 @@ class MainActivity : ComponentActivity() {
                 openSettings ||
                 detectBeats ||
                 simulateThermalLevel != null ||
-                sidePanelTab != null
+                sidePanelTab != null ||
+                importGlbPath != null ||
+                applyAudioReactivePreset != null ||
+                runMotionTrack != null ||
+                runSubjectMatte ||
+                openFxSheet
         if (!hasAny) return null
         return DebugAutomationConfig(
             importPath = importPath,
@@ -611,6 +622,11 @@ class MainActivity : ComponentActivity() {
             detectBeats = detectBeats,
             simulateThermalLevel = simulateThermalLevel,
             sidePanelTab = sidePanelTab,
+            importGlbPath = importGlbPath,
+            applyAudioReactivePreset = applyAudioReactivePreset,
+            runMotionTrack = runMotionTrack,
+            runSubjectMatte = runSubjectMatte,
+            openFxSheet = openFxSheet,
             nonce = System.nanoTime(),
         )
     }

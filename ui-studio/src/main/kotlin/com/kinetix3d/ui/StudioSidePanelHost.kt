@@ -94,6 +94,16 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
+import com.kinetix3d.ai.AiBackendBridge
+import com.kinetix3d.ai.CornerPinCurves
+import com.kinetix3d.ai.KmatMatteCodec
+import com.kinetix3d.ai.LumaFrameBuffer
+import com.kinetix3d.ai.PlanarHomographyTracker
+import com.kinetix3d.ai.PlanarQuad
+import com.kinetix3d.ai.PlanarTrackSample
+import com.kinetix3d.ai.PyramidalLkOpticalFlowTracker
+import com.kinetix3d.ai.TrackPoint
+import com.kinetix3d.ai.VideoFrameSampler
 import com.kinetix3d.evaluator.KeyframeEvaluator
 import com.kinetix3d.media.AudioTrackExtractor
 import com.kinetix3d.media.ExtractAudioResult
@@ -128,6 +138,7 @@ import com.kinetix3d.model.TransformBlock
 import com.kinetix3d.model.TransientOverrideMap
 import com.kinetix3d.model.VideoClipPayload
 import com.kinetix3d.model.displayName
+import com.kinetix3d.platform.api.PlatformApi
 import com.kinetix3d.platform.project.ProjectSummary
 import com.kinetix3d.render.KinetixRenderView
 import com.kinetix3d.render.LoupeSpec
@@ -156,13 +167,17 @@ import com.kinetix3d.ui.theme.ObsidianSegmentedBar
 import com.kinetix3d.ui.theme.StudioIcons
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.persistentMapOf
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.security.MessageDigest
 import java.util.Locale
 import kotlin.math.roundToInt
 
@@ -666,6 +681,475 @@ internal fun MaskInspectorHost(
     )
 }
 
+/**
+ * TASK-012A: pure-JVM audio-reactive preset mutators plus the shared
+ * corner-pin / keyer upserts used by AI tracking and Auto Cutout. Every
+ * mutator upserts only its own schemaId node (idempotent multi-mutator
+ * composition) and seeds [demoClipGraph] for empty graphs.
+ */
+object AudioReactivePresets {
+    const val BASS_PULSE: String = "bass_pulse"
+    const val BEAT_SHAKE: String = "beat_shake"
+    const val HIGHS_GLOW: String = "highs_glow"
+
+    val presetIds: List<String> = listOf(BASS_PULSE, BEAT_SHAKE, HIGHS_GLOW)
+
+    fun expressionFor(presetId: String): String? =
+        when (presetId) {
+            BASS_PULSE -> "0.1 + audioBand(\"bass\") * 0.45"
+            BEAT_SHAKE -> "wiggle(6, 0.04) * audioBand(\"bass\")"
+            HIGHS_GLOW -> "0.2 + audioBand(\"high\") * 1.4"
+            else -> null
+        }
+
+    fun applyPreset(
+        graph: NodeGraph,
+        presetId: String,
+    ): NodeGraph =
+        when (presetId) {
+            BASS_PULSE -> {
+                upsertOperator(
+                    graph = graph,
+                    schemaId = "kinetix.optics",
+                    modeId = "barrel",
+                    nodeId = "audio_preset_optics",
+                    params = mapOf("strength" to ParamChannel.driven(expressionFor(BASS_PULSE).orEmpty())),
+                )
+            }
+
+            BEAT_SHAKE -> {
+                upsertOperator(
+                    graph = graph,
+                    schemaId = "kinetix.oscillate",
+                    modeId = "oscillate",
+                    nodeId = "audio_preset_oscillate",
+                    params =
+                        mapOf("amplitude" to ParamChannel.driven(expressionFor(BEAT_SHAKE).orEmpty())),
+                )
+            }
+
+            HIGHS_GLOW -> {
+                upsertOperator(
+                    graph = graph,
+                    schemaId = "kinetix.glow",
+                    modeId = null,
+                    nodeId = "audio_preset_glow",
+                    params =
+                        mapOf("intensity" to ParamChannel.driven(expressionFor(HIGHS_GLOW).orEmpty())),
+                )
+            }
+
+            else -> {
+                graph
+            }
+        }
+
+    /** Point track: uniform dx/dy animated curves on every corner-pin channel. */
+    fun upsertCornerPinTranslation(
+        graph: NodeGraph,
+        dxCurve: KeyframeCurve<Float>,
+        dyCurve: KeyframeCurve<Float>,
+    ): NodeGraph {
+        val params = mutableMapOf<String, ParamChannel>()
+        for (key in listOf("topLeft", "topRight", "bottomRight", "bottomLeft")) {
+            params[key] = ParamChannel.animated(dxCurve)
+            params["$key.y"] = ParamChannel.animated(dyCurve)
+        }
+        return upsertOperator(
+            graph = graph,
+            schemaId = "kinetix.corner-pin",
+            modeId = "corner_pin",
+            nodeId = "ai-corner-pin",
+            params = params,
+        )
+    }
+
+    /** Planar track: eight baked corner-pin curves onto their GL channels. */
+    fun upsertCornerPinPlanar(
+        graph: NodeGraph,
+        curves: CornerPinCurves,
+    ): NodeGraph =
+        upsertOperator(
+            graph = graph,
+            schemaId = "kinetix.corner-pin",
+            modeId = "corner_pin",
+            nodeId = "ai-corner-pin",
+            params =
+                mapOf(
+                    "topLeft" to ParamChannel.animated(curves.tlX),
+                    "topLeft.y" to ParamChannel.animated(curves.tlY),
+                    "topRight" to ParamChannel.animated(curves.trX),
+                    "topRight.y" to ParamChannel.animated(curves.trY),
+                    "bottomRight" to ParamChannel.animated(curves.brX),
+                    "bottomRight.y" to ParamChannel.animated(curves.brY),
+                    "bottomLeft" to ParamChannel.animated(curves.blX),
+                    "bottomLeft.y" to ParamChannel.animated(curves.blY),
+                ),
+        )
+
+    /** Auto Cutout: keyer with matte sidecar input and zero tolerance/despill. */
+    fun upsertKeyerMatte(
+        graph: NodeGraph,
+        mattePath: String,
+    ): NodeGraph =
+        upsertOperator(
+            graph = graph,
+            schemaId = "kinetix.keyer",
+            modeId = null,
+            nodeId = "ai-keyer-matte",
+            params =
+                mapOf(
+                    "tolerance" to ParamChannel.constant(0f),
+                    "despill" to ParamChannel.constant(0f),
+                ),
+            inputs = mapOf("mattePath" to NodeInput.Literal(mattePath)),
+        )
+
+    /**
+     * Generic schema upsert: updates the existing node for [schemaId] in
+     * place, or auto-splices a new one before GROUP_OUTPUT. Unrelated nodes,
+     * params and inputs are never clobbered.
+     */
+    fun upsertOperator(
+        graph: NodeGraph,
+        schemaId: String,
+        modeId: String?,
+        nodeId: String,
+        params: Map<String, ParamChannel>,
+        inputs: Map<String, NodeInput> = emptyMap(),
+    ): NodeGraph {
+        val safeGraph = if (graph.nodes.containsKey(graph.outputNodeId)) graph else demoClipGraph()
+        val existing = safeGraph.nodes.values.firstOrNull { it.schemaId == schemaId }
+        if (existing != null) {
+            var mergedParams = existing.params
+            params.forEach { (key, channel) -> mergedParams = mergedParams.putting(key, channel) }
+            var mergedInputs = existing.inputs
+            inputs.forEach { (key, input) -> mergedInputs = mergedInputs.putting(key, input) }
+            val updated =
+                existing.copy(
+                    params = mergedParams,
+                    inputs = mergedInputs,
+                    modeId = modeId ?: existing.modeId,
+                )
+            return safeGraph.copy(nodes = safeGraph.nodes.putting(existing.nodeId, updated))
+        }
+        val spliced =
+            NodeGraphTopologyHelper.insertOperatorAutoSplice(
+                graph = safeGraph,
+                schemaId = schemaId,
+                modeId = modeId,
+                newNodeId = nodeId,
+            )
+        val created = spliced.nodes[nodeId] ?: return safeGraph
+        var mergedParams = created.params
+        params.forEach { (key, channel) -> mergedParams = mergedParams.putting(key, channel) }
+        var mergedInputs = created.inputs
+        inputs.forEach { (key, input) -> mergedInputs = mergedInputs.putting(key, input) }
+        val updated =
+            created.copy(
+                params = mergedParams,
+                inputs = mergedInputs,
+                modeId = modeId ?: created.modeId,
+            )
+        return spliced.copy(nodes = spliced.nodes.putting(nodeId, updated))
+    }
+}
+
+/** Seeds [demoClipGraph] only for empty / output-less clip graphs. */
+internal fun seededClipGraph(graph: NodeGraph): NodeGraph =
+    if (graph.nodes.isEmpty() || !graph.nodes.containsKey(graph.outputNodeId)) {
+        demoClipGraph()
+    } else {
+        graph
+    }
+
+/** Resolves the AI target clip (selected video clip, else first video clip). */
+internal fun resolveAiTargetClipId(holder: StudioStateHolder): String? {
+    val clips =
+        holder.timeline.demoState
+            .activeComposition()
+            .clips
+    val selected = holder.selectedClipIdState.value?.let { clips[it] }
+    if (selected != null && selected.payload !is AudioClipPayload) return selected.clipId
+    return clips.values.firstOrNull { it.payload !is AudioClipPayload }?.clipId
+}
+
+private fun aiSourcePathForClip(
+    holder: StudioStateHolder,
+    clipId: String,
+): String? {
+    val clip =
+        holder.timeline.demoState
+            .activeComposition()
+            .clips[clipId] ?: return null
+    return clip.assetId?.let {
+        holder.timeline.demoState.mediaPool[it]
+            ?.uri
+    }
+        ?: holder.mediaImport.activeMediaPathState.value
+}
+
+/**
+ * TASK-012A: shared motion-tracking job (point / planar) on the root media
+ * scope. Samples luma on IO, tracks on Default, and commits onto a freshly
+ * re-read clip graph on Main — concurrent edits are never overwritten and a
+ * deleted target clip skips the mutation cleanly.
+ */
+internal fun launchMotionTracking(
+    holder: StudioStateHolder,
+    context: Context,
+    targetClipId: String,
+    mode: String,
+) {
+    val sourcePath = aiSourcePathForClip(holder, targetClipId)
+    if (sourcePath.isNullOrBlank()) {
+        holder.trackingStatusMessageState.value = "Select a video clip first"
+        holder.postStatusBanner("Select a video clip first")
+        return
+    }
+    val clipAtLaunch =
+        holder.timeline.demoState
+            .activeComposition()
+            .clips[targetClipId] ?: return
+    val compWidth = holder.timeline.demoState.settings.width
+    val compHeight = holder.timeline.demoState.settings.height
+    val sampleStartUs = clipAtLaunch.sourceInUs
+    val sampleEndUs =
+        if (clipAtLaunch.sourceOutUs > clipAtLaunch.sourceInUs) {
+            clipAtLaunch.sourceOutUs
+        } else {
+            clipAtLaunch.sourceInUs + clipAtLaunch.durationUs
+        }
+    lateinit var currentJob: Job
+    currentJob =
+        holder.mediaImport.scope.launch(start = CoroutineStart.LAZY) {
+            holder.isTrackingMotionState.value = true
+            holder.trackingProgressState.floatValue = 0f
+            holder.trackingStatusMessageState.value = "Tracking motion\u2026"
+            try {
+                val frames = mutableListOf<LumaFrameBuffer>()
+                val times = mutableListOf<Long>()
+                withContext(Dispatchers.IO) {
+                    VideoFrameSampler().sampleLumaSequence(
+                        context = context.applicationContext,
+                        sourcePath = sourcePath,
+                        startUs = sampleStartUs,
+                        endUs = sampleEndUs.coerceAtLeast(sampleStartUs),
+                        maxFrames = 45,
+                    ) { timeUs, frame, index, total ->
+                        frames += frame
+                        times += timeUs
+                        holder.trackingProgressState.floatValue =
+                            if (total > 0) (index + 1).toFloat() / total.toFloat() else 0f
+                    }
+                }
+                if (frames.size < 2) {
+                    withContext(Dispatchers.Main) {
+                        holder.trackingStatusMessageState.value =
+                            "Unable to decode enough video frames for tracking"
+                        holder.postStatusBanner("Unable to decode enough video frames for tracking")
+                    }
+                    return@launch
+                }
+                val baked =
+                    withContext(Dispatchers.Default) {
+                        if (mode == "planar") {
+                            val tracker = PlanarHomographyTracker()
+                            val quad = PlanarQuad(0f, 0f, 1f, 0f, 1f, 1f, 0f, 1f)
+                            val tracked = tracker.trackSequence(frames.toList(), quad, times.toList())
+                            val samples =
+                                listOf(
+                                    PlanarTrackSample(
+                                        timeUs = times.first(),
+                                        quad = quad,
+                                        homography3x3 = floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f),
+                                        confidence = 1f,
+                                    ),
+                                ) + tracked
+                            val curves = tracker.bakeCornerPinCurves(samples, compWidth, compHeight)
+                            Pair<Int, (NodeGraph) -> NodeGraph>(curves.tlX.keyframes.size) { base ->
+                                AudioReactivePresets.upsertCornerPinPlanar(base, curves)
+                            }
+                        } else {
+                            val tracker = PyramidalLkOpticalFlowTracker()
+                            val track =
+                                tracker.trackSequence(
+                                    frames.toList(),
+                                    TrackPoint(0.5f, 0.5f),
+                                    times.toList(),
+                                )
+                            val curves =
+                                tracker.bakeCornerPinTranslationCurves(track, compWidth, compHeight)
+                            Pair<Int, (NodeGraph) -> NodeGraph>(curves.first.keyframes.size) { base ->
+                                AudioReactivePresets.upsertCornerPinTranslation(
+                                    base,
+                                    curves.first,
+                                    curves.second,
+                                )
+                            }
+                        }
+                    }
+                withContext(Dispatchers.Main) {
+                    val liveClip =
+                        holder.timeline.demoState
+                            .activeComposition()
+                            .clips[targetClipId]
+                            ?: return@withContext
+                    val freshBase = seededClipGraph(liveClip.nodeGraph)
+                    holder.commitClipNodeGraph(
+                        clipId = targetClipId,
+                        baseGraph = freshBase,
+                        label = if (mode == "planar") "motion track planar" else "motion track point",
+                    ) { base ->
+                        baked.second(base)
+                    }
+                    holder.trackingStatusMessageState.value = "Motion tracked"
+                    holder.postStatusBanner("Motion tracked")
+                    runCatching {
+                        Log.i(
+                            "KinetixWorkflow",
+                            "event=motion_track mode=$mode keyframes=${baked.first}",
+                        )
+                    }
+                }
+            } catch (ce: CancellationException) {
+                if (holder.motionTrackJob === currentJob) {
+                    holder.trackingStatusMessageState.value = "Tracking cancelled"
+                }
+                throw ce
+            } finally {
+                if (holder.motionTrackJob === currentJob) {
+                    holder.isTrackingMotionState.value = false
+                    holder.trackingProgressState.floatValue = 0f
+                    holder.motionTrackJob = null
+                }
+            }
+        }
+    holder.motionTrackJob = currentJob
+    currentJob.start()
+}
+
+/**
+ * TASK-012A: shared Auto Cutout job on the root media scope. Decodes one RGB
+ * frame on IO, estimates the matte off-main, writes the .kmat sidecar
+ * atomically on IO, then upserts kinetix.keyer onto a fresh clip graph.
+ * Prior .kmat files are retained (undo snapshots may reference them); only
+ * unreferenced mattes are swept on project load/restore elsewhere.
+ */
+internal fun launchAutoCutout(
+    holder: StudioStateHolder,
+    context: Context,
+    targetClipId: String,
+    platformApi: PlatformApi?,
+) {
+    val sourcePath = aiSourcePathForClip(holder, targetClipId)
+    if (sourcePath.isNullOrBlank()) {
+        holder.matteStatusMessageState.value = "Select a video clip first"
+        holder.postStatusBanner("Select a video clip first")
+        return
+    }
+    val clipAtLaunch =
+        holder.timeline.demoState
+            .activeComposition()
+            .clips[targetClipId] ?: return
+    val sampleTimeUs =
+        clipAtLaunch.sourceInUs + (clipAtLaunch.durationUs / 2L).coerceIn(0L, 1_000_000L)
+    lateinit var currentJob: Job
+    currentJob =
+        holder.mediaImport.scope.launch(start = CoroutineStart.LAZY) {
+            holder.isGeneratingMatteState.value = true
+            holder.matteStatusMessageState.value = "Generating cutout\u2026"
+            try {
+                val frame =
+                    withContext(Dispatchers.IO) {
+                        VideoFrameSampler().sampleRgbFrame(
+                            context = context.applicationContext,
+                            sourcePath = sourcePath,
+                            timeUs = sampleTimeUs,
+                        )
+                    }
+                if (frame == null) {
+                    withContext(Dispatchers.Main) {
+                        holder.matteStatusMessageState.value = "Unable to decode video frame for cutout"
+                        holder.postStatusBanner("Unable to decode video frame for cutout")
+                    }
+                    return@launch
+                }
+                val result =
+                    withContext(Dispatchers.Default) {
+                        AiBackendBridge(platformApi?.npuAiInference).estimateSubjectMatte(frame)
+                    }
+                if (result.foregroundCoverage == 0f) {
+                    withContext(Dispatchers.Main) {
+                        holder.matteStatusMessageState.value = "No distinct foreground subject detected"
+                        holder.postStatusBanner("No distinct foreground subject detected")
+                    }
+                    return@launch
+                }
+                val mattePath =
+                    withContext(Dispatchers.IO) {
+                        val encoded =
+                            KmatMatteCodec.encode(result.width, result.height, result.alphaBytes)
+                        val sha8 =
+                            MessageDigest
+                                .getInstance("SHA-256")
+                                .digest(encoded)
+                                .joinToString("") { "%02x".format(it) }
+                                .take(8)
+                        val safeClipId = targetClipId.replace(Regex("[^A-Za-z0-9_-]"), "_")
+                        val dir = File(context.applicationContext.filesDir, "mattes")
+                        dir.mkdirs()
+                        val destFile = File(dir, "${safeClipId}_$sha8.kmat")
+                        val tmpFile = File(dir, "${safeClipId}_$sha8.kmat.tmp")
+                        tmpFile.writeBytes(encoded)
+                        if (destFile.isFile) destFile.delete()
+                        if (!tmpFile.renameTo(destFile)) {
+                            tmpFile.copyTo(destFile, overwrite = true)
+                            tmpFile.delete()
+                        }
+                        destFile.absolutePath
+                    }
+                withContext(Dispatchers.Main) {
+                    val liveClip =
+                        holder.timeline.demoState
+                            .activeComposition()
+                            .clips[targetClipId]
+                            ?: return@withContext
+                    val freshBase = seededClipGraph(liveClip.nodeGraph)
+                    holder.commitClipNodeGraph(
+                        clipId = targetClipId,
+                        baseGraph = freshBase,
+                        label = "subject matte",
+                    ) { base ->
+                        AudioReactivePresets.upsertKeyerMatte(base, mattePath)
+                    }
+                    holder.activeMattePathState.value = mattePath
+                    holder.matteStatusMessageState.value = "Subject cutout ready"
+                    holder.postStatusBanner("Subject cutout ready")
+                    runCatching {
+                        Log.i(
+                            "KinetixWorkflow",
+                            "event=subject_matte coverage=${result.foregroundCoverage} " +
+                                "backend=${result.backendUsed}",
+                        )
+                    }
+                }
+            } catch (ce: CancellationException) {
+                if (holder.matteGenJob === currentJob) {
+                    holder.matteStatusMessageState.value = "Cutout cancelled"
+                }
+                throw ce
+            } finally {
+                if (holder.matteGenJob === currentJob) {
+                    holder.isGeneratingMatteState.value = false
+                    holder.matteGenJob = null
+                }
+            }
+        }
+    holder.matteGenJob = currentJob
+    currentJob.start()
+}
+
 @Composable
 internal fun StudioSidePanel(
     modifier: Modifier,
@@ -693,6 +1177,7 @@ internal fun StudioSidePanel(
     onDismissPermissionGuide: (PermissionKind, Boolean) -> Unit = { _, _ -> },
     onRequestPermission: (PermissionKind) -> Unit = {},
     beatDetectionScope: CoroutineScope? = null,
+    platformApi: PlatformApi? = null,
 ) {
     val timeline = holder.timeline
     val nodeGraph = holder.nodeGraph
@@ -829,39 +1314,51 @@ internal fun StudioSidePanel(
                             onRemoveGlb =
                                 if (Stage3DAndParticlesGraphBinding.readStage3DModelUri(effectiveNodeGraph) != null) {
                                     {
-                                        val cleared =
-                                            Stage3DAndParticlesGraphBinding.upsertStage3DNode(
-                                                effectiveNodeGraph,
-                                                Stage3DAndParticlesGraphBinding.readStage3DState(effectiveNodeGraph),
-                                                isTier3,
-                                                clearModelUri = true,
+                                        val targetClipId =
+                                            resolveFxTargetClipId(
+                                                holder.timeline.demoState,
+                                                holder.selectedClipIdState.value,
+                                                activeClipProvider(),
                                             )
-                                        nodeGraph.mutateGraph(effectiveNodeGraph) { cleared }
-                                        resolveFxTargetClipId(
-                                            holder.timeline.demoState,
-                                            holder.selectedClipIdState.value,
-                                            activeClipProvider(),
-                                        )?.let { clipId ->
-                                            holder.timeline.updateClipNodeGraph(clipId, cleared, "stage3d glb removed")
+                                        holder.commitClipNodeGraph(
+                                            clipId = targetClipId,
+                                            baseGraph = effectiveNodeGraph,
+                                            label = "stage3d glb removed",
+                                        ) { base ->
+                                            Stage3DAndParticlesGraphBinding.setStage3DModelUri(
+                                                base,
+                                                null,
+                                                isTier3,
+                                            )
                                         }
+                                        media.importedGlbUriState.value = null
+                                        media.glbErrorState.value = null
                                     }
                                 } else {
                                     null
                                 },
-                            glbError =
-                                media.importedGlbUriState.value
-                                    ?.takeIf { it.startsWith("invalid:") }
-                                    ?.removePrefix("invalid:"),
+                            glbError = media.glbErrorState.value,
+                            loadedModelName =
+                                Stage3DAndParticlesGraphBinding.readStage3DModelUri(effectiveNodeGraph)?.let { uri ->
+                                    holder.timeline.demoState.mediaPool.values
+                                        .firstOrNull { it.uri == uri }
+                                        ?.name
+                                        ?.takeIf { it.isNotBlank() }
+                                        ?: File(uri).name
+                                },
+                            onDismissGlbError = { media.glbErrorState.value = null },
                         )
-                        media.importedGlbUriState.value
-                            ?.takeIf { !it.startsWith("invalid:") }
-                            ?.let { glb ->
-                                Text(
-                                    "GLB: ${glb.substringAfterLast('/')}",
-                                    color = StudioAccent,
-                                    fontSize = 11.sp,
-                                )
-                            }
+                        AiTrackingCutoutCard(
+                            holder = holder,
+                            fxClipId = fxClipId,
+                            platformApi = platformApi,
+                        )
+                        AudioReactiveCard(
+                            holder = holder,
+                            fxClipId = fxClipId,
+                            beatDetectionScope = beatDetectionScope,
+                            showDetectBeatsCta = true,
+                        )
                         Particles3DPhysicsPanel(
                             initial = particles3dInitial,
                             layoutMode = layoutMode,
@@ -961,6 +1458,17 @@ internal fun StudioSidePanel(
                             minTouchTarget = minTouchTarget,
                         )
                         BeatDetectionCard(holder = holder, beatDetectionScope = beatDetectionScope)
+                        AudioReactiveCard(
+                            holder = holder,
+                            fxClipId =
+                                resolveFxTargetClipId(
+                                    holder.timeline.demoState,
+                                    holder.selectedClipIdState.value,
+                                    activeClipProvider(),
+                                ),
+                            beatDetectionScope = beatDetectionScope,
+                            showDetectBeatsCta = false,
+                        )
                     }
 
                     1 -> {
@@ -977,6 +1485,17 @@ internal fun StudioSidePanel(
                             },
                         ) { Text("+ Add Text Clip") }
                         BeatDetectionCard(holder = holder, beatDetectionScope = beatDetectionScope)
+                        AudioReactiveCard(
+                            holder = holder,
+                            fxClipId =
+                                resolveFxTargetClipId(
+                                    holder.timeline.demoState,
+                                    holder.selectedClipIdState.value,
+                                    activeClipProvider(),
+                                ),
+                            beatDetectionScope = beatDetectionScope,
+                            showDetectBeatsCta = false,
+                        )
                     }
 
                     2 -> {
@@ -1477,6 +1996,7 @@ internal fun BeatDetectionCard(
                     holder.beatMarkersUsState.value = emptyList()
                     holder.detectedBpmState.value = 0f
                     holder.beatDetectStatusMessageState.value = "Beats cleared"
+                    holder.audioBandsState.value = null
                 },
                 modifier =
                     Modifier
@@ -1504,6 +2024,271 @@ internal fun BeatDetectionCard(
                 fontSize = 11.sp,
                 modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
             )
+        }
+    }
+}
+
+@Composable
+private fun AiCardActionButton(
+    label: String,
+    testTag: String,
+    contentDescription: String,
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+) {
+    Button(
+        onClick = onClick,
+        enabled = enabled,
+        modifier =
+            Modifier
+                .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                .semantics(mergeDescendants = true) { this.contentDescription = contentDescription }
+                .testTag(testTag),
+        colors =
+            ButtonDefaults.buttonColors(
+                containerColor = ObsidianCard,
+                contentColor = KinetixCyan,
+            ),
+    ) {
+        Text(
+            label,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+/** TASK-012A: AI motion tracking + offline subject cutout card (Tab 0: FX). */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun AiTrackingCutoutCard(
+    holder: StudioStateHolder,
+    fxClipId: String?,
+    platformApi: PlatformApi? = null,
+) {
+    val context = LocalContext.current
+    val isTracking = holder.isTrackingMotionState.value
+    val isGeneratingMatte = holder.isGeneratingMatteState.value
+    val aiBusy = isTracking || isGeneratingMatte
+    val hasClip = fxClipId != null
+    ObsidianCard {
+        Text(
+            "AI Tracking & Cutout",
+            color = InkPrimary,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            softWrap = false,
+        )
+        if (!hasClip) {
+            Text(
+                "Select a video clip first",
+                color = InkSecondary,
+                fontSize = 11.sp,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            AiCardActionButton(
+                label = "Track Point",
+                testTag = "ai_track_point",
+                contentDescription = "Track point motion",
+                enabled = hasClip && !aiBusy,
+                onClick = { fxClipId?.let { launchMotionTracking(holder, context, it, "point") } },
+            )
+            AiCardActionButton(
+                label = "Track Planar",
+                testTag = "ai_track_planar",
+                contentDescription = "Track planar surface",
+                enabled = hasClip && !aiBusy,
+                onClick = { fxClipId?.let { launchMotionTracking(holder, context, it, "planar") } },
+            )
+            AiCardActionButton(
+                label = "Auto Cutout",
+                testTag = "ai_auto_cutout",
+                contentDescription = "Auto subject cutout",
+                enabled = hasClip && !aiBusy,
+                onClick = { fxClipId?.let { launchAutoCutout(holder, context, it, platformApi) } },
+            )
+            if (aiBusy) {
+                AiCardActionButton(
+                    label = "Cancel",
+                    testTag = "ai_cancel_job",
+                    contentDescription = "Cancel AI job",
+                    enabled = true,
+                    onClick = { holder.cancelAiJobs() },
+                )
+            }
+        }
+        if (aiBusy) {
+            if (isTracking) {
+                LinearProgressIndicator(
+                    progress = { holder.trackingProgressState.floatValue.coerceIn(0f, 1f) },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            } else {
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            }
+        }
+        holder.trackingStatusMessageState.value?.takeIf { it.isNotBlank() }?.let { message ->
+            Text(
+                message,
+                color = InkSecondary,
+                fontSize = 11.sp,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+            )
+        }
+        holder.matteStatusMessageState.value?.takeIf { it.isNotBlank() }?.let { message ->
+            Text(
+                message,
+                color = InkSecondary,
+                fontSize = 11.sp,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+            )
+        }
+    }
+}
+
+/** TASK-012A: audio-reactive preset card (Tab 0: FX + below BeatDetectionCard elsewhere). */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun AudioReactiveCard(
+    holder: StudioStateHolder,
+    fxClipId: String?,
+    beatDetectionScope: CoroutineScope? = null,
+    showDetectBeatsCta: Boolean = true,
+) {
+    val context = LocalContext.current
+    val hasClip = fxClipId != null
+    val bands = holder.audioBandsState.value
+    ObsidianCard {
+        Text(
+            "Audio Reactive",
+            color = InkPrimary,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            softWrap = false,
+        )
+        if (!hasClip) {
+            Text(
+                "Select a video clip first",
+                color = InkSecondary,
+                fontSize = 11.sp,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            AiCardActionButton(
+                label = "Bass Pulse",
+                testTag = "audio_preset_bass_pulse",
+                contentDescription = "Apply Bass Pulse audio reactive preset",
+                enabled = hasClip,
+                onClick = { applyAudioPreset(holder, fxClipId, AudioReactivePresets.BASS_PULSE) },
+            )
+            AiCardActionButton(
+                label = "Beat Shake",
+                testTag = "audio_preset_beat_shake",
+                contentDescription = "Apply Beat Shake audio reactive preset",
+                enabled = hasClip,
+                onClick = { applyAudioPreset(holder, fxClipId, AudioReactivePresets.BEAT_SHAKE) },
+            )
+            AiCardActionButton(
+                label = "Highs Glow",
+                testTag = "audio_preset_highs_glow",
+                contentDescription = "Apply Highs Glow audio reactive preset",
+                enabled = hasClip,
+                onClick = { applyAudioPreset(holder, fxClipId, AudioReactivePresets.HIGHS_GLOW) },
+            )
+        }
+        if (showDetectBeatsCta && bands == null) {
+            Text(
+                "Detect Beats first for live audio reactivity",
+                color = InkSecondary,
+                fontSize = 11.sp,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            val isDetecting = holder.isDetectingBeatsState.value
+            Button(
+                onClick = {
+                    holder.launchBeatDetection(
+                        beatDetectionScope ?: holder.mediaImport.scope,
+                        context,
+                    )
+                },
+                enabled = !isDetecting,
+                modifier =
+                    Modifier
+                        .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                        .semantics(mergeDescendants = true) {
+                            contentDescription =
+                                if (isDetecting) "Detecting audio beats" else "Detect audio beats"
+                        }.testTag("audio_reactive_detect_beats"),
+                colors =
+                    ButtonDefaults.buttonColors(
+                        containerColor = ObsidianCard,
+                        contentColor = KinetixCyan,
+                    ),
+            ) {
+                Text(
+                    if (isDetecting) "Detecting\u2026" else "Detect Beats",
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        } else if (!showDetectBeatsCta && bands == null) {
+            Text(
+                "Run Detect Beats above to bind audio bands",
+                color = InkSecondary,
+                fontSize = 11.sp,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+/** Applies an audio preset and logs only after a clip graph commit succeeds. */
+internal fun applyAudioPreset(
+    holder: StudioStateHolder,
+    fxClipId: String?,
+    presetId: String,
+) {
+    val targetId = fxClipId ?: return
+    val liveClip =
+        holder.timeline.demoState
+            .activeComposition()
+            .clips[targetId] ?: return
+    val freshBase = seededClipGraph(liveClip.nodeGraph)
+    holder.commitClipNodeGraph(
+        clipId = targetId,
+        baseGraph = freshBase,
+        label = "audio preset $presetId",
+    ) { base ->
+        AudioReactivePresets.applyPreset(base, presetId)
+    }
+    if (holder.timeline.demoState
+            .activeComposition()
+            .clips
+            .containsKey(targetId)
+    ) {
+        runCatching {
+            Log.i("KinetixWorkflow", "event=audio_preset name=$presetId")
         }
     }
 }
