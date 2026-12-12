@@ -7,6 +7,7 @@
 
 package com.kinetix3d.render
 
+import com.kinetix3d.evaluator.DagExpressionContext
 import com.kinetix3d.model.DeviceCapabilityProfile
 import com.kinetix3d.model.NodeGraph
 import com.kinetix3d.model.NodeSchemaIds
@@ -107,6 +108,13 @@ class NodePassContext {
     var underlyingCompositeTextureId: Int = 0
     var polygons: Map<String, PolygonShape> = emptyMap()
     var overrides: TransientOverrideMap = TransientOverrideMap.EMPTY
+    var audioBass: Float = 0f
+    var audioMid: Float = 0f
+    var audioHigh: Float = 0f
+    var audioRms: Float = 0f
+
+    /** Single reusable expression context; audio bands are synced in [param]/[paramY]. */
+    val expressionContext: DagExpressionContext = DagExpressionContext()
     var clipTransform: TransformBlock = TransformBlock()
     var activeClipId: String = ""
     var clipLocalPtsUs: Long = 0L
@@ -127,14 +135,48 @@ class NodePassContext {
         nodeId: String,
         key: String,
         default: Float,
-    ): Float = DagParamResolver.resolve(graph, nodeId, key, default, clipLocalPtsUs, overrides)
+    ): Float {
+        syncExpressionAudioBands()
+        return DagParamResolver.resolve(
+            graph,
+            nodeId,
+            key,
+            default,
+            clipLocalPtsUs,
+            overrides,
+            expressionContext,
+        )
+    }
 
     /** Resolve the Y component of a vec2 node parameter. */
     fun paramY(
         nodeId: String,
         key: String,
         default: Float,
-    ): Float = DagParamResolver.resolveY(graph, nodeId, key, default, clipLocalPtsUs, overrides)
+    ): Float {
+        syncExpressionAudioBands()
+        return DagParamResolver.resolveY(
+            graph,
+            nodeId,
+            key,
+            default,
+            clipLocalPtsUs,
+            overrides,
+            expressionContext,
+        )
+    }
+
+    /** Copies the current audio bands into the reusable [expressionContext]. */
+    private fun syncExpressionAudioBands() {
+        expressionContext.update(
+            timeSeconds = clipLocalPtsUs / 1_000_000f,
+            baseValue = expressionContext.baseValue,
+            audioBass = audioBass,
+            audioMid = audioMid,
+            audioHigh = audioHigh,
+            audioRms = audioRms,
+        )
+    }
 }
 
 /** Immutable schema dispatch table; unknown schema IDs are no-ops. */

@@ -90,13 +90,19 @@ class LiveGlslSandboxKernel {
      * Defaulted params preserve 100% backward compatibility. Binds runtime
      * uniforms whenever the linked program declares them:
      * `uSource` (texture unit 0), `uTexture` (texture unit 0),
-     * `uTime` ([timeSec]), `uResolution` ([width], [height]).
+     * `uTime` ([timeSec]), `uResolution` ([width], [height]),
+     * `uAudioBass`/`uAudioMid`/`uAudioHigh`/`uAudioRms` (audio bands,
+     * finite-guarded and clamped to `0f..1f`).
      */
     fun draw(
         timeSec: Float = 0f,
         width: Int = 1,
         height: Int = 1,
         paramValues: Map<String, FloatArray> = emptyMap(),
+        audioBass: Float = 0f,
+        audioMid: Float = 0f,
+        audioHigh: Float = 0f,
+        audioRms: Float = 0f,
     ) {
         val quad = activeQuad ?: fallbackQuad ?: return
         val program = quad.programId
@@ -110,6 +116,22 @@ class LiveGlslSandboxKernel {
             if (uTime >= 0) GLES20.glUniform1f(uTime, timeSec)
             val uResolution = GLES20.glGetUniformLocation(program, "uResolution")
             if (uResolution >= 0) GLES20.glUniform2f(uResolution, width.toFloat(), height.toFloat())
+            val uAudioBass = GLES20.glGetUniformLocation(program, "uAudioBass")
+            if (uAudioBass >= 0) {
+                GLES20.glUniform1f(uAudioBass, if (audioBass.isFinite()) audioBass.coerceIn(0f, 1f) else 0f)
+            }
+            val uAudioMid = GLES20.glGetUniformLocation(program, "uAudioMid")
+            if (uAudioMid >= 0) {
+                GLES20.glUniform1f(uAudioMid, if (audioMid.isFinite()) audioMid.coerceIn(0f, 1f) else 0f)
+            }
+            val uAudioHigh = GLES20.glGetUniformLocation(program, "uAudioHigh")
+            if (uAudioHigh >= 0) {
+                GLES20.glUniform1f(uAudioHigh, if (audioHigh.isFinite()) audioHigh.coerceIn(0f, 1f) else 0f)
+            }
+            val uAudioRms = GLES20.glGetUniformLocation(program, "uAudioRms")
+            if (uAudioRms >= 0) {
+                GLES20.glUniform1f(uAudioRms, if (audioRms.isFinite()) audioRms.coerceIn(0f, 1f) else 0f)
+            }
             // Live custom uniforms from // @param annotations (DagParamResolver-fed).
             for (param in compiledParams) {
                 val values = paramValues[param.name] ?: continue
