@@ -1038,6 +1038,8 @@ capture_vd_form_factor() {
     crop_x0="0.10"; crop_y0="0.22"; crop_x1="0.48"; crop_y1="0.42"
   fi
   adb -s "$PHONE" shell am force-stop "$PKG" >/dev/null 2>&1 || true
+  adb -s "$PHONE" shell "run-as $PKG rm -rf files/projects shared_prefs 2>/dev/null || true" >/dev/null 2>&1 || true
+  adb -s "$PHONE" shell "rm -f /sdcard/Android/data/$PKG/files/kinetix-import-*.mp4" >/dev/null 2>&1 || true
   if [ "$font_scale" != "1.0" ]; then
     adb -s "$PHONE" shell settings put system font_scale "$font_scale"
     FONT_SCALE_DIRTY=1
