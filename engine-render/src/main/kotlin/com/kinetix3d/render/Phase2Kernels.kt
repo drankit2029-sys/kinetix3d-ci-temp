@@ -54,16 +54,9 @@ class PassThroughKernel {
 }
 
 class ExternalPassThroughKernel {
-    private val quad = FullscreenQuad()
-    private var textureLocation = -1
-    private var matrixLocation = -1
+    private val blit = OesHdrBlitKernel()
 
-    fun initialize(): Boolean {
-        if (!quad.create(FRAGMENT_SHADER)) return false
-        textureLocation = GLES20.glGetUniformLocation(quad.programId, "uTexture")
-        matrixLocation = GLES20.glGetUniformLocation(quad.programId, "uTexMatrix")
-        return textureLocation >= 0 && matrixLocation >= 0
-    }
+    fun initialize(): Boolean = blit.initialize()
 
     fun render(
         inputTexture: Int,
@@ -75,54 +68,23 @@ class ExternalPassThroughKernel {
         tileScaleX: Float,
         tileScaleY: Float,
         textureMatrix: FloatArray?,
+        hdrMode: Int = HdrToneMapPolicy.HDR_MODE_SDR,
     ) {
-        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, outputFramebuffer)
-        GLES20.glViewport(0, 0, width, height)
-        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
-        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, inputTexture)
-        quad.use(tileOffsetX, tileOffsetY, tileScaleX, tileScaleY)
-        GLES20.glUniform1i(textureLocation, 0)
-        GLES20.glUniformMatrix4fv(matrixLocation, 1, false, textureMatrix ?: IDENTITY, 0)
-        quad.draw()
-        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
-        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, 0)
+        blit.render(
+            inputTexture = inputTexture,
+            outputFramebuffer = outputFramebuffer,
+            width = width,
+            height = height,
+            tileOffsetX = tileOffsetX,
+            tileOffsetY = tileOffsetY,
+            tileScaleX = tileScaleX,
+            tileScaleY = tileScaleY,
+            textureMatrix = textureMatrix,
+            hdrMode = hdrMode,
+        )
     }
 
-    fun release() = quad.release()
-
-    companion object {
-        private val IDENTITY =
-            floatArrayOf(
-                1f,
-                0f,
-                0f,
-                0f,
-                0f,
-                1f,
-                0f,
-                0f,
-                0f,
-                0f,
-                1f,
-                0f,
-                0f,
-                0f,
-                0f,
-                1f,
-            )
-
-        private const val FRAGMENT_SHADER = """
-            #extension GL_OES_EGL_image_external : require
-            precision mediump float;
-            varying vec2 vUv;
-            uniform samplerExternalOES uTexture;
-            uniform mat4 uTexMatrix;
-            void main() {
-                vec2 uv = (uTexMatrix * vec4(vUv, 0.0, 1.0)).xy;
-                gl_FragColor = texture2D(uTexture, uv);
-            }
-        """
-    }
+    fun release() = blit.release()
 }
 
 class ColorSuiteKernel {
@@ -816,6 +778,7 @@ class CompositeKernel {
     private var opacityExt = -1
     private var matrixExt = -1
     private var blendModeExt = -1
+    private var overlayHdrModeExt = -1
     private var premul2d = -1
 
     fun initialize(): Boolean {
@@ -832,6 +795,7 @@ class CompositeKernel {
         opacityExt = GLES20.glGetUniformLocation(quadExternal.programId, "uOpacity")
         matrixExt = GLES20.glGetUniformLocation(quadExternal.programId, "uOverlayMatrix")
         blendModeExt = GLES20.glGetUniformLocation(quadExternal.programId, "uBlendMode")
+        overlayHdrModeExt = GLES20.glGetUniformLocation(quadExternal.programId, "uOverlayHdrMode")
         return base2d >= 0 && overlay2d >= 0 && baseExt >= 0 && overlayExt >= 0
     }
 
@@ -846,6 +810,7 @@ class CompositeKernel {
         overlayMatrix: FloatArray?,
         blendMode: Int = 0,
         overlayPremultiplied: Boolean = false,
+        overlayHdrMode: Int = HdrToneMapPolicy.HDR_MODE_SDR,
     ) {
         val quad = if (overlayExternal) quadExternal else quad2d
         val baseLoc = if (overlayExternal) baseExt else base2d
@@ -868,6 +833,7 @@ class CompositeKernel {
         GLES20.glUniform1f(opacityLoc, opacity)
         GLES20.glUniformMatrix4fv(matrixLoc, 1, false, overlayMatrix ?: IDENTITY, 0)
         GLES20.glUniform1i(blendLoc, blendMode)
+        if (overlayExternal && overlayHdrModeExt >= 0) GLES20.glUniform1i(overlayHdrModeExt, overlayHdrMode)
         if (!overlayExternal && premul2d >= 0) GLES20.glUniform1i(premul2d, if (overlayPremultiplied) 1 else 0)
         quad.draw()
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
@@ -940,13 +906,62 @@ class CompositeKernel {
 
         private const val FRAGMENT_SHADER_EXTERNAL = """
             #extension GL_OES_EGL_image_external : require
-            precision mediump float;
+            precision highp float;
             varying vec2 vUv;
             uniform sampler2D uBase;
             uniform samplerExternalOES uOverlay;
             uniform float uOpacity;
             uniform mat4 uOverlayMatrix;
             uniform int uBlendMode;
+            uniform int uOverlayHdrMode;
+            vec3 hlgToLinear(vec3 e) {
+                const float a = 0.17883277;
+                const float b = 0.28466892;
+                const float c = 0.55991073;
+                vec3 lo = (e * e) / 3.0;
+                vec3 hi = (exp((e - c) / a) + b) / 12.0;
+                return mix(lo, hi, step(vec3(0.5), e));
+            }
+            vec3 pqToLinear(vec3 e) {
+                const float m1 = 0.1593017578125;
+                const float m2 = 78.84375;
+                const float c1 = 0.8359375;
+                const float c2 = 18.8515625;
+                const float c3 = 18.6875;
+                vec3 p = pow(max(e, vec3(0.0)), vec3(1.0 / m2));
+                vec3 num = max(p - vec3(c1), vec3(0.0));
+                vec3 den = max(vec3(c2) - vec3(c3) * p, vec3(1e-6));
+                return pow(num / den, vec3(1.0 / m1)) * 49.2610837;
+            }
+            vec3 bt2020ToBt709(vec3 rgb) {
+                mat3 m = mat3(
+                     1.6605, -0.1246, -0.0182,
+                    -0.5876,  1.1329, -0.1006,
+                    -0.0728, -0.0083,  1.1187
+                );
+                return max(m * rgb, vec3(0.0));
+            }
+            vec3 hableCurve(vec3 x) {
+                const float A = 0.15;
+                const float B = 0.50;
+                const float C = 0.10;
+                const float D = 0.20;
+                const float E = 0.02;
+                const float F = 0.30;
+                return ((x * (A * x + C * B) + D * E) / (x * (A * x + B) + D * F)) - E / F;
+            }
+            vec3 hableToneMap(vec3 rgb) {
+                const float W = 11.2;
+                vec3 curr = hableCurve(rgb * 2.0);
+                vec3 whiteScale = vec3(1.0) / hableCurve(vec3(W));
+                return clamp(curr * whiteScale, vec3(0.0), vec3(1.0));
+            }
+            vec3 linearToRec709(vec3 v) {
+                vec3 c = clamp(v, vec3(0.0), vec3(1.0));
+                vec3 lo = 4.5 * c;
+                vec3 hi = 1.099 * pow(c, vec3(0.45)) - 0.099;
+                return mix(lo, hi, step(vec3(0.018), c));
+            }
             vec3 blend(vec3 base, vec3 overlay) {
                 if (uBlendMode == 1) return 1.0 - (1.0 - base) * (1.0 - overlay);
                 if (uBlendMode == 2) return base * overlay;
@@ -957,6 +972,14 @@ class CompositeKernel {
                 vec4 base = texture2D(uBase, vUv);
                 vec2 uv = (uOverlayMatrix * vec4(vUv, 0.0, 1.0)).xy;
                 vec4 overlay = texture2D(uOverlay, uv);
+                if (uOverlayHdrMode != 0) {
+                    vec3 lin2020 = (uOverlayHdrMode == 1)
+                        ? (hlgToLinear(overlay.rgb) * 4.0)
+                        : pqToLinear(overlay.rgb);
+                    vec3 lin709 = bt2020ToBt709(lin2020);
+                    vec3 sdrLin = hableToneMap(lin709);
+                    overlay.rgb = linearToRec709(sdrLin);
+                }
                 vec3 blended = blend(base.rgb, overlay.rgb);
                 gl_FragColor = vec4(mix(base.rgb, blended, overlay.a * uOpacity), 1.0);
             }

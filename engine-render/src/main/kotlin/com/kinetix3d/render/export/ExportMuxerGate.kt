@@ -97,8 +97,26 @@ class ExportMuxerGate {
  * no negative PTS and no gap. Pure math, unit-testable.
  */
 object AacPriming {
-    /** Typical AAC encoder delay in frames at 48 kHz. */
-    const val DEFAULT_ENCODER_DELAY_FRAMES: Int = 1024
+    /**
+     * AAC-LC frame size in samples (one encoded packet per frame at any rate).
+     */
+    const val AAC_FRAME_SAMPLES: Int = 1024
+
+    /**
+     * AAC encoder delay in samples at 48 kHz.
+     *
+     * Measured on the SM-M366B `c2.android.aac.encoder`: with 145_408 PCM
+     * frames fed for a 3.0 s range the encoder emitted 144 packets, and with
+     * 96_256 frames fed for a 2.0 s range it emitted 96 packets. Both counts
+     * solve to an effective delay in (1024, 2048] samples under
+     * `ceil((fed + delay) / 1024)` (an impulse-onset device export confirms
+     * the priming span), so the delay is two AAC frames, not one. The first
+     * [primingPacketsToDrop] encoder packets are therefore priming-only and
+     * must be dropped at mux time; shifting PTS by [primingUs] alone (the
+     * previous policy) clamped the first two packets onto PTS 0 and left a
+     * trailing priming packet inflating the container duration.
+     */
+    const val DEFAULT_ENCODER_DELAY_FRAMES: Int = 2048
 
     /** 48 kHz stereo reference. */
     const val REFERENCE_SAMPLE_RATE: Int = 48_000
@@ -117,6 +135,31 @@ object AacPriming {
         encoderDelayFrames(sampleRate).toLong() * 1_000_000L / sampleRate.coerceAtLeast(1)
 
     /**
+     * Number of leading encoder packets that carry only priming samples and
+     * must be dropped before muxing: the encoder delay rounded to whole
+     * AAC frames at [sampleRate] (2 packets at 48 kHz).
+     */
+    fun primingPacketsToDrop(sampleRate: Int = REFERENCE_SAMPLE_RATE): Int =
+        (
+            encoderDelayFrames(sampleRate) + AAC_FRAME_SAMPLES / 2
+        ) / AAC_FRAME_SAMPLES
+
+    /** True when encoder packet [packetIndex] (0-based) is a priming-only packet to drop. */
+    fun shouldDropPrimingPacket(
+        packetIndex: Int,
+        sampleRate: Int = REFERENCE_SAMPLE_RATE,
+    ): Boolean = packetIndex >= 0 && packetIndex < primingPacketsToDrop(sampleRate)
+
+    /**
+     * Presentation shift (µs) applied to kept packets: exactly the duration
+     * of the dropped priming packets at [sampleRate], so the first kept
+     * packet lands at PTS 0 with no clamp collision.
+     */
+    fun primingDropUs(sampleRate: Int = REFERENCE_SAMPLE_RATE): Long =
+        primingPacketsToDrop(sampleRate).toLong() * AAC_FRAME_SAMPLES.toLong() * 1_000_000L /
+            sampleRate.coerceAtLeast(1)
+
+    /**
      * Output PTS (us) for a buffer whose raw encoder PTS is [rawPtsUs],
      * primed at t = 0: subtract the priming delay, clamp at 0, stay strictly
      * monotonic against [lastWrittenPtsUs] (Long.MIN_VALUE = none yet).
@@ -126,7 +169,10 @@ object AacPriming {
         sampleRate: Int = REFERENCE_SAMPLE_RATE,
         lastWrittenPtsUs: Long = Long.MIN_VALUE,
     ): Long {
-        val shifted = (rawPtsUs - primingUs(sampleRate)).coerceAtLeast(0L)
+        // Shift by the dropped priming packets' duration so callers that drop
+        // packets via [shouldDropPrimingPacket] land the first kept packet at
+        // exactly 0; equal to [primingUs] at the 48 kHz reference rate.
+        val shifted = (rawPtsUs - primingDropUs(sampleRate)).coerceAtLeast(0L)
         return if (lastWrittenPtsUs == Long.MIN_VALUE) {
             shifted
         } else {
@@ -139,6 +185,12 @@ object AacPriming {
         frameIndex: Int,
         sampleRate: Int = REFERENCE_SAMPLE_RATE,
     ): Long = frameIndex.toLong().coerceAtLeast(0L) * 1_000_000L / sampleRate.coerceAtLeast(1)
+
+    /** 64-bit input PTS for the Nth mixed PCM frame (prevents Int overflow past 12.4 h @ 48 kHz). */
+    fun inputPtsUs(
+        frameIndex: Long,
+        sampleRate: Int = REFERENCE_SAMPLE_RATE,
+    ): Long = frameIndex.coerceAtLeast(0L) * 1_000_000L / sampleRate.coerceAtLeast(1)
 
     /**
      * Drop the first [delayFrames] priming frames from interleaved PCM.

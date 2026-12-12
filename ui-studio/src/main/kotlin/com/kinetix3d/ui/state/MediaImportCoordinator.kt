@@ -450,9 +450,14 @@ class MediaImportCoordinator(
             importStatusState.value = "proxy ready"
             return
         }
+        if (!canStartProxy()) {
+            Log.d("KinetixProxy", "proxy disabled or preempted source=${asset.uri}")
+            return
+        }
         Log.d("KinetixProxy", "proxy start source=${asset.uri} out=${out.absolutePath}")
         proxyBuildingState.value = true
-        val worker =
+        lateinit var worker: AllIntraProxyWorker
+        worker =
             AllIntraProxyWorker(
                 sourcePath = asset.uri,
                 targetWidth = w,
@@ -479,18 +484,29 @@ class MediaImportCoordinator(
                             scope.launch { runCatching { store.recordSnapshot(updatedState) } }
                         }
                     }
-                    proxyBuildingState.value = false
-                    proxyWorkerState.value?.let { onUnregisterProxyWorker(it) }
-                    proxyWorkerState.value = null
-                    importStatusState.value = "proxy ready"
+                    if (proxyWorkerState.value === worker) {
+                        proxyBuildingState.value = false
+                        onUnregisterProxyWorker(worker)
+                        proxyWorkerState.value = null
+                        importStatusState.value = "proxy ready"
+                    }
                     Log.d("KinetixProxy", "proxy ready path=$path")
                 },
                 onFailure = { err ->
-                    proxyBuildingState.value = false
-                    proxyWorkerState.value?.let { onUnregisterProxyWorker(it) }
-                    proxyWorkerState.value = null
-                    importStatusState.value = "proxy failed: ${err.message}"
+                    if (proxyWorkerState.value === worker) {
+                        proxyBuildingState.value = false
+                        onUnregisterProxyWorker(worker)
+                        proxyWorkerState.value = null
+                        importStatusState.value = "proxy failed: ${err.message}"
+                    }
                     Log.w("KinetixProxy", "proxy failed", err)
+                },
+                onCancelled = {
+                    onUnregisterProxyWorker(worker)
+                    if (proxyWorkerState.value === worker) {
+                        proxyBuildingState.value = false
+                        proxyWorkerState.value = null
+                    }
                 },
             )
         proxyWorkerState.value?.let { onUnregisterProxyWorker(it) }
@@ -559,7 +575,10 @@ class MediaImportCoordinator(
         uri: android.net.Uri,
         appendToV1: Boolean = true,
     ) {
-        proxyWorkerState.value?.cancel()
+        proxyWorkerState.value?.let {
+            it.cancel()
+            onUnregisterProxyWorker(it)
+        }
         proxyWorkerState.value = null
         proxyBuildingState.value = false
         scope.launch {

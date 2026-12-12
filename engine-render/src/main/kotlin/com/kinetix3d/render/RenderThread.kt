@@ -8,6 +8,7 @@ package com.kinetix3d.render
 
 import android.opengl.GLES20
 import android.opengl.GLES30
+import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.util.Log
@@ -15,6 +16,7 @@ import android.view.Surface
 import com.kinetix3d.media.DecoderPool
 import com.kinetix3d.media.MediaSourcePathValidator
 import com.kinetix3d.media.MediaSourceValidation
+import com.kinetix3d.media.PtsIndexRepository
 import com.kinetix3d.model.DeviceCapabilityProfile
 import com.kinetix3d.model.DirtyRenderLock
 import com.kinetix3d.model.GpuCodecQuirks
@@ -30,6 +32,8 @@ class RenderThread(
     filesDir: File,
     @Volatile
     private var sharedDecoderPool: DecoderPool? = null,
+    private val ptsIndexRepository: PtsIndexRepository? = null,
+    private val proxyCacheDirProvider: (() -> File)? = null,
 ) : AutoCloseable {
     private val thread = HandlerThread(THREAD_NAME).apply { start() }
     private val handler = Handler(thread.looper)
@@ -70,6 +74,28 @@ class RenderThread(
     private var executor: DagRenderExecutor? = null
     private var pool: ReferenceCountedFboPool? = null
     private var fallbackDecoderPool: DecoderPool? = null
+
+    /** Repository this thread created itself (never an externally injected one). */
+    private var ownedPtsIndexRepository: PtsIndexRepository? = null
+
+    /**
+     * Resolves the `.ptsidx` repository on the render HandlerThread only
+     * (never the UI thread): an injected repository wins, otherwise one is
+     * lazily created over the proxy cache dir.
+     */
+    private fun resolvePtsIndexRepository(): PtsIndexRepository? {
+        ptsIndexRepository?.let { return it }
+        ownedPtsIndexRepository?.let { return it }
+        val cacheDir = proxyCacheDirProvider?.invoke() ?: return null
+        return PtsIndexRepository(cacheDir).also { ownedPtsIndexRepository = it }
+    }
+
+    /** API 26-30 have no OS SDR transfer key: the GLSL tone-mapper must own HDR->SDR. */
+    private fun effectiveQuirks(
+        base: GpuCodecQuirks,
+        sdkInt: Int = Build.VERSION.SDK_INT,
+    ): GpuCodecQuirks = if (sdkInt in 1..30) base.copy(forceSdrToneMap = true) else base
+
     private var surface: Surface? = null
     private var width = 1
     private var height = 1
@@ -370,11 +396,18 @@ class RenderThread(
         }
         val resolvedPath = validation.path
         val decoderLeases = ensureDecoderPool()
+        val renderQuirks = effectiveQuirks(quirks)
+        val ptsRepo = resolvePtsIndexRepository()
         val source =
             if (isVideoPath(resolvedPath)) {
-                MediaCodecSource(resolvedPath, decoderLeases, { requestFrame() }) { msg ->
-                    sourceErrorListener?.invoke(msg)
-                }
+                MediaCodecSource(
+                    path = resolvedPath,
+                    decoderPool = decoderLeases,
+                    onFrameAvailable = { requestFrame() },
+                    onSourceError = { msg -> sourceErrorListener?.invoke(msg) },
+                    quirks = renderQuirks,
+                    ptsIndexRepository = ptsRepo,
+                )
             } else {
                 MediaSource(resolvedPath)
             }
@@ -386,9 +419,14 @@ class RenderThread(
                 }
 
                 isVideoPath(overlayPath) -> {
-                    MediaCodecSource(overlayPath, decoderLeases, { requestFrame() }) { msg ->
-                        sourceErrorListener?.invoke(msg)
-                    }
+                    MediaCodecSource(
+                        path = overlayPath,
+                        decoderPool = decoderLeases,
+                        onFrameAvailable = { requestFrame() },
+                        onSourceError = { msg -> sourceErrorListener?.invoke(msg) },
+                        quirks = renderQuirks,
+                        ptsIndexRepository = ptsRepo,
+                    )
                 }
 
                 else -> {
@@ -718,6 +756,8 @@ class RenderThread(
     override fun close() {
         handler.post {
             releaseGl()
+            ownedPtsIndexRepository?.close()
+            ownedPtsIndexRepository = null
             fallbackDecoderPool?.close()
             fallbackDecoderPool = null
             renderLock.close()
