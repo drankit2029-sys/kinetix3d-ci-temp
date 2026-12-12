@@ -29,6 +29,8 @@ import com.kinetix3d.media.AudioClipSource
 import com.kinetix3d.media.ExportThermalProfile
 import com.kinetix3d.media.OfflineAudioMixer
 import com.kinetix3d.media.PtsIndexRepository
+import com.kinetix3d.media.ThermalLevel
+import com.kinetix3d.media.ThermalThrottlePolicy
 import com.kinetix3d.media.TimelineAudioMixPlan
 import com.kinetix3d.media.WavStemWriter
 import com.kinetix3d.model.CompSettings
@@ -88,6 +90,22 @@ class ExportForegroundService : Service() {
     private val offscreenCache: OffscreenReaderCache?
         get() = (application as? KinetixApplication)?.offscreenReaderCache
 
+    private val serviceThermalMonitor: AndroidThermalMonitor by lazy { AndroidThermalMonitor(this) }
+
+    private fun currentThermalLevel(): ThermalLevel {
+        val status =
+            (application as? KinetixApplication)
+                ?.platformApi
+                ?.thermalAndMemory
+                ?.thermalStatus
+                ?.value
+        return if (status != null) {
+            ThermalThrottlePolicy.fromStatusName(status.name)
+        } else {
+            serviceThermalMonitor.currentLevel()
+        }
+    }
+
     @Volatile
     private var cancelRequested = false
 
@@ -132,7 +150,7 @@ class ExportForegroundService : Service() {
                 completedFrames = completed,
                 totalFrames = totalFrames,
                 etaSeconds = etaSeconds,
-                thermalWarning = adjusted.thermalWarning,
+                thermalWarning = resolveExportThermalWarning(adjusted, currentThermalLevel()),
                 thermalNotice = adjusted.userNotice,
             )
     }
@@ -194,7 +212,11 @@ class ExportForegroundService : Service() {
         } else {
             startForeground(NOTIFICATION_ID, prepNotification)
         }
-        mutableState.value = ExportState.Running(0f)
+        mutableState.value =
+            ExportState.Running(
+                0f,
+                thermalWarning = currentThermalLevel().ordinal >= ThermalLevel.MODERATE.ordinal,
+            )
         cancelRequested = false
         timedOut = false
         job?.cancel()
@@ -475,6 +497,7 @@ class ExportForegroundService : Service() {
         withContext(Dispatchers.IO) {
             val mixer = OfflineAudioMixer()
             var writtenFrames = 0
+            var lastWavProgressEmitMs = 0L
             WavStemWriter(output, sampleRate = 48_000, channels = 2, bitsPerSample = 16).use { writer ->
                 val plan = project?.let { TimelineAudioMixPlan.fromProjectState(it) }
                 if (plan != null && plan.tracks.any { it.clips.isNotEmpty() }) {
@@ -487,6 +510,19 @@ class ExportForegroundService : Service() {
                             if (cancelRequested) throw CancellationException("Export cancelled")
                             writer.writePcm16Bytes(bytes, offset, length)
                             writtenFrames += length / 4
+                            val progress =
+                                (writtenFrames.toFloat() / (request.durationUs / 1_000_000.0 * 48_000.0).toFloat())
+                                    .coerceIn(0f, 0.99f)
+                            val now = System.currentTimeMillis()
+                            if (now - lastWavProgressEmitMs >= 100L || progress >= 0.99f) {
+                                lastWavProgressEmitMs = now
+                                mutableState.value =
+                                    ExportState.Running(
+                                        progress,
+                                        thermalWarning =
+                                            currentThermalLevel().ordinal >= ThermalLevel.MODERATE.ordinal,
+                                    )
+                            }
                         },
                         isCancelled = { cancelRequested },
                     )
@@ -498,7 +534,11 @@ class ExportForegroundService : Service() {
                         val progress =
                             (writtenFrames.toFloat() / (request.durationUs / 1_000_000.0 * 48_000.0).toFloat())
                                 .coerceIn(0f, 0.99f)
-                        mutableState.value = ExportState.Running(progress)
+                        mutableState.value =
+                            ExportState.Running(
+                                progress,
+                                thermalWarning = currentThermalLevel().ordinal >= ThermalLevel.MODERATE.ordinal,
+                            )
                     }
                 }
                 writer.finish()
@@ -551,6 +591,12 @@ class ExportForegroundService : Service() {
                             format = sequenceFormat,
                             isCancelled = { cancelRequested },
                             frameProvider = { index ->
+                                mutableState.value =
+                                    ExportState.Running(
+                                        progress = (index + 1).toFloat() / frameCount.coerceAtLeast(1),
+                                        thermalWarning =
+                                            currentThermalLevel().ordinal >= ThermalLevel.MODERATE.ordinal,
+                                    )
                                 val ptsUs =
                                     request.startUs +
                                         (index * 1_000_000L / request.fps.coerceAtLeast(1.0)).toLong()
@@ -617,7 +663,11 @@ class ExportForegroundService : Service() {
                                 isCancelled = { cancelRequested },
                                 onProgress = { done ->
                                     mutableState.value =
-                                        ExportState.Running(done.toFloat() / frameCount.coerceAtLeast(1))
+                                        ExportState.Running(
+                                            progress = done.toFloat() / frameCount.coerceAtLeast(1),
+                                            thermalWarning =
+                                                currentThermalLevel().ordinal >= ThermalLevel.MODERATE.ordinal,
+                                        )
                                 },
                                 frameProvider = { index ->
                                     val ptsUs =
@@ -951,6 +1001,14 @@ internal data class ThermalAdjustedExportParams(
     val interFrameDelayMs: Long = 0L,
     val thermalWarning: Boolean = false,
 )
+
+internal fun resolveExportThermalWarning(
+    adjusted: ThermalAdjustedExportParams,
+    liveLevel: ThermalLevel,
+): Boolean =
+    adjusted.thermalWarning ||
+        adjusted.userNotice != null ||
+        liveLevel.ordinal >= ThermalLevel.MODERATE.ordinal
 
 internal fun applyThermalExportProfile(
     request: ExportRequest,

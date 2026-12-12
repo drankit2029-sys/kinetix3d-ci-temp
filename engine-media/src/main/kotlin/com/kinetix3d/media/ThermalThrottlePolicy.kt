@@ -30,7 +30,58 @@ data class ExportThermalProfile(
     val thermalWarning: Boolean = false,
 )
 
+data class PreviewThermalProfile(
+    val level: ThermalLevel,
+    val previewScaleMultiplier: Float,
+    val showAmberBadge: Boolean,
+    val badgeLabel: String?,
+)
+
 object ThermalThrottlePolicy {
+    fun fromStatusName(statusName: String): ThermalLevel =
+        ThermalLevel.entries.firstOrNull { it.name.equals(statusName, ignoreCase = true) }
+            ?: ThermalLevel.NONE
+
+    /**
+     * Preview (live viewport) step-down for [level]: NONE/LIGHT keep full
+     * scale, MODERATE previews at 0.75x, and SEVERE-and-above preview at
+     * 0.5x. The amber badge is shown from MODERATE upwards; its label uses
+     * tabular numerals in Compose so multiplier updates do not jitter.
+     */
+    fun previewProfileFor(level: ThermalLevel): PreviewThermalProfile =
+        when (level) {
+            ThermalLevel.NONE, ThermalLevel.LIGHT -> {
+                PreviewThermalProfile(
+                    level = level,
+                    previewScaleMultiplier = 1.0f,
+                    showAmberBadge = false,
+                    badgeLabel = null,
+                )
+            }
+
+            ThermalLevel.MODERATE -> {
+                PreviewThermalProfile(
+                    level = level,
+                    previewScaleMultiplier = 0.75f,
+                    showAmberBadge = true,
+                    badgeLabel = "Warm · 0.75×",
+                )
+            }
+
+            ThermalLevel.SEVERE,
+            ThermalLevel.CRITICAL,
+            ThermalLevel.EMERGENCY,
+            ThermalLevel.SHUTDOWN,
+            -> {
+                PreviewThermalProfile(
+                    level = level,
+                    previewScaleMultiplier = 0.5f,
+                    showAmberBadge = true,
+                    badgeLabel = "Hot · 0.5×",
+                )
+            }
+        }
+
     /** Maps PowerManager.THERMAL_STATUS_* codes 0..6, clamping out-of-range values. */
     fun fromAndroidStatus(status: Int): ThermalLevel =
         when {
