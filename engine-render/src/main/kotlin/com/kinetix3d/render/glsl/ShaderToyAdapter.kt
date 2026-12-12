@@ -23,6 +23,10 @@
  *   iFrame         -> int(uTime * 60.0)
  *   iTimeDelta     -> (1.0 / 60.0)
  *   iMouse         -> vec4(0.0)
+ *   iAudioBass     -> uAudioBass
+ *   iAudioMid      -> uAudioMid
+ *   iAudioHigh     -> uAudioHigh
+ *   iAudioRms      -> uAudioRms
  *   texture2D      -> texture
  */
 
@@ -60,10 +64,20 @@ object ShaderToyAdapter {
     /** ShaderToy multi-buffer marker comments (raw source scan). */
     private val bufferMarkerRegex: Regex = Regex("""//\s*Buffer\s+[A-D]\b""", RegexOption.IGNORE_CASE)
 
+    /** Token-boundary scans for the rewritten audio uniforms. */
+    private val uAudioBassTokenRegex: Regex = Regex("""\buAudioBass\b""")
+    private val uAudioMidTokenRegex: Regex = Regex("""\buAudioMid\b""")
+    private val uAudioHighTokenRegex: Regex = Regex("""\buAudioHigh\b""")
+    private val uAudioRmsTokenRegex: Regex = Regex("""\buAudioRms\b""")
+
     /** Standard uniforms prepended when missing. */
     const val UNIFORM_SOURCE: String = "uniform sampler2D uSource;"
     const val UNIFORM_TIME: String = "uniform float uTime;"
     const val UNIFORM_RESOLUTION: String = "uniform vec2 uResolution;"
+    const val UNIFORM_AUDIO_BASS: String = "uniform float uAudioBass;"
+    const val UNIFORM_AUDIO_MID: String = "uniform float uAudioMid;"
+    const val UNIFORM_AUDIO_HIGH: String = "uniform float uAudioHigh;"
+    const val UNIFORM_AUDIO_RMS: String = "uniform float uAudioRms;"
 
     /** Appended fullscreen-quad entry point. */
     const val APPENDED_MAIN: String =
@@ -77,6 +91,10 @@ object ShaderToyAdapter {
             Regex("""\biChannel0\b""") to "uSource",
             Regex("""\biFrame\b""") to "int(uTime * 60.0)",
             Regex("""\biMouse\b""") to "vec4(0.0)",
+            Regex("""\biAudioBass\b""") to "uAudioBass",
+            Regex("""\biAudioMid\b""") to "uAudioMid",
+            Regex("""\biAudioHigh\b""") to "uAudioHigh",
+            Regex("""\biAudioRms\b""") to "uAudioRms",
             Regex("""\btexture2D\b""") to "texture",
             Regex("""\biTime\b""") to "uTime",
         )
@@ -130,11 +148,25 @@ object ShaderToyAdapter {
             body = regex.replace(body, replacement)
         }
 
-        // 4. Prepend missing standard uniform declarations.
+        // 4. Prepend missing standard uniform declarations. Audio uniforms are
+        // prepended only when the rewritten token actually appears in the body,
+        // so shaders without iAudio* adapt bit-identically to before.
         val prefix = StringBuilder()
         if (!isUniformDeclared(body, "sampler2D", "uSource")) prefix.append(UNIFORM_SOURCE).append('\n')
         if (!isUniformDeclared(body, "float", "uTime")) prefix.append(UNIFORM_TIME).append('\n')
         if (!isUniformDeclared(body, "vec2", "uResolution")) prefix.append(UNIFORM_RESOLUTION).append('\n')
+        if (uAudioBassTokenRegex.containsMatchIn(body) && !isUniformDeclared(body, "float", "uAudioBass")) {
+            prefix.append(UNIFORM_AUDIO_BASS).append('\n')
+        }
+        if (uAudioMidTokenRegex.containsMatchIn(body) && !isUniformDeclared(body, "float", "uAudioMid")) {
+            prefix.append(UNIFORM_AUDIO_MID).append('\n')
+        }
+        if (uAudioHighTokenRegex.containsMatchIn(body) && !isUniformDeclared(body, "float", "uAudioHigh")) {
+            prefix.append(UNIFORM_AUDIO_HIGH).append('\n')
+        }
+        if (uAudioRmsTokenRegex.containsMatchIn(body) && !isUniformDeclared(body, "float", "uAudioRms")) {
+            prefix.append(UNIFORM_AUDIO_RMS).append('\n')
+        }
 
         // 5. Append fullscreen-quad main. trimEnd (not trim) preserves leading
         // blank/comment lines so editor lines stay 1-to-1 with adapted lines.
