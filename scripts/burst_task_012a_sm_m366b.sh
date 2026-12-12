@@ -714,7 +714,37 @@ PY
   done
   test -n "$BEAT_URI" || { log_assert "FIXTURE_URI_MISSING"; exit 1; }
   TRACKED_URIS+=("$BEAT_URI")
-  log_assert "FIXTURES_READY uri=$BEAT_URI glb=$GLB_REMOTE"
+
+  ffmpeg -y -hide_banner -loglevel error -f lavfi -i "color=c=0x101010:size=1280x720:rate=30:duration=30" -f lavfi -i "aevalsrc='0.8*sin(2*PI*110*t)*exp(-18*mod(t,0.5))':s=48000:d=30" -vf "drawbox=x='460+200*sin(2*PI*t/6)':y=230:w=360:h=260:color=white:t=fill,drawbox=x=550:y=500:w=180:h=120:color=red:t=fill" -c:v libx264 -pix_fmt yuv420p -g 30 -c:a aac -b:a 128k "$FIXTURE_LOCAL/subject_centered_720p.mp4"
+  adb -s "$PHONE" push "$FIXTURE_LOCAL/subject_centered_720p.mp4" "$MEDIA_DIR/subject_centered_720p.mp4" >/dev/null
+  if ! adb -s "$PHONE" shell content call --uri content://media/external/file \
+    --method scan_file --arg "$MEDIA_DIR/subject_centered_720p.mp4" >/dev/null 2>&1; then
+    adb -s "$PHONE" shell am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE \
+      -d "file://$MEDIA_DIR/subject_centered_720p.mp4" >/dev/null 2>&1 || true
+  fi
+
+
+  SUBJECT_URI=""
+  for _ in $(seq 1 15); do
+    local query
+    query="$(adb -s "$PHONE" shell "content query --uri 'content://media/external/video/media' --projection _id:_display_name" 2>/dev/null | tr -d '\r' || true)"
+    SUBJECT_URI="$(python3 - "subject_centered_720p.mp4" "$query" <<'PY'
+import re, sys
+name, text = sys.argv[1], sys.argv[2]
+for line in text.splitlines():
+    if name in line:
+        m = re.search(r"_id=(\d+)", line)
+        if m:
+            print("content://media/external/video/media/" + m.group(1))
+            sys.exit(0)
+sys.exit(1)
+PY
+    )" && break
+    sleep 1
+  done
+  test -n "$SUBJECT_URI" || { log_assert "FIXTURE_URI_MISSING subject=subject_centered_720p.mp4"; exit 1; }
+  TRACKED_URIS+=("$SUBJECT_URI")
+  log_assert "FIXTURES_READY uri=$BEAT_URI subject=$SUBJECT_URI glb=$GLB_REMOTE"
 }
 
 
@@ -1239,6 +1269,8 @@ adb -s "$PHONE" exec-out screencap -p > "$SHOT_DIR/03_d0_motion_track.png"
 verify_png "$SHOT_DIR/03_d0_motion_track.png" 1080 2340 8.0
 
 
+adb -s "$PHONE" shell am start -W -n "$ACTIVITY" --grant-read-uri-permission -d "$SUBJECT_URI" -t "video/mp4" --es kinetix_import_uri "$SUBJECT_URI" --ez kinetix_autoplay true >/dev/null
+wait_for_v1_imported_display0 30
 adb -s "$PHONE" shell am start -W -n "$ACTIVITY" --ez kinetix_auto_cutout true >/dev/null
 wait_for_workflow_event "event=subject_matte" 25
 wait_for_render_frame_advance 15 2
