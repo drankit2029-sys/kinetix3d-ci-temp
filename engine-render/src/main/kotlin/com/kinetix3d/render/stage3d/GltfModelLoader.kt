@@ -41,9 +41,12 @@ class GltfModelLoader(
     private val loaded = ArrayList<FilamentAsset>()
 
     /** Load a validated GLB byte buffer. */
-    fun loadGlb(bytes: ByteArray): LoadedModel? {
+    fun loadGlb(
+        bytes: ByteArray,
+        maxTriangles: Long = GlbValidator.MAX_TRIANGLES,
+    ): LoadedModel? {
         val validation = GlbValidator.validate(bytes)
-        if (!validation.ok) return null
+        if (!validation.ok || validation.triangleCount > maxTriangles) return null
         val buffer =
             ByteBuffer.allocateDirect(bytes.size).order(java.nio.ByteOrder.nativeOrder()).put(bytes).apply {
                 position(0)
@@ -52,12 +55,15 @@ class GltfModelLoader(
     }
 
     /** Load + validate a GLB file from disk (original source, not proxy). */
-    fun loadGlbFile(file: File): LoadedModel? {
+    fun loadGlbFile(
+        file: File,
+        maxTriangles: Long = GlbValidator.MAX_TRIANGLES,
+    ): LoadedModel? {
         if (!file.isFile) return null
         // Reject oversized files before reading them into memory.
         if (file.length() > GlbValidator.MAX_BYTES) return null
         val bytes = file.readBytes()
-        return loadGlb(bytes)
+        return loadGlb(bytes, maxTriangles = maxTriangles)
     }
 
     /** Load a glTF JSON (self-contained; external URIs are rejected by [GlbValidator]). */

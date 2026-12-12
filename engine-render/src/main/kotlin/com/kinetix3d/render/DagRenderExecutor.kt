@@ -242,6 +242,10 @@ class DagRenderExecutor(
         overlayClipId: String = "",
         overlayClipLocalPtsUs: Long = overlayPtsUs,
         transparentBackground: Boolean = false,
+        audioBass: Float = 0f,
+        audioMid: Float = 0f,
+        audioHigh: Float = 0f,
+        audioRms: Float = 0f,
     ): Boolean {
         source.setPlaying(playing)
         source.update(ptsUs)
@@ -298,6 +302,10 @@ class DagRenderExecutor(
                         overlayClipLocalPtsUs = overlayClipLocalPtsUs,
                         profile = profile,
                         export = export,
+                        audioBass = audioBass,
+                        audioMid = audioMid,
+                        audioHigh = audioHigh,
+                        audioRms = audioRms,
                     )
                     for (pass in plan.passes) {
                         ctx.pass = pass
@@ -373,6 +381,10 @@ class DagRenderExecutor(
         overlayClipLocalPtsUs: Long = overlayPtsUs,
         profile: DeviceCapabilityProfile,
         export: Boolean,
+        audioBass: Float = 0f,
+        audioMid: Float = 0f,
+        audioHigh: Float = 0f,
+        audioRms: Float = 0f,
     ) {
         val roi = tile.requiredRoI
         val roiWidth = roi.width.toInt().coerceAtLeast(1)
@@ -404,6 +416,10 @@ class DagRenderExecutor(
         ctx.overlayClipLocalPtsUs = overlayClipLocalPtsUs
         ctx.profile = profile
         ctx.export = export
+        ctx.audioBass = audioBass
+        ctx.audioMid = audioMid
+        ctx.audioHigh = audioHigh
+        ctx.audioRms = audioRms
         ctx.currentFramebuffer = 0
         ctx.currentTexture = source.textureId
         ctx.currentHandle = null

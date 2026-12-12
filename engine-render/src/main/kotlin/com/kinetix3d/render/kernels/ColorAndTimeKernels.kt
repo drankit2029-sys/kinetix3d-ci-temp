@@ -18,6 +18,7 @@ import android.opengl.GLES30
 import com.kinetix3d.model.DeviceCapabilityProfile
 import com.kinetix3d.model.HardwareTier
 import com.kinetix3d.render.FullscreenQuadEs3
+import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
@@ -55,6 +56,11 @@ class ColorAndTimeKernels(
     private var lut3dCacheKey = ""
     private var lutDomainMin = floatArrayOf(0f, 0f, 0f)
     private var lutDomainMax = floatArrayOf(1f, 1f, 1f)
+
+    // ---- cached KMAT subject-matte texture (texture unit 1) ----
+    private var cachedMattePath: String? = null
+    private var cachedMatteMtime: Long = 0L
+    private var matteTextureId: Int = 0
 
     fun initialize(): Boolean =
         colorSuiteQuad.create(COLOR_SUITE_FRAG) &&
@@ -270,10 +276,22 @@ class ColorAndTimeKernels(
         choke: Float,
         mode: KeyerMode,
         matteView: Int = 0,
+        matteTextureId: Int = 0,
     ) {
         bind(inputTexture, outputFramebuffer, width, height, keyerQuad)
         val p = keyerQuad.programId
         GLES20.glUniform1i(GLES20.glGetUniformLocation(p, "uTexture"), 0)
+        GLES20.glUniform1i(
+            GLES20.glGetUniformLocation(p, "uHasMatte"),
+            if (matteTextureId != 0) 1 else 0,
+        )
+        if (matteTextureId != 0) {
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, matteTextureId)
+            GLES20.glUniform1i(GLES20.glGetUniformLocation(p, "uMatteTex"), 1)
+        } else {
+            GLES20.glUniform1i(GLES20.glGetUniformLocation(p, "uMatteTex"), 0)
+        }
         GLES20.glUniform4f(GLES20.glGetUniformLocation(p, "uKeyColor"), keyColorR, keyColorG, keyColorB, keyColorA)
         GLES20.glUniform1f(GLES20.glGetUniformLocation(p, "uTolerance"), tolerance)
         GLES20.glUniform1f(GLES20.glGetUniformLocation(p, "uSoftness"), softness)
@@ -284,7 +302,79 @@ class ColorAndTimeKernels(
         GLES20.glUniform1i(GLES20.glGetUniformLocation(p, "uMatteView"), matteView.coerceIn(0, 2))
         GLES20.glUniform1i(GLES20.glGetUniformLocation(p, "uMode"), mode.ordinal)
         keyerQuad.draw()
+        if (matteTextureId != 0) {
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        }
         unbind()
+    }
+
+    /**
+     * Resolves [mattePath] to a cached GL_R8 texture id on unit 1, or 0 when
+     * the path is blank, missing, oversized, or not a valid KMAT sidecar.
+     * The file size is rejected before any bytes are read into memory.
+     */
+    fun resolveMatteTexture(mattePath: String?): Int {
+        val normalized = mattePath?.trim()?.takeIf { it.isNotEmpty() } ?: return 0
+        val file = File(normalized)
+        if (!file.isFile) return 0
+        val mtime = file.lastModified()
+        if (matteTextureId != 0 && cachedMattePath == normalized && cachedMatteMtime == mtime) {
+            return matteTextureId
+        }
+        // Reject oversized/undersized files BEFORE readBytes (UGC guard).
+        if (file.length() !in 17L..(16L + 1024L * 1024L)) return 0
+        val bytes = runCatching { file.readBytes() }.getOrNull() ?: return 0
+        val (width, height, alphaBytes) = parseKmatHeader(bytes) ?: return 0
+        val texId =
+            if (matteTextureId != 0) {
+                matteTextureId
+            } else {
+                val ids = IntArray(1)
+                GLES20.glGenTextures(1, ids, 0)
+                ids[0]
+            }
+        if (texId == 0) return 0
+        val buf = ByteBuffer.allocateDirect(alphaBytes.size).order(ByteOrder.nativeOrder())
+        buf.put(alphaBytes)
+        buf.position(0)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texId)
+        GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1)
+        try {
+            GLES30.glTexImage2D(
+                GLES20.GL_TEXTURE_2D,
+                0,
+                GLES30.GL_R8,
+                width,
+                height,
+                0,
+                GLES30.GL_RED,
+                GLES20.GL_UNSIGNED_BYTE,
+                buf,
+            )
+        } finally {
+            GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 4)
+        }
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        matteTextureId = texId
+        cachedMattePath = normalized
+        cachedMatteMtime = mtime
+        return texId
+    }
+
+    private fun clearMatteCache() {
+        if (matteTextureId != 0) {
+            GLES20.glDeleteTextures(1, intArrayOf(matteTextureId), 0)
+        }
+        matteTextureId = 0
+        cachedMattePath = null
+        cachedMatteMtime = 0L
     }
 
     // ===================== time-fx =====================
@@ -388,14 +478,16 @@ class ColorAndTimeKernels(
 
     // ===================== trim / release =====================
 
-    /** Flush TimeFX ring buffer + datamosh FBOs. */
+    /** Flush TimeFX ring buffer + datamosh FBOs + cached KMAT matte texture. */
     fun trimCaches() {
         clearHistory()
         deleteDatamosh()
+        clearMatteCache()
     }
 
     fun release() {
         trimCaches()
+        clearMatteCache()
         if (curvesLutTex != 0) {
             GLES20.glDeleteTextures(1, intArrayOf(curvesLutTex), 0)
             curvesLutTex = 0
@@ -570,6 +662,43 @@ class ColorAndTimeKernels(
     companion object {
         internal const val MAX_HISTORY_UNITS = 15
 
+        /** KMAT sidecar magic `0x4B4D4154` = ASCII "KMAT" (big-endian header). */
+        const val KMAT_MAGIC: Int = 0x4B4D4154
+
+        /** KMAT sidecar format version. */
+        const val KMAT_VERSION: Int = 1
+
+        /** KMAT header size: magic(4) + version(4) + width(4) + height(4). */
+        const val KMAT_HEADER_BYTES: Int = 16
+
+        /** Max KMAT width/height in pixels. */
+        const val KMAT_MAX_DIMENSION: Int = 1024
+
+        /**
+         * Pure-JVM KMAT header parser: returns (width, height, alphaBytes) or
+         * null when magic/version/dimensions/payload length are invalid. The
+         * payload must be exactly `width * height` unsigned alpha bytes.
+         */
+        fun parseKmatHeader(bytes: ByteArray): Triple<Int, Int, ByteArray>? {
+            if (bytes.size < KMAT_HEADER_BYTES + 1) return null
+            if (be32(bytes, 0) != KMAT_MAGIC) return null
+            if (be32(bytes, 4) != KMAT_VERSION) return null
+            val width = be32(bytes, 8)
+            val height = be32(bytes, 12)
+            if (width !in 1..KMAT_MAX_DIMENSION || height !in 1..KMAT_MAX_DIMENSION) return null
+            if (bytes.size.toLong() != KMAT_HEADER_BYTES.toLong() + width.toLong() * height.toLong()) return null
+            return Triple(width, height, bytes.copyOfRange(KMAT_HEADER_BYTES, bytes.size))
+        }
+
+        private fun be32(
+            bytes: ByteArray,
+            offset: Int,
+        ): Int =
+            ((bytes[offset].toInt() and 0xFF) shl 24) or
+                ((bytes[offset + 1].toInt() and 0xFF) shl 16) or
+                ((bytes[offset + 2].toInt() and 0xFF) shl 8) or
+                (bytes[offset + 3].toInt() and 0xFF)
+
         private const val COMMON = """precision highp float;
 in vec2 vUv;
 out vec4 fragColor;
@@ -711,6 +840,8 @@ uniform vec2 uTexel;
 uniform float uChoke;
 uniform int uMode;
 uniform int uMatteView;
+uniform int uHasMatte;
+uniform sampler2D uMatteTex;
 float luma(vec3 c){ return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
 vec3 rgbToYCbCr(vec3 c){
   float y = dot(c, vec3(0.2126, 0.7152, 0.0722));
@@ -743,23 +874,39 @@ void main(){
   vec3 rgb = src.rgb;
   float a = src.a;
   vec3 keyYcc = rgbToYCbCr(uKeyColor.rgb);
-  float alpha = computeKeyAlpha(rgb, uKeyColor.rgb, keyYcc, uMode, uTolerance, uSoftness);
-  // 5-tap keyed-matte choke: erode against the minimum neighbour key alpha.
-  if (uChoke > 0.0) {
-    vec2 off = uTexel * clamp(uChoke * 60.0, 1.0, 4.0);
-    float minNeighborAlpha = alpha;
-    vec3 nR = unpremul(texture(uTexture, vUv + vec2(off.x, 0.0))).rgb;
-    vec3 nL = unpremul(texture(uTexture, vUv - vec2(off.x, 0.0))).rgb;
-    vec3 nU = unpremul(texture(uTexture, vUv + vec2(0.0, off.y))).rgb;
-    vec3 nD = unpremul(texture(uTexture, vUv - vec2(0.0, off.y))).rgb;
-    minNeighborAlpha = min(minNeighborAlpha, computeKeyAlpha(nR, uKeyColor.rgb, keyYcc, uMode, uTolerance, uSoftness));
-    minNeighborAlpha = min(minNeighborAlpha, computeKeyAlpha(nL, uKeyColor.rgb, keyYcc, uMode, uTolerance, uSoftness));
-    minNeighborAlpha = min(minNeighborAlpha, computeKeyAlpha(nU, uKeyColor.rgb, keyYcc, uMode, uTolerance, uSoftness));
-    minNeighborAlpha = min(minNeighborAlpha, computeKeyAlpha(nD, uKeyColor.rgb, keyYcc, uMode, uTolerance, uSoftness));
-    alpha = min(alpha, mix(alpha, minNeighborAlpha, clamp(uChoke * 40.0, 0.0, 1.0)));
+  float matte = 0.0;
+  if (uHasMatte != 0) {
+    matte = texture(uMatteTex, vec2(vUv.x, 1.0 - vUv.y)).r;
+  }
+  float alpha = 0.0;
+  if (uHasMatte != 0 && uTolerance <= 0.0) {
+    // Auto Subject Cutout: choke/softness remap the matte ramp only; chroma
+    // distance and the 5-tap erosion below never apply in this mode.
+    float lo = clamp(uChoke * 4.0, 0.0, 0.45);
+    float hi = clamp(1.0 - max(uSoftness, 1e-4), lo + 0.05, 1.0);
+    alpha = smoothstep(lo, hi, matte);
+  } else {
+    alpha = computeKeyAlpha(rgb, uKeyColor.rgb, keyYcc, uMode, uTolerance, uSoftness);
+    // 5-tap keyed-matte choke: erode against the minimum neighbour key alpha.
+    if (uChoke > 0.0) {
+      vec2 off = uTexel * clamp(uChoke * 60.0, 1.0, 4.0);
+      float minNeighborAlpha = alpha;
+      vec3 nR = unpremul(texture(uTexture, vUv + vec2(off.x, 0.0))).rgb;
+      vec3 nL = unpremul(texture(uTexture, vUv - vec2(off.x, 0.0))).rgb;
+      vec3 nU = unpremul(texture(uTexture, vUv + vec2(0.0, off.y))).rgb;
+      vec3 nD = unpremul(texture(uTexture, vUv - vec2(0.0, off.y))).rgb;
+      minNeighborAlpha = min(minNeighborAlpha, computeKeyAlpha(nR, uKeyColor.rgb, keyYcc, uMode, uTolerance, uSoftness));
+      minNeighborAlpha = min(minNeighborAlpha, computeKeyAlpha(nL, uKeyColor.rgb, keyYcc, uMode, uTolerance, uSoftness));
+      minNeighborAlpha = min(minNeighborAlpha, computeKeyAlpha(nU, uKeyColor.rgb, keyYcc, uMode, uTolerance, uSoftness));
+      minNeighborAlpha = min(minNeighborAlpha, computeKeyAlpha(nD, uKeyColor.rgb, keyYcc, uMode, uTolerance, uSoftness));
+      alpha = min(alpha, mix(alpha, minNeighborAlpha, clamp(uChoke * 40.0, 0.0, 1.0)));
+    }
+    if (uHasMatte != 0) {
+      alpha *= matte;
+    }
   }
   // Achromatic-safe arbitrary-hue despill in the YCbCr chroma plane.
-  if (uDespill > 0.0) {
+  if (uDespill > 0.0 && (uHasMatte == 0 || uTolerance > 0.0)) {
     float keyLen = length(keyYcc.yz);
     vec2 keyDir = keyLen > 1e-4 ? (keyYcc.yz / keyLen) : vec2(0.0);
     if (keyLen > 1e-4) {

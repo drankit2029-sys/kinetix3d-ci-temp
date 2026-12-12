@@ -555,6 +555,10 @@ class RenderThread(
                             splitFraction = ticket.splitFraction,
                             profile = profile ?: DeviceCapabilityProfile.tier2Default(),
                             export = false,
+                            audioBass = ticket.audioBass,
+                            audioMid = ticket.audioMid,
+                            audioHigh = ticket.audioHigh,
+                            audioRms = ticket.audioRms,
                         ) ?: false
                     if (rendered) {
                         if (compositeHandle != null) {

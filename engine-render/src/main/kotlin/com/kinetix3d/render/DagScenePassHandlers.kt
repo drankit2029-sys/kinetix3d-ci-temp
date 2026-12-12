@@ -470,6 +470,10 @@ internal class DagScenePassHandlers(
             width = ctx.roiWidth,
             height = ctx.roiHeight,
             paramValues = paramValues,
+            audioBass = ctx.audioBass,
+            audioMid = ctx.audioMid,
+            audioHigh = ctx.audioHigh,
+            audioRms = ctx.audioRms,
         )
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
         adoptOutput(ctx, out)
