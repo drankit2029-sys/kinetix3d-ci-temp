@@ -1082,8 +1082,11 @@ capture_vd_form_factor() {
   if [ "$open_fx_sheet" = "1" ] || [ "$name" = "09_vd_tablet" ]; then
     preview_png="$METRICS_DIR/${name}_preview.png"
   fi
+  # Preview surface stays black until the fresh VD import's proxy settle
+  # completes (~5 s on SM-M366B; D0 path already waits for PROXY_SETTLE).
+  # Poll up to ~12 s for the same unchanged luma >= 8.0 assert.
   local cap_ok=0 cap_attempt preview_luma=""
-  for cap_attempt in 1 2 3; do
+  for cap_attempt in 1 2 3 4 5 6 7 8; do
     if ! kill -0 "$SCRCPY_PID" 2>/dev/null; then
       log_assert "VD_CAPTURE_FAIL scrcpy exited before capture name=$name attempt=$cap_attempt"
       return 1
@@ -1093,18 +1096,18 @@ capture_vd_form_factor() {
       preview_luma="$(vd_preview_mean_luma "$preview_png" "$crop_x0" "$crop_y0" "$crop_x1" "$crop_y1" 2>/dev/null || true)"
       if [[ "$preview_luma" =~ ^[0-9]+(\.[0-9]+)?$ ]] \
         && awk -v v="$preview_luma" 'BEGIN{exit !(v >= 8.0)}'; then
-        log_assert "VD_PREVIEW_LUMA_OK name=$name attempt=$cap_attempt/3 preview_mean_luma=$preview_luma crop=${crop_x0}..${crop_x1}x${crop_y0}..${crop_y1}"
+        log_assert "VD_PREVIEW_LUMA_OK name=$name attempt=$cap_attempt/8 preview_mean_luma=$preview_luma crop=${crop_x0}..${crop_x1}x${crop_y0}..${crop_y1}"
         cap_ok=1
         break
       fi
-      log_assert "VD_PREVIEW_LUMA_RETRY name=$name attempt=$cap_attempt/3 preview_mean_luma=${preview_luma:-unknown} (< 8.0)"
+      log_assert "VD_PREVIEW_LUMA_RETRY name=$name attempt=$cap_attempt/8 preview_mean_luma=${preview_luma:-unknown} (< 8.0)"
     fi
-    if [ "$cap_attempt" -lt 3 ]; then
+    if [ "$cap_attempt" -lt 8 ]; then
       sleep 1.5
     fi
   done
   if [ "$cap_ok" != "1" ]; then
-    log_assert "VD_CAPTURE_FAIL failed after 3 attempts name=$name preview_mean_luma=${preview_luma:-unknown}"
+    log_assert "VD_CAPTURE_FAIL failed after 8 attempts name=$name preview_mean_luma=${preview_luma:-unknown}"
     return 1
   fi
 
