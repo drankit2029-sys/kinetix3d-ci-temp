@@ -371,6 +371,13 @@ internal class DagFxPassHandlers(
     internal fun execKeyer(ctx: NodePassContext): Boolean {
         if (kernelInit.isFailed("keyer")) return skip(ctx)
         val out = pool.acquire(ctx.roiWidth, ctx.roiHeight) ?: return false
+        val mattePath =
+            (
+                ctx.graph.nodes[ctx.pass.nodeId]
+                    ?.inputs
+                    ?.get("mattePath") as? NodeInput.Literal
+            )?.value
+        val matteTex = colorAndTime.resolveMatteTexture(mattePath)
         colorAndTime.renderKeyer(
             inputTexture = ctx.currentTexture,
             outputFramebuffer = out.framebufferId,
@@ -386,6 +393,7 @@ internal class DagFxPassHandlers(
             choke = ctx.param(ctx.pass.nodeId, "choke", 0f),
             mode = keyerMode(ctx.pass.modeId),
             matteView = ctx.param(ctx.pass.nodeId, "matteView", 0f).toInt().coerceIn(0, 2),
+            matteTextureId = matteTex,
         )
         adoptOutput(ctx, out)
         checkGl("keyer")

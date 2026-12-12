@@ -35,4 +35,8 @@ data class RenderTicket(
     val overlayClipTransform: TransformBlock = TransformBlock(),
     val overlayClipId: String = "",
     val overlayClipLocalPtsUs: Long = overlayPtsUs,
+    val audioBass: Float = 0f,
+    val audioMid: Float = 0f,
+    val audioHigh: Float = 0f,
+    val audioRms: Float = 0f,
 )

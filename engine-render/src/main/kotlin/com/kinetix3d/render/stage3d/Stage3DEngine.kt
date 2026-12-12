@@ -450,7 +450,8 @@ class Stage3DEngine(
      * to the procedural demo mesh. Auto-frames via frameBounds (dolly = 0f).
      */
     fun ensureModelLoaded(modelPath: String?): Boolean {
-        if (modelPath == loadedModelPath) return activeLoadedModel != null || modelPath.isNullOrBlank()
+        val normalized = modelPath?.trim()?.takeIf { it.isNotEmpty() }
+        if (normalized == loadedModelPath) return activeLoadedModel != null || normalized == null
         val scn = scene
         val loader = gltfModelLoader
         activeLoadedModel?.let { prev ->
@@ -458,9 +459,14 @@ class Stage3DEngine(
             loader?.destroyModel(prev)
             activeLoadedModel = null
         }
-        loadedModelPath = modelPath
-        if (modelPath.isNullOrBlank() || scn == null || loader == null) return modelPath.isNullOrBlank()
-        val loaded = loader.loadGlbFile(java.io.File(modelPath)) ?: return false
+        loadedModelPath = normalized
+        if (normalized == null) return true
+        if (scn == null || loader == null) return false
+        val loaded =
+            loader.loadGlbFile(
+                java.io.File(normalized),
+                maxTriangles = maxTrianglesFor(profile.tier),
+            ) ?: return false
         loader.addToScene(loaded, scn)
         activeLoadedModel = loaded
         cameraController.frameBounds(loaded.boundingBoxCenter, loaded.boundingBoxHalfExtent)
@@ -485,6 +491,12 @@ class Stage3DEngine(
 
     /** Callable before `eglCore.destroy()`. */
     fun destroy() {
+        activeLoadedModel?.let { prev ->
+            val loader = gltfModelLoader
+            val scn = scene
+            if (loader != null && scn != null) runCatching { loader.removeFromScene(prev, scn) }
+            loader?.destroyModel(prev)
+        }
         activeLoadedModel = null
         loadedModelPath = null
         lightRig?.release()
@@ -531,6 +543,13 @@ class Stage3DEngine(
     }
 
     companion object {
+        /** Tier-3 triangle ceiling enforced in addition to [GlbValidator.MAX_TRIANGLES]. */
+        const val TIER3_MAX_TRIANGLES: Long = 25_000L
+
+        /** Triangle ceiling for [tier]: Tier-3 devices get the hardened 25k cap. */
+        fun maxTrianglesFor(tier: HardwareTier): Long =
+            if (tier == HardwareTier.TIER_3) TIER3_MAX_TRIANGLES else GlbValidator.MAX_TRIANGLES
+
         const val TIER3_VRAM_BUDGET_MB: Int = DeviceCapabilityProfile.TIER3_VRAM_BUDGET_MB
         const val TIER3_VRAM_BUDGET_BYTES: Long = TIER3_VRAM_BUDGET_MB.toLong() * 1024L * 1024L
         const val MAX_HALF_RES_WIDTH: Int = 960
