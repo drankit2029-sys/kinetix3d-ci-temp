@@ -1083,6 +1083,17 @@ F0="$(wait_for_latched_frames 25)"
 adb -s "$PHONE" exec-out screencap -p > "$SHOT_DIR/01_d0_portrait_beats.png"
 verify_png "$SHOT_DIR/01_d0_portrait_beats.png" 1080 2340 8.0
 log_assert "AUDIO_GATES_OK wf_files=$WF_COUNT beat_log=$BEAT_LOG"
+PROXY_SETTLED=""
+for _ in $(seq 1 45); do
+  if adb -s "$PHONE" logcat -d -s KinetixProxy:V 2>/dev/null | grep -qi "proxy ready" \
+     || [ -n "$(adb -s "$PHONE" shell "find /sdcard/Android/data/$PKG/files/proxies -name '*.mp4' -size +0c 2>/dev/null | head -n 1" | tr -d '\r' || true)" ]; then
+    PROXY_SETTLED="1"
+    break
+  fi
+  sleep 1
+done
+log_assert "PROXY_SETTLE settled=${PROXY_SETTLED:-timeout_45s}"
+F0="$(wait_for_latched_frames_retry "d0_portrait" 2)"
 check_steady_playback "d0_portrait_10s" 10 "$F0"
 
 
