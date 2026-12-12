@@ -285,6 +285,41 @@ object TimelineFrameClock {
         outputEndUs: Long,
         sampleRate: Int,
     ): Long = (usToFrame(outputEndUs, sampleRate) - usToFrame(outputStartUs, sampleRate)).coerceAtLeast(0L)
+
+    /** Exact frame count of `[startUs, endUs)` at [sampleRate] (0 when empty/reversed). */
+    fun rangeFrameCount(
+        startUs: Long,
+        endUs: Long,
+        sampleRate: Int,
+    ): Long = segmentFrameCount(startUs, endUs, sampleRate)
+
+    /** Inverse of [usToFrame] without per-block accumulation: µs offset of frame [frames]. */
+    fun framesToUs(
+        frames: Long,
+        sampleRate: Int,
+    ): Long {
+        if (frames <= 0L || sampleRate <= 0) return 0L
+        return frames * 1_000_000L / sampleRate.toLong()
+    }
+
+    /**
+     * Lazy exact block sizes covering [totalFrames]: full [blockFrames] blocks
+     * plus a final partial block of `totalFrames % blockFrames` (never another
+     * full block). Summing the sequence always yields exactly [totalFrames].
+     */
+    fun blockFrameCounts(
+        totalFrames: Long,
+        blockFrames: Int,
+    ): Sequence<Int> =
+        sequence {
+            var remaining = totalFrames.coerceAtLeast(0L)
+            val block = blockFrames.coerceAtLeast(1).toLong()
+            while (remaining > 0L) {
+                val take = minOf(remaining, block)
+                yield(take.toInt())
+                remaining -= take
+            }
+        }
 }
 
 /** One original-source audio clip for offline scheduling. */
@@ -810,10 +845,31 @@ class OfflineAudioMixer(
             )
         }
         try {
-            var blockStartUs = startUs.coerceAtLeast(0L)
+            val startCoercedUs = startUs.coerceAtLeast(0L)
+            // Exact output frame budget for [startUs, endUs): renderBlock always
+            // returns a full block, so looping on truncated per-block µs (the
+            // previous `frames * 1_000_000 / 48_000` advance) fed one whole
+            // extra 2048-frame block past a 3 s range (145_408 frames instead
+            // of 144_000). Cap the final block instead.
+            val totalFrames =
+                TimelineFrameClock.rangeFrameCount(
+                    startCoercedUs,
+                    endUs,
+                    OFFLINE_OUTPUT_SAMPLE_RATE,
+                )
             val blockScratch = FloatArray(mixer.blockFrames * 2)
-            while (blockStartUs < endUs && !isCancelled()) {
-                val frames = mixer.renderBlock(blockStartUs, blockScratch)
+            for (
+            wantFrames in
+            TimelineFrameClock.blockFrameCounts(totalFrames, mixer.blockFrames)
+            ) {
+                if (isCancelled()) break
+                val blockStartUs =
+                    startCoercedUs +
+                        TimelineFrameClock.framesToUs(
+                            framesWritten,
+                            OFFLINE_OUTPUT_SAMPLE_RATE,
+                        )
+                val frames = mixer.renderBlock(blockStartUs, blockScratch, maxFrames = wantFrames)
                 if (frames <= 0) break
                 // Float -> PCM16 LE into the mixer's reusable scratch.
                 for (i in 0 until frames * 2) {
@@ -831,7 +887,6 @@ class OfflineAudioMixer(
                 onBlockPcm16(mixer.pcmBytesScratch, 0, bytes)
                 framesWritten += frames
                 blocksWritten++
-                blockStartUs += frames * 1_000_000L / OFFLINE_OUTPUT_SAMPLE_RATE
             }
         } catch (throwable: Throwable) {
             failure = throwable

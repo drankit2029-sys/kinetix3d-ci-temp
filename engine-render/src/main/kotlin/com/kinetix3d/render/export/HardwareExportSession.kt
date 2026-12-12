@@ -630,6 +630,9 @@ class HardwareExportSession(
         var audioLastPtsUs: Long = Long.MIN_VALUE
         var videoSamples: Int = 0
         var audioSamples: Int = 0
+
+        /** Encoder audio packets seen (including dropped priming packets). */
+        var audioEncoderPacketsSeen: Int = 0
     }
 
     /**
@@ -697,6 +700,14 @@ class HardwareExportSession(
         info: MediaCodec.BufferInfo,
     ) {
         state.lock.withLock {
+            if (kind == MuxTrackKind.AUDIO) {
+                // Drop priming-only encoder packets (see AacPriming): shifting
+                // their PTS instead clamped two packets onto PTS 0 and kept a
+                // trailing priming packet, inflating the container duration
+                // by one AAC frame beyond the exact fed PCM duration.
+                val packetIndex = state.audioEncoderPacketsSeen++
+                if (AacPriming.shouldDropPrimingPacket(packetIndex, audioSampleRate)) return
+            }
             val waitDeadline = System.nanoTime() + MUXER_START_WAIT_MS * 1_000_000L
             while (!state.gate.canWrite(kind) && System.nanoTime() < waitDeadline) {
                 // If the other expected track never arrives, start with what we have.
@@ -901,6 +912,10 @@ class HardwareExportSession(
                             fedFrames += feedAudioBlock(encoder, block, fedFrames, task)
                         }
                     }
+                    Log.d(
+                        "KinetixAudioDiag",
+                        "audio fedFrames=$fedFrames rangeUs=$rangeUs hasMixPlan=${plan != null}",
+                    )
                     queueAudioEos(encoder)
                 } catch (throwable: Throwable) {
                     if (!task.isCancelled()) task.setFailure(throwable)

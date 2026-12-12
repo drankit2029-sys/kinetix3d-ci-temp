@@ -255,4 +255,58 @@ class OfflineAudioMixerDriftTest {
         assertEquals(0L, TimelineFrameClock.segmentFrameCount(1_000L, 1_000L, 48_000))
         assertEquals(48_000L, TimelineFrameClock.segmentFrameCount(1_000_000L, 2_000_000L, 48_000))
     }
+
+    // ----------------------------------------------------------------------
+    // TASK-011B export audio-length defect: exact fed-frame count for 3.0 s
+    // ----------------------------------------------------------------------
+    @Test
+    fun `three seconds at 44100 resamples to exactly 144000 frames at 48000`() {
+        val resampler = StreamingLinearResampler(44_100, 48_000, 2)
+        val sourceFrames = 132_300L // exactly 3.0 s at 44.1 kHz
+        val chunkFrames = 1024
+        var remaining = sourceFrames
+        var produced = 0L
+        while (remaining > 0) {
+            val frames = minOf(remaining, chunkFrames.toLong()).toInt()
+            resampler.acceptStereo(FloatArray(frames * 2) { 0.25f })
+            remaining -= frames
+            var out = resampler.drain(chunkFrames)
+            while (out.isNotEmpty()) {
+                produced += out.size / 2
+                out = resampler.drain(chunkFrames)
+            }
+        }
+        resampler.finish()
+        produced += resampler.drainAll().size / 2
+        assertEquals(144_000L, produced, "3.0 s at 48 kHz must be exactly 144000 frames")
+        assertEquals(
+            144_000L,
+            TimelineFrameClock.rangeFrameCount(0L, 3_000_000L, 48_000),
+        )
+    }
+
+    @Test
+    fun `exact block counts for 3 seconds end with the partial block`() {
+        val total = TimelineFrameClock.rangeFrameCount(0L, 3_000_000L, 48_000)
+        assertEquals(144_000L, total)
+        val blocks = TimelineFrameClock.blockFrameCounts(total, 2_048).toList()
+        assertEquals(144_000L, blocks.sumOf { it.toLong() }, "blocks must sum to the exact frame count")
+        assertEquals(71, blocks.size)
+        assertEquals(640, blocks.last(), "final block is the 640-frame remainder, not a full block")
+        assertTrue(blocks.dropLast(1).all { it == 2_048 })
+        // Regression proof: the previous mixToPcmConsumer loop advanced by
+        // truncated per-block µs (2048 frames = 42666 µs) and always rendered
+        // a full block, feeding 71 * 2048 = 145408 frames for a 3.0 s range.
+        var legacyStartUs = 0L
+        var legacyFed = 0L
+        while (legacyStartUs < 3_000_000L) {
+            legacyFed += 2_048L
+            legacyStartUs += 2_048L * 1_000_000L / 48_000L
+        }
+        assertEquals(145_408L, legacyFed, "legacy loop overshoot documented")
+        // Empty and reversed ranges produce no blocks at all.
+        assertEquals(0L, TimelineFrameClock.rangeFrameCount(3_000_000L, 0L, 48_000))
+        assertTrue(TimelineFrameClock.blockFrameCounts(0L, 2_048).toList().isEmpty())
+        assertEquals(3_000_000L, TimelineFrameClock.framesToUs(144_000L, 48_000))
+    }
 }

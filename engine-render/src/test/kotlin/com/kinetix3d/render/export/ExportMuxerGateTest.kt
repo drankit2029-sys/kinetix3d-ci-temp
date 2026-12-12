@@ -53,12 +53,63 @@ class ExportMuxerGateTest {
 
 class AacPrimingTest {
     @Test
-    fun `priming is 1024 frames at 48k`() {
-        assertEquals(1024, AacPriming.encoderDelayFrames(48_000))
-        assertEquals(21_333L, AacPriming.primingUs(48_000))
-        // Frame count scales with sample rate; the delay duration stays ~21.3 ms.
-        assertEquals(2048, AacPriming.encoderDelayFrames(96_000))
-        assertEquals(21_333L, AacPriming.primingUs(96_000))
+    fun `priming is 2048 frames at 48k`() {
+        // Effective encoder delay measured on-device (see ExportMuxerGate):
+        // 145408 fed frames -> 144 packets and 96256 fed frames -> 96 packets
+        // both solve to a delay in (1024, 2048] samples, i.e. two AAC frames.
+        assertEquals(2048, AacPriming.encoderDelayFrames(48_000))
+        assertEquals(42_666L, AacPriming.primingUs(48_000))
+        // Frame count scales with sample rate; the delay duration stays ~42.7 ms.
+        assertEquals(4096, AacPriming.encoderDelayFrames(96_000))
+        assertEquals(42_666L, AacPriming.primingUs(96_000))
+    }
+
+    @Test
+    fun `priming drop covers exactly two AAC packets at 48k`() {
+        assertEquals(2, AacPriming.primingPacketsToDrop(48_000))
+        assertEquals(42_666L, AacPriming.primingDropUs(48_000))
+        assertEquals(AacPriming.primingUs(48_000), AacPriming.primingDropUs(48_000))
+        assertTrue(AacPriming.shouldDropPrimingPacket(0, 48_000))
+        assertTrue(AacPriming.shouldDropPrimingPacket(1, 48_000))
+        assertFalse(AacPriming.shouldDropPrimingPacket(2, 48_000))
+        assertFalse(AacPriming.shouldDropPrimingPacket(-1, 48_000))
+    }
+
+    @Test
+    fun `dropping priming packets yields exact container duration for 144000 fed frames`() {
+        // Simulate the device encoder for exactly 144000 fed PCM frames with
+        // a 2048-sample delay: ceil((144000 + 2048) / 1024) = 143 packets,
+        // raw PTS stepping one AAC frame (1024 samples) per packet from 0.
+        val fedFrames = 144_000L
+        val delayFrames = 2048L
+        val packetCount = ((fedFrames + delayFrames + 1023L) / 1024L).toInt()
+        assertEquals(143, packetCount)
+        val dropCount = AacPriming.primingPacketsToDrop(48_000)
+        var lastPtsUs = Long.MIN_VALUE
+        var kept = 0
+        var firstKeptPtsUs = -1L
+        var lastKeptPtsUs = -1L
+        for (packet in 0 until packetCount) {
+            if (AacPriming.shouldDropPrimingPacket(packet, 48_000)) continue
+            val rawPtsUs = packet.toLong() * 1024L * 1_000_000L / 48_000L
+            val ptsUs = AacPriming.adjustedOutputPtsUs(rawPtsUs, 48_000, lastPtsUs)
+            if (kept == 0) firstKeptPtsUs = ptsUs
+            if (lastPtsUs != Long.MIN_VALUE) {
+                assertTrue(ptsUs > lastPtsUs, "kept PTS must strictly increase (no duplicate PTS 0)")
+            }
+            lastPtsUs = ptsUs
+            lastKeptPtsUs = ptsUs
+            kept++
+        }
+        assertEquals(packetCount - dropCount, kept)
+        assertEquals(0L, firstKeptPtsUs, "first kept packet must present at t=0")
+        assertEquals(141, kept)
+        // Container end = last PTS + one AAC frame (1024 samples = 21333 µs):
+        // 141 packets * 1024 samples = 144384 samples = 3.008 s (8 ms drift).
+        val endUs = lastKeptPtsUs + 1024L * 1_000_000L / 48_000L
+        val driftMs = kotlin.math.abs(endUs - 3_000_000L) / 1_000L
+        assertTrue(driftMs <= 35L, "container A/V drift $driftMs ms must be <= 35 ms")
+        assertEquals(3_008_000L, endUs)
     }
 
     @Test

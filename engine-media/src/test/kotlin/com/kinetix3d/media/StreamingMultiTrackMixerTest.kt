@@ -897,6 +897,37 @@ class StreamingMultiTrackMixerTest {
     }
 
     @Test
+    fun `export range loop renders exactly 144000 frames for 3 seconds`() {
+        // Mirrors OfflineAudioMixer.mixToPcmConsumer's exact loop: per-block
+        // sizes come from TimelineFrameClock.blockFrameCounts so the final
+        // partial block (640 frames) is rendered instead of a full 2048.
+        val plan =
+            TimelineAudioMixPlan(
+                listOf(track("A1", listOf(clip("a1", "A1")))),
+                MasterDspConfig(),
+            )
+        val mixer = StreamingMultiTrackMixer(plan, readerFactory = { FakeReader(0.2f) })
+        val out = FloatArray(StreamingMultiTrackMixer.BLOCK_FRAMES * 2)
+        val totalFrames = TimelineFrameClock.rangeFrameCount(0L, 3_000_000L, 48_000)
+        assertEquals(144_000L, totalFrames)
+        var written = 0L
+        var lastBlock = 0
+        var blocks = 0
+        for (wantFrames in TimelineFrameClock.blockFrameCounts(totalFrames, mixer.blockFrames)) {
+            val blockStartUs = TimelineFrameClock.framesToUs(written, 48_000)
+            val frames = mixer.renderBlock(blockStartUs, out, maxFrames = wantFrames)
+            assertEquals(wantFrames, frames, "renderBlock must honour the capped final block")
+            written += frames
+            lastBlock = frames
+            blocks++
+        }
+        assertEquals(144_000L, written, "export must feed exactly 3.0 s of PCM frames")
+        assertEquals(71, blocks)
+        assertEquals(640, lastBlock)
+        mixer.close()
+    }
+
+    @Test
     fun `muted clip is skipped`() {
         val tracks = listOf(TrackNode("A1", TrackType.AUDIO))
         val clips = listOf(nodeClip("a1", "A1", "asset1", AudioClipPayload, muted = true))
