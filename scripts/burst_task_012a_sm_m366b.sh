@@ -1206,6 +1206,16 @@ wait_for_workflow_event "event=beat_detect" 30
 F0="$(wait_for_latched_frames 25)"
 adb -s "$PHONE" exec-out screencap -p > "$SHOT_DIR/01_d0_portrait.png"
 verify_png "$SHOT_DIR/01_d0_portrait.png" 1080 2340 8.0
+PROXY_SETTLED=""
+for _ in $(seq 1 45); do
+  if adb -s "$PHONE" logcat -d -s KinetixProxy:V 2>/dev/null | grep -qi "proxy ready"; then PROXY_SETTLED="1"; break; fi
+  sleep 1
+done
+log_assert "PROXY_SETTLE settled=${PROXY_SETTLED:-timeout_45s}"
+adb -s "$PHONE" shell am start -W -n "$ACTIVITY" --grant-read-uri-permission -d "$BEAT_URI" -t "video/mp4" --es kinetix_import_uri "$BEAT_URI" --ez kinetix_autoplay true >/dev/null
+sleep 1
+adb -s "$PHONE" logcat -c
+F0="$(wait_for_latched_frames 25)"
 check_steady_playback "d0_portrait_10s" 10 "$F0"
 
 
