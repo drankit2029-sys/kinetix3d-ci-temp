@@ -1262,6 +1262,8 @@ adb -s "$PHONE" exec-out screencap -p > "$SHOT_DIR/02_d0_audio_reactive.png"
 verify_png "$SHOT_DIR/02_d0_audio_reactive.png" 1080 2340 8.0
 
 
+adb -s "$PHONE" shell am start -W -n "$ACTIVITY" --grant-read-uri-permission -d "$BEAT_URI" -t "video/mp4" --es kinetix_import_uri "$BEAT_URI" --ez kinetix_autoplay true >/dev/null
+wait_for_v1_imported_display0 30
 adb -s "$PHONE" shell am start -W -n "$ACTIVITY" --es kinetix_track_motion "point" >/dev/null
 wait_for_workflow_event "event=motion_track" 30
 wait_for_render_frame_advance 15 2
