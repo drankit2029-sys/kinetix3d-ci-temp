@@ -33,16 +33,29 @@ import com.kinetix3d.model.MediaAssetDescriptor
 import com.kinetix3d.model.ProjectState
 import com.kinetix3d.model.VideoMime
 import com.kinetix3d.platform.project.ProjectStore
+import com.kinetix3d.render.stage3d.GlbValidator
+import com.kinetix3d.render.stage3d.Stage3DEngine
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
+import java.io.InputStream
+import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.roundToInt
+
+/** TASK-012A: validated/atomic .glb import prepared off-main, committed on Main. */
+internal data class GlbImportPrepared(
+    val asset: MediaAssetDescriptor,
+    val modelPath: String,
+    val isTier3: Boolean,
+    val triangleCount: Long,
+)
 
 /** Result of off-main probing: no Compose state is touched until this returns to Main. */
 internal data class ProbedAssetResult(
@@ -71,6 +84,10 @@ class MediaImportCoordinator(
     val waveformsByPathState = mutableStateOf<Map<String, FloatArray>>(emptyMap())
     val importStatusState = mutableStateOf<String?>(null)
     val mediaErrorState = mutableStateOf<String?>(null)
+
+    // TASK-012A: isolated .glb error state; never writes mediaErrorState so a
+    // .glb failure never triggers the fatal video overlay.
+    val glbErrorState = mutableStateOf<String?>(null)
     val importedGlbUriState = mutableStateOf<String?>(null)
     private val importSeq = AtomicLong(0L)
 
@@ -93,6 +110,11 @@ class MediaImportCoordinator(
     var persistSnapshot: (ProjectState, String) -> Unit = { _, _ -> }
     var saveSourcePath: (String) -> Unit = {}
     var latestStateSetter: (ProjectState) -> Unit = {}
+
+    // TASK-012A: wired by the composition (KinetixStudioApp SideEffect).
+    var onCommitGlbImport: (asset: MediaAssetDescriptor, modelPath: String, isTier3: Boolean) -> Unit =
+        { _, _, _ -> }
+    var onGlbStatusBanner: (String) -> Unit = {}
 
     // ---- Launchers installed by the composition ----
     var launchImport: () -> Unit = {}
@@ -685,6 +707,189 @@ class MediaImportCoordinator(
         val scaled = android.graphics.Bitmap.createScaledBitmap(bitmap, width, height, true)
         if (scaled !== bitmap) bitmap.recycle()
         return scaled
+    }
+
+    /**
+     * TASK-012A: hardened .glb import from a SAF [uri]. All size checks, reads,
+     * validation and the atomic filesDir write run strictly on Dispatchers.IO;
+     * Compose state and the commit callback are only touched back on Main.
+     * Failures land in [glbErrorState] only — never [mediaErrorState].
+     */
+    fun handleGlbImportUri(uri: android.net.Uri): Job =
+        scope.launch {
+            val outcome =
+                try {
+                    withContext(Dispatchers.IO) {
+                        val declaredSize = queryOpenableSize(uri)
+                        if (declaredSize > GlbValidator.MAX_BYTES) {
+                            throw IOException(
+                                "GLB size $declaredSize bytes exceeds max ${GlbValidator.MAX_BYTES} (15 MB)",
+                            )
+                        }
+                        val displayName =
+                            context.contentResolver
+                                .query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+                                ?.use { cursor -> if (cursor.moveToFirst()) cursor.getString(0) else null }
+                                ?.takeIf { it.isNotBlank() }
+                                ?: uri.lastPathSegment
+                                ?: "model.glb"
+                        val input =
+                            context.contentResolver.openInputStream(uri)
+                                ?: throw IOException("Unable to open the selected GLB file")
+                        val bytes = input.use { readBoundedGlbBytes(it) }
+                        Result.success(prepareGlbImport(bytes, displayName))
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    Result.failure<GlbImportPrepared>(t)
+                }
+            outcome.fold(
+                onSuccess = { prepared ->
+                    glbErrorState.value = null
+                    onCommitGlbImport(prepared.asset, prepared.modelPath, prepared.isTier3)
+                    importedGlbUriState.value = prepared.modelPath
+                    runCatching {
+                        Log.i(
+                            "KinetixWorkflow",
+                            "event=glb_import ok=true tris=${prepared.triangleCount}",
+                        )
+                    }
+                },
+                onFailure = { error ->
+                    val message = error.message ?: "Invalid GLB file"
+                    glbErrorState.value = message
+                    onGlbStatusBanner(message)
+                    runCatching {
+                        Log.w("KinetixWorkflow", "event=glb_import ok=false error=$message")
+                    }
+                },
+            )
+        }
+
+    /**
+     * TASK-012A: hardened .glb import from a local [file] (debug automation).
+     * Same IO-only discipline as [handleGlbImportUri]; never touches prefs.
+     */
+    fun handleGlbImportFile(localFile: File): Job =
+        scope.launch {
+            val outcome =
+                try {
+                    withContext(Dispatchers.IO) {
+                        if (localFile.length() > GlbValidator.MAX_BYTES) {
+                            throw IOException(
+                                "GLB size ${localFile.length()} bytes exceeds max " +
+                                    "${GlbValidator.MAX_BYTES} (15 MB)",
+                            )
+                        }
+                        val bytes = localFile.inputStream().use { readBoundedGlbBytes(it) }
+                        Result.success(prepareGlbImport(bytes, localFile.name.ifBlank { "model.glb" }))
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    Result.failure<GlbImportPrepared>(t)
+                }
+            outcome.fold(
+                onSuccess = { prepared ->
+                    glbErrorState.value = null
+                    onCommitGlbImport(prepared.asset, prepared.modelPath, prepared.isTier3)
+                    importedGlbUriState.value = prepared.modelPath
+                    runCatching {
+                        Log.i(
+                            "KinetixWorkflow",
+                            "event=glb_import ok=true tris=${prepared.triangleCount}",
+                        )
+                    }
+                },
+                onFailure = { error ->
+                    val message = error.message ?: "Invalid GLB file"
+                    glbErrorState.value = message
+                    onGlbStatusBanner(message)
+                    runCatching {
+                        Log.w("KinetixWorkflow", "event=glb_import ok=false error=$message")
+                    }
+                },
+            )
+        }
+
+    /** Bounded 15 MB + 1 read so oversized files fail before full allocation. Caller is on IO. */
+    private fun readBoundedGlbBytes(input: InputStream): ByteArray {
+        val out = ByteArrayOutputStream()
+        val buffer = ByteArray(64 * 1024)
+        var total = 0L
+        while (true) {
+            val read = input.read(buffer)
+            if (read < 0) break
+            total += read.toLong()
+            if (total > GlbValidator.MAX_BYTES) {
+                throw IOException(
+                    "GLB size exceeds max ${GlbValidator.MAX_BYTES} (15 MB)",
+                )
+            }
+            out.write(buffer, 0, read)
+        }
+        return out.toByteArray()
+    }
+
+    /**
+     * Validates [bytes], enforces the Tier-3 triangle cap, and persistently
+     * stores the model atomically (*.tmp -> rename) under filesDir/models.
+     * MUST be called inside Dispatchers.IO (filesDir + disk writes stay off Main).
+     */
+    private fun prepareGlbImport(
+        bytes: ByteArray,
+        displayName: String,
+    ): GlbImportPrepared {
+        val validation = GlbValidator.validate(bytes)
+        if (!validation.ok) {
+            throw IOException(validation.errors.firstOrNull() ?: "GLB validation failed")
+        }
+        val isTier3 = deviceProfileProvider()?.tier == HardwareTier.TIER_3
+        val maxTriangles =
+            if (isTier3) {
+                Stage3DEngine.TIER3_MAX_TRIANGLES
+            } else {
+                GlbValidator.MAX_TRIANGLES
+            }
+        if (validation.triangleCount > maxTriangles) {
+            throw IOException(
+                "triangle count ${validation.triangleCount} exceeds max $maxTriangles",
+            )
+        }
+        val sha256Hex16 =
+            MessageDigest
+                .getInstance("SHA-256")
+                .digest(bytes)
+                .joinToString("") { "%02x".format(it) }
+                .take(16)
+        val dir = File(context.filesDir, "models")
+        dir.mkdirs()
+        val destFile = File(dir, "$sha256Hex16.glb")
+        val tmpFile = File(dir, "$sha256Hex16.glb.tmp")
+        tmpFile.writeBytes(bytes)
+        if (destFile.isFile) {
+            destFile.delete()
+        }
+        if (!tmpFile.renameTo(destFile)) {
+            tmpFile.copyTo(destFile, overwrite = true)
+            tmpFile.delete()
+        }
+        val asset =
+            MediaAssetDescriptor(
+                assetId = "model-$sha256Hex16",
+                uri = destFile.absolutePath,
+                mimeType = "model/gltf-binary",
+                sizeBytes = bytes.size.toLong(),
+                kind = AssetKind.MODEL,
+                name = displayName,
+            )
+        return GlbImportPrepared(
+            asset = asset,
+            modelPath = destFile.absolutePath,
+            isTier3 = isTier3,
+            triangleCount = validation.triangleCount,
+        )
     }
 
     /** SAF import entry point used by the OpenDocument launcher (and debug automation). */

@@ -118,6 +118,7 @@ import com.kinetix3d.model.TransformBlock
 import com.kinetix3d.model.TransientOverrideMap
 import com.kinetix3d.model.VideoClipPayload
 import com.kinetix3d.model.displayName
+import com.kinetix3d.platform.api.PlatformApi
 import com.kinetix3d.platform.project.ProjectSummary
 import com.kinetix3d.render.KinetixRenderView
 import com.kinetix3d.render.LoupeSpec
@@ -233,6 +234,7 @@ internal fun StudioDebugAutomationEffect(
     overlayClipProvider: () -> TimelineClipUi?,
     overlaySourcePathProvider: () -> String?,
     debugImportCompletedNonce: Long = 0L,
+    platformApi: PlatformApi? = null,
 ) {
     val timeline = holder.timeline
     val media = holder.mediaImport
@@ -240,6 +242,11 @@ internal fun StudioDebugAutomationEffect(
     val export = holder.export
     val dbgAutomationContext = LocalContext.current
     val dbgScope = rememberCoroutineScope()
+    val dbgLayoutMode =
+        classifyStudioLayout(
+            LocalConfiguration.current.screenWidthDp,
+            LocalConfiguration.current.screenHeightDp,
+        )
     LaunchedEffect(debugAutomation, debugImportCompletedNonce) {
         val cfg = debugAutomation ?: return@LaunchedEffect
         if (cfg.importUri != null && debugImportCompletedNonce != cfg.nonce) return@LaunchedEffect
@@ -548,6 +555,58 @@ internal fun StudioDebugAutomationEffect(
                     delay(cfg.cancelAfterMs)
                     export.onCancelExport()
                 }
+            }
+        }
+        // TASK-012A automation hooks (run strictly after the gated SAF import).
+        cfg.importGlbPath?.let { path ->
+            media.handleGlbImportFile(File(path)).join()
+        }
+        cfg.applyAudioReactivePreset?.let { preset ->
+            applyAudioPreset(holder, resolveAiTargetClipId(holder), preset)
+        }
+        cfg.runMotionTrack?.let { trackMode ->
+            val targetId = resolveAiTargetClipId(holder)
+            if (targetId != null) {
+                val normalizedMode =
+                    if (trackMode.trim().lowercase() == "planar") "planar" else "point"
+                launchMotionTracking(holder, dbgAutomationContext, targetId, normalizedMode)
+                holder.motionTrackJob?.join()
+            } else {
+                holder.trackingStatusMessageState.value = "Select a video clip first"
+                holder.postStatusBanner("Select a video clip first")
+            }
+        }
+        if (cfg.runSubjectMatte) {
+            val targetId = resolveAiTargetClipId(holder)
+            if (targetId != null) {
+                launchAutoCutout(holder, dbgAutomationContext, targetId, platformApi)
+                holder.matteGenJob?.join()
+            } else {
+                holder.matteStatusMessageState.value = "Select a video clip first"
+                holder.postStatusBanner("Select a video clip first")
+            }
+        }
+        if (cfg.openFxSheet) {
+            dismissAllModals(holder)
+            holder.sidePanelTabState.intValue = 0
+            when (dbgLayoutMode) {
+                StudioLayoutMode.COMPACT_LANDSCAPE -> {
+                    holder.showLandscapeFxDrawerState.value = true
+                    holder.showPortraitSheetState.value = false
+                }
+
+                StudioLayoutMode.COMPACT_PORTRAIT -> {
+                    holder.showPortraitSheetState.value = true
+                    holder.showLandscapeFxDrawerState.value = false
+                }
+
+                StudioLayoutMode.MEDIUM_FOLDABLE, StudioLayoutMode.EXPANDED_DESKTOP -> {
+                    holder.showPortraitSheetState.value = false
+                    holder.showLandscapeFxDrawerState.value = false
+                }
+            }
+            runCatching {
+                Log.i("KinetixDebug", "event=open_fx_sheet tab=0 layoutMode=${dbgLayoutMode.name}")
             }
         }
     }

@@ -27,6 +27,7 @@ import com.kinetix3d.media.StreamingBeatAnalyzer
 import com.kinetix3d.model.AudioClipPayload
 import com.kinetix3d.model.CopiedCurve
 import com.kinetix3d.model.CopiedFxStack
+import com.kinetix3d.model.NodeGraph
 import com.kinetix3d.model.ProjectState
 import com.kinetix3d.render.KinetixRenderView
 import com.kinetix3d.render.RenderStats
@@ -52,6 +53,16 @@ import kotlinx.coroutines.withContext
 data class StatusBannerEvent(
     val seq: Long,
     val message: String,
+)
+
+/**
+ * TASK-012A: audio-reactive envelopes captured by beat detection — the
+ * three-band (bass/mid/high) envelopes plus the broadband RMS envelope,
+ * sampled live by the zero-recomposition audio-band feed.
+ */
+data class AudioReactiveEnvelopes(
+    val bands: com.kinetix3d.media.ThreeBandEnvelope,
+    val rms: com.kinetix3d.media.AudioEnvelope,
 )
 
 @Stable
@@ -117,6 +128,17 @@ class StudioStateHolder(
     val beatDetectStatusMessageState = mutableStateOf("")
     val thermalOverrideForDebugState = mutableStateOf<String?>(null)
     var beatDetectJob: Job? = null
+
+    // ---- TASK-012A: audio-reactive + AI tracking/cutout state ----
+    val audioBandsState = mutableStateOf<AudioReactiveEnvelopes?>(null)
+    val isTrackingMotionState = mutableStateOf(false)
+    val trackingProgressState = mutableFloatStateOf(0f)
+    val trackingStatusMessageState = mutableStateOf<String?>(null)
+    val isGeneratingMatteState = mutableStateOf(false)
+    val matteStatusMessageState = mutableStateOf<String?>(null)
+    val activeMattePathState = mutableStateOf<String?>(null)
+    var motionTrackJob: Job? = null
+    var matteGenJob: Job? = null
     val rippleModeState = mutableStateOf(false)
     val syncLockState = mutableStateOf(false)
 
@@ -178,6 +200,42 @@ class StudioStateHolder(
         isDetectingBeatsState.value = false
     }
 
+    /** TASK-012A: cancels in-flight motion-tracking / matte jobs (root dispose). */
+    fun cancelAiJobs() {
+        motionTrackJob?.cancel()
+        motionTrackJob = null
+        matteGenJob?.cancel()
+        matteGenJob = null
+        isTrackingMotionState.value = false
+        trackingProgressState.floatValue = 0f
+        isGeneratingMatteState.value = false
+    }
+
+    /**
+     * TASK-012A: single atomic multi-mutator commit. When [clipId] is non-null
+     * but no longer present in the active composition (deleted while an AI job
+     * ran), returns [baseGraph] immediately without mutating the studio graph
+     * or the timeline. Otherwise computes the transform, always syncs the
+     * Node Studio graph via [nodeGraph.mutateGraph], and — for a real clip —
+     * records exactly one timeline undo/persist entry. A null [clipId]
+     * (empty project) mutates only the active graph.
+     */
+    fun commitClipNodeGraph(
+        clipId: String?,
+        baseGraph: NodeGraph,
+        label: String,
+        transform: (NodeGraph) -> NodeGraph,
+    ): NodeGraph {
+        val clips = timeline.demoState.activeComposition().clips
+        if (clipId != null && clipId !in clips) return baseGraph
+        val updated = transform(baseGraph)
+        nodeGraph.mutateGraph(baseGraph) { updated }
+        if (clipId != null) {
+            timeline.updateClipNodeGraph(clipId, updated, label)
+        }
+        return updated
+    }
+
     fun launchBeatDetection(
         scope: CoroutineScope,
         context: Context,
@@ -219,6 +277,12 @@ class StudioStateHolder(
                             "event=beat_detect count=${result.beatPtsUs.size} bpm=${result.bpm}",
                         )
                     }
+                    audioBandsState.value =
+                        if (result.hasAudioTrack) {
+                            AudioReactiveEnvelopes(result.threeBandEnvelope, result.envelope)
+                        } else {
+                            null
+                        }
                     if (!result.hasAudioTrack) {
                         beatDetectStatusMessageState.value = "No audio track found"
                     } else {

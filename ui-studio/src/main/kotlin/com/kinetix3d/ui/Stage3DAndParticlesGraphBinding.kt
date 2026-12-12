@@ -16,6 +16,7 @@ import com.kinetix3d.model.NodeSchemaIds
 import com.kinetix3d.model.OverrideKey
 import com.kinetix3d.model.ParamChannel
 import com.kinetix3d.model.Stage3DAndSimSchemas
+import com.kinetix3d.render.demoClipGraph
 import kotlinx.collections.immutable.persistentMapOf
 
 /** Default node id for the upserted `kinetix.stage3d` node. */
@@ -102,6 +103,27 @@ object Stage3DAndParticlesGraphBinding {
     fun readStage3DModelUri(graph: NodeGraph): String? {
         val node = graph.nodes.values.firstOrNull { it.schemaId == Stage3DAndSimSchemas.STAGE3D_ID } ?: return null
         return (node.inputs["modelUri"] as? NodeInput.Literal)?.value?.takeIf { it.isNotBlank() }
+    }
+
+    /**
+     * Convenience helper: sets (or, when [modelUri] is null, clears) the
+     * stage3d `modelUri` input, seeding [demoClipGraph] for an empty graph so
+     * freshly imported V1 clips always produce a valid topo-sorted graph.
+     * Existing camera params are preserved via [readStage3DState].
+     */
+    fun setStage3DModelUri(
+        graph: NodeGraph,
+        modelUri: String?,
+        isTier3: Boolean = false,
+    ): NodeGraph {
+        val safeGraph = if (graph.nodes.containsKey(graph.outputNodeId)) graph else demoClipGraph()
+        return upsertStage3DNode(
+            safeGraph,
+            readStage3DState(safeGraph),
+            isTier3,
+            modelUri = modelUri,
+            clearModelUri = modelUri == null,
+        )
     }
 
     /**
