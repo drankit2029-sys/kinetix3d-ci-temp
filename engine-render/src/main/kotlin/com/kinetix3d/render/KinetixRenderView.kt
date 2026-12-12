@@ -27,6 +27,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.abs
 
 class KinetixRenderView
     @JvmOverloads
@@ -69,6 +70,10 @@ class KinetixRenderView
         private var polygons: Map<String, com.kinetix3d.model.PolygonShape> = emptyMap()
         private var viewerCompareNodeId: String? = null
         private var viewerSplitFraction: Float = 1f
+        private var audioBass = 0f
+        private var audioMid = 0f
+        private var audioHigh = 0f
+        private var audioRms = 0f
         private var selectedClipId: String? = null
         private val released = AtomicBoolean(false)
 
@@ -211,6 +216,41 @@ class KinetixRenderView
             if (ticketPosted) postDemoTicket()
         }
 
+        /**
+         * Feeds live audio-reactive bands without Compose recomposition: updates
+         * the posted [RenderTicket] only when a band moves by more than the
+         * 0.005f hysteresis deadband (or transitions to exact 0f on clear).
+         * Sub-deadband samples keep the last posted bands as the reference.
+         */
+        fun setAudioBands(
+            bass: Float,
+            mid: Float,
+            high: Float,
+            rms: Float,
+        ) {
+            val newBass = sanitizeBand(bass)
+            val newMid = sanitizeBand(mid)
+            val newHigh = sanitizeBand(high)
+            val newRms = sanitizeBand(rms)
+            val changed =
+                abs(newBass - audioBass) > AUDIO_BAND_HYSTERESIS ||
+                    abs(newMid - audioMid) > AUDIO_BAND_HYSTERESIS ||
+                    abs(newHigh - audioHigh) > AUDIO_BAND_HYSTERESIS ||
+                    abs(newRms - audioRms) > AUDIO_BAND_HYSTERESIS ||
+                    (newBass == 0f && audioBass != 0f) ||
+                    (newMid == 0f && audioMid != 0f) ||
+                    (newHigh == 0f && audioHigh != 0f) ||
+                    (newRms == 0f && audioRms != 0f)
+            if (!changed) return
+            audioBass = newBass
+            audioMid = newMid
+            audioHigh = newHigh
+            audioRms = newRms
+            if (ticketPosted) postDemoTicket()
+        }
+
+        private fun sanitizeBand(value: Float): Float = if (value.isFinite()) value.coerceIn(0f, 1f) else 0f
+
         fun pauseForExport(timeoutMs: Long = 1_500L) {
             renderThread.pauseForExport(timeoutMs)
         }
@@ -286,6 +326,10 @@ class KinetixRenderView
                     overlayClipTransform = activeOverlayClip?.transform ?: TransformBlock(),
                     overlayClipId = activeOverlayClip?.clipId ?: "",
                     overlayClipLocalPtsUs = overlayClipLocalPtsUs,
+                    audioBass = audioBass,
+                    audioMid = audioMid,
+                    audioHigh = audioHigh,
+                    audioRms = audioRms,
                 ),
             )
         }
@@ -304,6 +348,9 @@ class KinetixRenderView
         }
 
         companion object {
+            /** Minimum audio-band delta that re-posts a [RenderTicket]. */
+            const val AUDIO_BAND_HYSTERESIS: Float = 0.005f
+
             /**
              * TASK-008E P0-1: production/user launches must never auto-load leftover
              * kinetix-test.mp4 / kinetix-test.png color bars. Debug automation opts in

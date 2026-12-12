@@ -927,6 +927,79 @@ class StreamingMultiTrackMixerTest {
         mixer.close()
     }
 
+    /** Reader counting closes, to prove plan updates confine closing to render. */
+    private class CountingReader : ClipBlockReader {
+        var closeCount = 0
+
+        override fun seekSourceUs(sourceUs: Long) = Unit
+
+        override fun readStereo48k(
+            out: FloatArray,
+            maxFrames: Int,
+        ): Int {
+            for (i in 0 until maxFrames * 2) out[i] = 0.1f
+            return maxFrames
+        }
+
+        override fun close() {
+            closeCount++
+        }
+    }
+
+    @Test
+    fun `updateMixPlan with equal plan does not churn readers`() {
+        val plan =
+            TimelineAudioMixPlan(
+                listOf(track("A1", listOf(clip("a1", "A1")))),
+                MasterDspConfig(),
+            )
+        val created = mutableListOf<CountingReader>()
+        val mixer =
+            StreamingMultiTrackMixer(
+                plan,
+                readerFactory = { CountingReader().also { created.add(it) } },
+            )
+        val out = FloatArray(StreamingMultiTrackMixer.BLOCK_FRAMES * 2)
+        mixer.renderBlock(0L, out)
+        assertEquals(1, created.size)
+        // Structurally equal plan (node-graph-only commit): no reader churn.
+        mixer.updateMixPlan(plan.copy())
+        mixer.renderBlock(StreamingMultiTrackMixer.BLOCK_FRAMES * 1_000_000L / 48_000L, out)
+        assertEquals(0, created[0].closeCount)
+        assertEquals(1, created.size)
+        mixer.close()
+    }
+
+    @Test
+    fun `updateMixPlan defers reader close to next renderBlock`() {
+        val plan =
+            TimelineAudioMixPlan(
+                listOf(track("A1", listOf(clip("a1", "A1")))),
+                MasterDspConfig(),
+            )
+        val created = mutableListOf<CountingReader>()
+        val mixer =
+            StreamingMultiTrackMixer(
+                plan,
+                readerFactory = { CountingReader().also { created.add(it) } },
+            )
+        val out = FloatArray(StreamingMultiTrackMixer.BLOCK_FRAMES * 2)
+        mixer.renderBlock(0L, out)
+        assertEquals(1, created.size)
+        val newPlan =
+            TimelineAudioMixPlan(
+                listOf(track("A1", listOf(clip("a1", "A1", levelDb = -6f)))),
+                MasterDspConfig(),
+            )
+        mixer.updateMixPlan(newPlan)
+        // Publishing a plan must not close readers on the calling thread.
+        assertEquals(0, created[0].closeCount)
+        mixer.renderBlock(StreamingMultiTrackMixer.BLOCK_FRAMES * 1_000_000L / 48_000L, out)
+        assertEquals(1, created[0].closeCount)
+        assertEquals(2, created.size)
+        mixer.close()
+    }
+
     @Test
     fun `muted clip is skipped`() {
         val tracks = listOf(TrackNode("A1", TrackType.AUDIO))

@@ -507,7 +507,18 @@ class TimelineAudioPlayback(
             }
         } catch (throwable: Throwable) {
             Log.w(TAG, "timeline audio playback failed", throwable)
+            // Drop possibly broken readers here, on the render thread, so a
+            // later start() reopens fresh codecs instead of reusing a wedged
+            // reader whose codec may already be released.
+            runCatching { mixer.close() }
         } finally {
+            // Always clear running on thread exit (success, stop, or failure):
+            // a zombie running == true pins positionUsOrNull() to a frozen
+            // position forever and blocks restart. Clearing it makes
+            // positionUsOrNull() return null (wall-clock fallback engages)
+            // and lets a later start() spawn a fresh loop.
+            running = false
+            playing = false
             releaseTrack()
         }
     }

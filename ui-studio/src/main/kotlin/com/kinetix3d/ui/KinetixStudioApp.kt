@@ -98,6 +98,7 @@ import com.kinetix3d.model.GpuCodecQuirks
 import com.kinetix3d.model.HardwareTier
 import com.kinetix3d.model.MediaAssetDescriptor
 import com.kinetix3d.model.NodeGraph
+import com.kinetix3d.model.NodeInput
 import com.kinetix3d.model.PresetShareCardCodec
 import com.kinetix3d.model.ProjectState
 import com.kinetix3d.model.StudioClipboardHelper
@@ -183,6 +184,12 @@ data class DebugAutomationConfig(
     val detectBeats: Boolean = false,
     val simulateThermalLevel: String? = null,
     val sidePanelTab: Int? = null,
+    // TASK-012A automation extras (FLAG_DEBUGGABLE-gated, parsed in :app).
+    val importGlbPath: String? = null,
+    val applyAudioReactivePreset: String? = null,
+    val runMotionTrack: String? = null,
+    val runSubjectMatte: Boolean = false,
+    val openFxSheet: Boolean = false,
     val nonce: Long = System.nanoTime(),
 )
 
@@ -293,7 +300,6 @@ fun KinetixStudioApp(
     var previewFullscreen by holder.previewFullscreenState
     var focusMode by holder.focusModeState
     var glslEditorActive by nodeGraph.glslEditorActiveState
-    var importedGlbUri by media.importedGlbUriState
     var lowRamDirectExportActive by export.lowRamDirectExportActiveState
     val rootCoordsHolder = holder.rootCoordsHolder
     var proxyBySource by media.proxyBySourceState
@@ -321,6 +327,36 @@ fun KinetixStudioApp(
     var eqHighDb by holder.eqHighDbState
     var renderView by holder.renderViewState
     var activeMediaPath by media.activeMediaPathState
+
+    /**
+     * TASK-012A: centralized .glb / AI state resync. Always mirrors the clip
+     * graph's modelUri + keyer mattePath into holder state and clears a stale
+     * .glb error when a valid model is present; status messages are cleared
+     * only on explicit context switches ([clearStatusMessages] = true).
+     */
+    fun resyncGlbAndAiState(
+        clipGraph: NodeGraph?,
+        clearStatusMessages: Boolean = false,
+    ) {
+        val modelUri = clipGraph?.let(Stage3DAndParticlesGraphBinding::readStage3DModelUri)
+        media.importedGlbUriState.value = modelUri
+        holder.activeMattePathState.value =
+            (
+                clipGraph
+                    ?.nodes
+                    ?.values
+                    ?.firstOrNull { it.schemaId == "kinetix.keyer" }
+                    ?.inputs
+                    ?.get("mattePath") as? NodeInput.Literal
+            )?.value
+        if (modelUri != null) {
+            media.glbErrorState.value = null
+        }
+        if (clearStatusMessages) {
+            holder.trackingStatusMessageState.value = null
+            holder.matteStatusMessageState.value = null
+        }
+    }
 
     BackHandler(enabled = previewFullscreen) { previewFullscreen = false }
 
@@ -515,63 +551,9 @@ fun KinetixStudioApp(
     val glbImportLauncher =
         rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
             if (uri != null) {
-                // TASK-P0D §2.1: validate on IO, persist atomically to app-private
-                // filesDir/models, then upsert modelUri (preserving resolveFxTargetClipId).
-                scope.launch {
-                    val outcome =
-                        withContext(Dispatchers.IO) {
-                            runCatching {
-                                val bytes =
-                                    context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                                        ?: error("Unreadable GLB")
-                                val validation =
-                                    com.kinetix3d.render.stage3d.GlbValidator
-                                        .validate(bytes)
-                                if (!validation.ok) {
-                                    error(validation.errors.firstOrNull() ?: "validation failed")
-                                }
-                                val digest =
-                                    java.security.MessageDigest
-                                        .getInstance("SHA-256")
-                                        .digest(bytes)
-                                val prefix =
-                                    digest.take(8).joinToString("") { "%02x".format(it) }
-                                val dir = java.io.File(context.filesDir, "models").apply { mkdirs() }
-                                val tmp = java.io.File(dir, "$prefix.glb.tmp")
-                                val target = java.io.File(dir, "$prefix.glb")
-                                tmp.writeBytes(bytes)
-                                if (!tmp.renameTo(target)) {
-                                    tmp.copyTo(target, overwrite = true)
-                                }
-                                target.absolutePath
-                            }
-                        }
-                    outcome
-                        .onSuccess { localPath ->
-                            importedGlbUri = localPath
-                            val baseGraph =
-                                nodeGraph.nodeStudioGraphState.value ?: demoClipGraph()
-                            val state3d =
-                                Stage3DAndParticlesGraphBinding.readStage3DState(baseGraph)
-                            val updated =
-                                Stage3DAndParticlesGraphBinding.upsertStage3DNode(
-                                    baseGraph,
-                                    state3d,
-                                    deviceProfile?.tier == HardwareTier.TIER_3,
-                                    modelUri = localPath,
-                                )
-                            nodeGraph.mutateGraph(baseGraph) { updated }
-                            resolveFxTargetClipId(
-                                timeline.demoState,
-                                holder.selectedClipIdState.value,
-                                activeClipProvider(),
-                            )?.let { clipId ->
-                                timeline.updateClipNodeGraph(clipId, updated, "stage3d glb imported")
-                            }
-                        }.onFailure { error ->
-                            importedGlbUri = "invalid:${error.message ?: "validation failed"}"
-                        }
-                }
+                // TASK-012A: hardened import lives in MediaImportCoordinator
+                // (bounded IO read + atomic persist + single-Undo commit).
+                media.handleGlbImportUri(uri)
             }
         }
     val importLauncher =
@@ -616,6 +598,57 @@ fun KinetixStudioApp(
         media.launchGlbImport = { glbImportLauncher.launch(arrayOf("*/*")) }
         media.launchKpresetImport = { kpresetImportLauncher.launch(arrayOf("*/*")) }
         media.launchKpresetExport = { name -> kpresetExportLauncher.launch(name) }
+        // TASK-012A: .glb failures surface as a banner only (never mediaErrorState).
+        media.onGlbStatusBanner = holder::postStatusBanner
+        media.onCommitGlbImport = { asset, modelPath, isTier3 ->
+            val targetClipId =
+                resolveFxTargetClipId(
+                    timeline.demoState,
+                    holder.selectedClipIdState.value,
+                    activeClipProvider(),
+                )
+            val currentState = timeline.demoState
+            val composition = currentState.activeComposition()
+            if (targetClipId != null && composition.clips.containsKey(targetClipId)) {
+                val baseGraph = composition.clips.getValue(targetClipId).nodeGraph
+                val updatedGraph =
+                    Stage3DAndParticlesGraphBinding.setStage3DModelUri(baseGraph, modelPath, isTier3)
+                val updatedState =
+                    currentState.copy(
+                        mediaPool = currentState.mediaPool.putting(asset.assetId, asset),
+                        compositions =
+                            currentState.compositions.putting(
+                                composition.compositionId,
+                                composition.copy(
+                                    clips =
+                                        composition.clips.putting(
+                                            targetClipId,
+                                            composition.clips
+                                                .getValue(targetClipId)
+                                                .copy(nodeGraph = updatedGraph),
+                                        ),
+                                ),
+                            ),
+                    )
+                timeline.applyEdit(updatedState)
+                timeline.onPersist(updatedState, "glb model imported")
+                syncNodeGraphFromClip(nodeGraph, updatedGraph)
+            } else {
+                val updatedGraph =
+                    Stage3DAndParticlesGraphBinding.setStage3DModelUri(
+                        nodeGraph.nodeStudioGraphState.value ?: demoClipGraph(),
+                        modelPath,
+                        isTier3,
+                    )
+                val updatedState =
+                    currentState.copy(
+                        mediaPool = currentState.mediaPool.putting(asset.assetId, asset),
+                    )
+                timeline.applyEdit(updatedState)
+                timeline.onPersist(updatedState, "glb model imported")
+                syncNodeGraphFromClip(nodeGraph, updatedGraph)
+            }
+        }
 
         timeline.onPersist = { state, message ->
             projectStore?.let { store ->
@@ -651,6 +684,7 @@ fun KinetixStudioApp(
                 restoredClipId?.let { comp.clips[it] }
                     ?: comp.clips.values.firstOrNull { comp.trackById(it.trackId)?.type == TrackType.VIDEO }
             syncNodeGraphFromClip(nodeGraph, restoredClip?.nodeGraph)
+            resyncGlbAndAiState(restoredClip?.nodeGraph, clearStatusMessages = true)
             val restoredFxCount = restoredClip?.nodeGraph?.let(StudioClipboardHelper::countEffects) ?: 0
             runCatching {
                 Log.i(
@@ -758,6 +792,9 @@ fun KinetixStudioApp(
         renderView?.setQuirks(quirks)
     }
     DisposableEffect(Unit) {
+        onDispose { holder.cancelAiJobs() }
+    }
+    DisposableEffect(Unit) {
         onDispose {
             holder.cancelBeatDetection()
             renderView?.let { view ->
@@ -779,11 +816,20 @@ fun KinetixStudioApp(
     // AudioPlayback path is retired here.
     // TASK-007I-C §1.2: snapshotFlow collector (zero root-body state reads).
     LaunchedEffect(Unit) {
+        var lastAppliedPlan: TimelineAudioMixPlan? = null
         try {
             snapshotFlow { demoState }.distinctUntilChanged().collect { state ->
                 val timelineAudio =
                     playback.timelineAudioState.value ?: playback.openTimelineAudio(state)
-                timelineAudio.updateMixPlan(TimelineAudioMixPlan.fromProjectState(state))
+                val newPlan = TimelineAudioMixPlan.fromProjectState(state)
+                // Node-graph-only commits (e.g. audio presets) recompute an
+                // equal plan; pushing it would churn mixer readers/codecs.
+                // TimelineAudioMixPlan is a data class with deep equals, so
+                // only apply when the audio plan actually changed.
+                if (newPlan != lastAppliedPlan) {
+                    timelineAudio.updateMixPlan(newPlan)
+                    lastAppliedPlan = newPlan
+                }
                 timelineAudio.updateMasterDsp(MasterDspConfig.fromBus(state.activeComposition().masterAudio))
             }
         } finally {
@@ -873,8 +919,20 @@ fun KinetixStudioApp(
         }
     LaunchedEffect(projectStore) {
         holder.cancelBeatDetection()
+        holder.cancelAiJobs()
+        holder.audioBandsState.value = null
+        resyncGlbAndAiState(null, clearStatusMessages = true)
         val store = projectStore ?: return@LaunchedEffect
         persistenceStatus = export.restoreProject(store, timeline, media)
+        val restoredClipId = holder.selectedClipIdState.value
+        val restoredGraph =
+            restoredClipId?.let {
+                timeline.demoState
+                    .activeComposition()
+                    .clips[it]
+                    ?.nodeGraph
+            }
+        resyncGlbAndAiState(restoredGraph, clearStatusMessages = true)
     }
 
     val recompCount = remember { intArrayOf(0) }
@@ -893,10 +951,25 @@ fun KinetixStudioApp(
             ?.takeIf { StudioClipboardHelper.countEffects(it) > 0 }
     val effectiveNodeGraph = nodeGraph.resolveEffectiveGraph(selectedClipGraph ?: demoGraph)
 
+    // TASK-012A: lightweight .glb/matte resync on every graph change without
+    // erasing AI completion banners (clearStatusMessages = false).
+    LaunchedEffect(effectiveNodeGraph) {
+        resyncGlbAndAiState(effectiveNodeGraph, clearStatusMessages = false)
+    }
+
     // Fires only on discrete clip-selection taps, NEVER on playhead ticks.
     LaunchedEffect(holder.selectedClipIdState.value) {
-        val selectedId = holder.selectedClipIdState.value ?: return@LaunchedEffect
-        val selectedClip = timeline.demoState.activeComposition().clips[selectedId] ?: return@LaunchedEffect
+        val selectedId = holder.selectedClipIdState.value
+        if (selectedId == null) {
+            resyncGlbAndAiState(null, clearStatusMessages = true)
+            return@LaunchedEffect
+        }
+        val selectedClip = timeline.demoState.activeComposition().clips[selectedId]
+        if (selectedClip == null) {
+            resyncGlbAndAiState(null, clearStatusMessages = true)
+            return@LaunchedEffect
+        }
+        resyncGlbAndAiState(selectedClip.nodeGraph, clearStatusMessages = true)
         if (selectedClip.payload is AudioClipPayload) return@LaunchedEffect
         syncNodeGraphFromClip(nodeGraph, selectedClip.nodeGraph)
         runCatching {
@@ -957,6 +1030,7 @@ fun KinetixStudioApp(
                     )
                 }
                 latestNodeGraph.nodeStudioGraphState.value = importedGraph
+                resyncGlbAndAiState(importedGraph, clearStatusMessages = true)
                 holder.postStatusBanner("Imported preset: ${payload.title}")
                 Log.i(
                     "KinetixWorkflow",
@@ -1012,6 +1086,31 @@ fun KinetixStudioApp(
         }
     }
 
+    // TASK-012A zero-recomposition audio-band feed (KinetixRecomp == 0): leaf
+    // snapshotFlow samples the reactive envelopes at the playhead and pushes
+    // bands into the render view without recomposing the studio root.
+    LaunchedEffect(renderView) {
+        val view = renderView ?: return@LaunchedEffect
+        snapshotFlow {
+            Triple(
+                holder.playheadUsState.longValue,
+                holder.audioBandsState.value,
+                holder.playback.isPlayingState.value,
+            )
+        }.collect { (playheadUs, envelopes, _) ->
+            if (envelopes == null) {
+                view.setAudioBands(0f, 0f, 0f, 0f)
+            } else {
+                view.setAudioBands(
+                    envelopes.bands.bass.sampleAt(playheadUs),
+                    envelopes.bands.mid.sampleAt(playheadUs),
+                    envelopes.bands.high.sampleAt(playheadUs),
+                    envelopes.rms.sampleAt(playheadUs),
+                )
+            }
+        }
+    }
+
     StudioDebugAutomationEffect(
         holder = holder,
         debugAutomation = debugAutomation,
@@ -1019,6 +1118,7 @@ fun KinetixStudioApp(
         overlayClipProvider = overlayClipProvider,
         overlaySourcePathProvider = overlaySourcePathProvider,
         debugImportCompletedNonce = debugImportCompletedNonce,
+        platformApi = platformApi,
     )
 
     KinetixTheme {
@@ -1182,6 +1282,7 @@ fun KinetixStudioApp(
                                 onDismissPermissionGuide = onDismissPermissionGuide,
                                 onRequestPermission = onRequestPermission,
                                 beatDetectionScope = scope,
+                                platformApi = platformApi,
                             )
                         },
                         telemetrySlot = { mod ->
@@ -1219,6 +1320,7 @@ fun KinetixStudioApp(
                                     onOpenAppSettings = onOpenAppSettings,
                                     onDismissPermissionGuide = onDismissPermissionGuide,
                                     onRequestPermission = onRequestPermission,
+                                    platformApi = platformApi,
                                 )
                             }
                         },
@@ -1576,6 +1678,7 @@ fun KinetixStudioApp(
                         )?.let { clipId ->
                             timeline.updateClipNodeGraph(clipId, templateGraph, "Preset applied")
                         }
+                        resyncGlbAndAiState(templateGraph, clearStatusMessages = true)
                         holder.showStarterTemplatesState.value = false
                     },
                     onDismiss = { holder.showStarterTemplatesState.value = false },

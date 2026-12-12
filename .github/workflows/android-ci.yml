@@ -67,7 +67,7 @@ jobs:
 
       # TASK-011A §4.1.3: full module JVM unit test suite.
       - name: Unit tests (JVM — all modules)
-        run: ./gradlew :core-model:test :core-evaluator:test :core-platform-api:testDebugUnitTest :engine-media:testDebugUnitTest :engine-render:testDebugUnitTest :ui-studio:testDebugUnitTest :app:testDebugUnitTest --console=plain
+        run: ./gradlew :core-model:test :core-evaluator:test :core-platform-api:testDebugUnitTest :engine-ai:testDebugUnitTest :engine-media:testDebugUnitTest :engine-render:testDebugUnitTest :ui-studio:testDebugUnitTest :app:testDebugUnitTest --console=plain
 
       # TASK-011A §4.1.4: static quality, shader & regression gates.
       - name: Android Lint (lintDebug)
@@ -80,6 +80,7 @@ jobs:
             "core-evaluator/src/**/*.kt" \
             "core-model/src/**/*.kt" \
             "core-platform-api/src/**/*.kt" \
+            "engine-ai/src/**/*.kt" \
             "engine-media/src/**/*.kt" \
             "engine-render/src/**/*.kt" \
             "ui-studio/src/**/*.kt"

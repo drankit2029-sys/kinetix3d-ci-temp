@@ -14,6 +14,7 @@ import com.kinetix3d.model.ProjectState
 import com.kinetix3d.model.TimeRemapSpec
 import com.kinetix3d.model.TrackType
 import java.io.File
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
@@ -326,6 +327,16 @@ class StreamingMultiTrackMixer(
     val masterEqState = FloatArray(16)
     val compState = FloatArray(2)
 
+    /**
+     * Serializes reader lifecycle ([closeReaders]) against [renderBlock] and
+     * [seekToUs]. A plan change is only published via [pendingPlan] from any
+     * thread; the next [renderBlock] call applies it — closing readers on the
+     * rendering thread itself — so a UI-thread [updateMixPlan] can never
+     * release a codec the audio thread is inside dequeue on.
+     */
+    private val readerLock = Object()
+    private val pendingPlan = AtomicReference<TimelineAudioMixPlan?>()
+
     private val trackEqStates = HashMap<String, FloatArray>()
     private val readers = HashMap<String, ClipBlockReader>()
     private val readerRing = HashMap<String, FloatRingBuffer>()
@@ -369,22 +380,40 @@ class StreamingMultiTrackMixer(
 
     /** Reset all DSP state + reader positions for a seek to [positionUs]. */
     fun seekToUs(positionUs: Long) {
-        masterEqState.fill(0f)
-        compState.fill(0f)
-        trackEqStates.values.forEach { it.fill(0f) }
-        readerRing.values.forEach { it.clear() }
-        zeroFrameStreaks.clear()
-        trackPeaks.fill(0f)
-        masterPeak = 0f
-        masterRms = 0f
-        for ((_, reader) in readers) {
-            runCatching { reader.seekSourceUs(positionUs) }
+        synchronized(readerLock) {
+            masterEqState.fill(0f)
+            compState.fill(0f)
+            trackEqStates.values.forEach { it.fill(0f) }
+            readerRing.values.forEach { it.clear() }
+            zeroFrameStreaks.clear()
+            trackPeaks.fill(0f)
+            masterPeak = 0f
+            masterRms = 0f
+            for ((_, reader) in readers) {
+                runCatching { reader.seekSourceUs(positionUs) }
+            }
         }
     }
 
+    /**
+     * Publish a new mix plan. Safe from any thread: this only records the
+     * pending plan; [renderBlock] applies it (and closes the old readers) on
+     * the rendering thread before the next block. An unchanged plan (deep
+     * data-class equality) is a no-op so node-graph-only commits never churn
+     * readers/codecs.
+     */
     fun updateMixPlan(newPlan: TimelineAudioMixPlan) {
-        plan = newPlan
-        masterDsp = newPlan.master
+        val current = pendingPlan.get() ?: plan
+        if (newPlan == current) return
+        pendingPlan.set(newPlan)
+    }
+
+    /** Applies a pending plan. Caller must hold [readerLock] (render thread). */
+    private fun applyPendingPlanLocked() {
+        val pending = pendingPlan.getAndSet(null) ?: return
+        if (pending == plan) return
+        plan = pending
+        masterDsp = pending.master
         closeReaders()
     }
 
@@ -392,7 +421,12 @@ class StreamingMultiTrackMixer(
         masterDsp = config
     }
 
-    fun close() = closeReaders()
+    fun close() {
+        synchronized(readerLock) {
+            pendingPlan.set(null)
+            closeReaders()
+        }
+    }
 
     private fun logClipDiag(
         diag: ClipDiag,
@@ -484,6 +518,9 @@ class StreamingMultiTrackMixer(
         )
     }
 
+    // Caller must hold readerLock (render thread via renderBlock, or close()).
+    // Every reader is closed and all reader maps cleared before the
+    // fail-loud guard below can throw, so state stays consistent on failure.
     private fun closeReaders() {
         val guardSnapshots = ArrayList<Pair<ClipDiag, ClipBlockReader>>()
         for ((clipId, reader) in readers) {
@@ -521,6 +558,21 @@ class StreamingMultiTrackMixer(
      * Returns frames rendered. Identical math in preview and export by construction.
      */
     fun renderBlock(
+        blockStartUs: Long,
+        out: FloatArray,
+        maxFrames: Int = blockFrames,
+    ): Int =
+        synchronized(readerLock) {
+            // Confine plan application (reader close) to this rendering
+            // thread, before the block that uses the new plan is rendered.
+            // closeReaders() closes/clears every reader before its fail-loud
+            // guard can throw, so a throw here propagates with consistent
+            // (empty) reader state — never half-closed readers.
+            applyPendingPlanLocked()
+            renderBlockLocked(blockStartUs, out, maxFrames)
+        }
+
+    private fun renderBlockLocked(
         blockStartUs: Long,
         out: FloatArray,
         maxFrames: Int = blockFrames,
